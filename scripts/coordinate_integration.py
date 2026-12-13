@@ -17,6 +17,7 @@ import datetime
 import logging
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import time
@@ -156,6 +157,40 @@ class CoordinatorVerifier:
         except ProjectContractError as err:
             return [f"UNCONFIGURED ({err.code})"]
 
+    @staticmethod
+    def _terminate_process_tree(proc: subprocess.Popen) -> None:
+        """Terminates the timed-out verification process and any child processes it spawned."""
+        if proc.poll() is not None:
+            return
+        if os.name == "nt":
+            try:
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    check=False,
+                )
+            except Exception:
+                pass
+            try:
+                if proc.poll() is None:
+                    proc.kill()
+            except Exception:
+                pass
+        else:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except Exception:
+                pass
+            try:
+                if proc.poll() is None:
+                    proc.kill()
+            except Exception:
+                pass
+
     def run_verification(
         self,
         task_id: str,
@@ -218,15 +253,20 @@ class CoordinatorVerifier:
 
             proc = None
             try:
-                proc = subprocess.Popen(
-                    argv,
-                    cwd=cwd,
-                    env=safe_env,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    shell=False,
-                )
+                popen_kwargs: Dict[str, Any] = {
+                    "cwd": cwd,
+                    "env": safe_env,
+                    "stdout": subprocess.PIPE,
+                    "stderr": subprocess.PIPE,
+                    "text": True,
+                    "shell": False,
+                }
+                if os.name == "nt":
+                    popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+                else:
+                    popen_kwargs["start_new_session"] = True
+
+                proc = subprocess.Popen(argv, **popen_kwargs)
                 stdout, stderr = proc.communicate(timeout=timeout)
                 if stdout:
                     combined_stdout.append(f"[{vcmd.name}]\n{stdout}")
@@ -250,8 +290,25 @@ class CoordinatorVerifier:
                     )
             except subprocess.TimeoutExpired:
                 if proc is not None:
-                    proc.kill()
-                    stdout, stderr = proc.communicate()
+                    self._terminate_process_tree(proc)
+                    try:
+                        stdout, stderr = proc.communicate(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+                        for pipe in (proc.stdout, proc.stderr):
+                            if pipe is not None:
+                                try:
+                                    pipe.close()
+                                except Exception:
+                                    pass
+                        try:
+                            proc.wait(timeout=5)
+                        except Exception:
+                            pass
+                        stdout, stderr = "", ""
                 else:
                     stdout, stderr = "", ""
                 if stdout:

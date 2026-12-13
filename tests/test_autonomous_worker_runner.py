@@ -12,6 +12,7 @@ import unittest
 from unittest import mock
 import tempfile
 import shutil
+import json
 import os
 import sys
 import time
@@ -29,6 +30,7 @@ from scripts.autonomous_worker_runner import (
     SubprocessWorkerExecutionAdapter,
     WorkerExecutionAdapter,
     WorkerExecutionResult,
+    _is_path_within_root,
     resolve_subtask_target_path,
 )
 from scripts.schedule_task_dag import TaskScheduler
@@ -831,10 +833,11 @@ Verification Commands: python3 -c "print('ok')"
         st_plan = st_dir / "plan.md"
 
         leaked_target = (self.repo_root / "LeakedBySubprocess.kt").resolve()
+        leaked_target_literal = json.dumps(str(leaked_target)).replace("'", "\\u0027")
         st_plan.write_text(f"""# Subtask Plan - st-real-subproc-leak
 Category: Category A (Independent)
 Allowed Files: valid_file.txt
-Verification Commands: python3 -c "from pathlib import Path; p = Path('{leaked_target}'); p.write_text('leaked'); assert p.exists()"
+Verification Commands: python3 -c 'from pathlib import Path; p = Path({leaked_target_literal}); p.write_text("leaked"); assert p.exists()'
 """, encoding="utf-8")
 
         scheduler = TaskScheduler(repo_root=self.repo_root, branch_slug=self.branch_slug)
@@ -861,6 +864,7 @@ Verification Commands: python3 -c "from pathlib import Path; p = Path('{leaked_t
         runner = AutonomousWorkerRunner(scheduler=scheduler, adapter=adapter)
 
         res = runner.run_subtask(st_id)
+        self.assertTrue(leaked_target.exists(), "Subprocess verification command should have executed and written leaked target")
         self.assertFalse(res.get("success", True))
         self.assertIn("ERR_MAIN_REPO_LEAKAGE_DETECTED", str(res.get("error", "")))
 
@@ -2355,6 +2359,136 @@ Git worktree
         self.assertEqual(len(results), 2)
         for res in results:
             self.assertTrue(res.get("success"), f"Unexpected failure during concurrent scheduler tmp write: {res}")
+
+    def test_61_windows_extended_path_and_unc_containment_normalization(self):
+        """61. Symmetric Windows extended-path (\\\\?\\, \\\\?\\UNC\\) and drive-case normalization preserves containment & boundaries."""
+        wt_drive = r"C:\Users\Runner\repo\.worktrees\st-01"
+        # Internal extended-path symlink target
+        self.assertTrue(
+            _is_path_within_root(
+                r"\\?\C:\Users\Runner\repo\.worktrees\st-01\valid_file.txt",
+                wt_drive,
+                is_windows=True,
+            )
+        )
+        # Symmetric extended-path worktree root with standard target
+        self.assertTrue(
+            _is_path_within_root(
+                r"C:\Users\Runner\repo\.worktrees\st-01\sub\file.kt",
+                r"\\?\C:\Users\Runner\repo\.worktrees\st-01",
+                is_windows=True,
+            )
+        )
+        # Drive-letter and directory case differences with mixed separators
+        self.assertTrue(
+            _is_path_within_root(
+                r"\\?\c:\users\runner\REPO\.worktrees\ST-01\sub/file.kt",
+                r"C:\Users\Runner\repo\.worktrees\st-01",
+                is_windows=True,
+            )
+        )
+        # Sibling prefix and parent directory escapes must be rejected
+        self.assertFalse(
+            _is_path_within_root(
+                r"\\?\C:\Users\Runner\repo\.worktrees\st-01-other\valid_file.txt",
+                wt_drive,
+                is_windows=True,
+            )
+        )
+        self.assertFalse(
+            _is_path_within_root(
+                r"\\?\C:\Users\Runner\repo\README.md",
+                wt_drive,
+                is_windows=True,
+            )
+        )
+        # Different drive boundary must be rejected
+        self.assertFalse(
+            _is_path_within_root(
+                r"\\?\D:\Users\Runner\repo\.worktrees\st-01\valid_file.txt",
+                wt_drive,
+                is_windows=True,
+            )
+        )
+
+        # UNC paths: internal extended UNC accepted (case-insensitive UNC & server/share)
+        wt_unc = r"\\filesrv\repo_share\worktrees\st-01"
+        self.assertTrue(
+            _is_path_within_root(
+                r"\\?\UNC\FILESRV\Repo_Share\worktrees\st-01\valid_file.txt",
+                wt_unc,
+                is_windows=True,
+            )
+        )
+        self.assertTrue(
+            _is_path_within_root(
+                r"\\filesrv\repo_share\worktrees\st-01\nested\a.txt",
+                r"\\?\unc\filesrv\repo_share\worktrees\st-01",
+                is_windows=True,
+            )
+        )
+        # External UNC boundaries (different share, different server, parent on same share, drive vs UNC)
+        self.assertFalse(
+            _is_path_within_root(
+                r"\\?\UNC\filesrv\other_share\worktrees\st-01\valid_file.txt",
+                wt_unc,
+                is_windows=True,
+            )
+        )
+        self.assertFalse(
+            _is_path_within_root(
+                r"\\?\UNC\other_srv\repo_share\worktrees\st-01\valid_file.txt",
+                wt_unc,
+                is_windows=True,
+            )
+        )
+        self.assertFalse(
+            _is_path_within_root(
+                r"\\?\UNC\filesrv\repo_share\secret.txt",
+                wt_unc,
+                is_windows=True,
+            )
+        )
+        self.assertFalse(
+            _is_path_within_root(
+                r"\\?\C:\worktrees\st-01\valid_file.txt",
+                wt_unc,
+                is_windows=True,
+            )
+        )
+        # Malformed or non-absolute extended path rejected
+        self.assertFalse(
+            _is_path_within_root(
+                r"\\?\relative\valid_file.txt",
+                wt_drive,
+                is_windows=True,
+            )
+        )
+
+    def test_62_scan_worktree_inventory_internal_vs_external_symlink_boundary(self):
+        """62. _scan_worktree_filesystem_inventory accepts internal symlinks and rejects external symlinks with ERR_WORKTREE_SYMLINK_ESCAPE."""
+        scheduler = TaskScheduler(repo_root=self.repo_root, branch_slug=self.branch_slug)
+        runner = AutonomousWorkerRunner(scheduler=scheduler, adapter=FakeWorkerExecutionAdapter())
+
+        worktree_dir = (self.repo_root / ".worktrees" / "st-sym-scan").resolve()
+        worktree_dir.mkdir(parents=True, exist_ok=True)
+        internal_target = worktree_dir / "allowed.txt"
+        internal_target.write_text("inside", encoding="utf-8")
+        internal_link = worktree_dir / "internal_link.txt"
+
+        os.symlink(str(internal_target), str(internal_link))
+
+        inventory = runner._scan_worktree_filesystem_inventory(worktree_dir)
+        self.assertIn(("internal_link.txt", "SYMLINK"), inventory)
+
+        external_target = self.repo_root / "outside_target.txt"
+        external_target.write_text("outside", encoding="utf-8")
+        external_link = worktree_dir / "external_link.txt"
+        os.symlink(str(external_target), str(external_link))
+
+        with self.assertRaises(RuntimeError) as ctx:
+            runner._scan_worktree_filesystem_inventory(worktree_dir)
+        self.assertIn("ERR_WORKTREE_SYMLINK_ESCAPE", str(ctx.exception))
 
 
 if __name__ == "__main__":

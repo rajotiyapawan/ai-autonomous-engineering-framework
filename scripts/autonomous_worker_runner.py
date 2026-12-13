@@ -15,6 +15,7 @@ import hashlib
 import hmac
 import json
 import logging
+import ntpath
 import os
 import re
 import stat
@@ -22,7 +23,7 @@ import subprocess
 import sys
 import time
 import uuid
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 REPO_PKG_ROOT = Path(__file__).resolve().parent.parent
@@ -78,6 +79,58 @@ KNOWN_ROOT_METADATA_FILES = {
 }
 
 
+def _normalize_windows_path_for_comparison(
+    path_val: Union[str, Path],
+    is_windows: Optional[bool] = None,
+) -> Union[Path, PureWindowsPath]:
+    """
+    Normalizes a resolved path for symmetric containment comparisons.
+    On Windows (or when is_windows=True), strips extended-length prefixes
+    ('\\\\?\\UNC\\server\\share\\...' -> '\\\\server\\share\\...' and
+    '\\\\?\\X:\\...' -> 'X:\\...') and normalizes separators and case via ntpath.
+    """
+    win_mode = (os.name == "nt") if is_windows is None else bool(is_windows)
+    if not win_mode:
+        return Path(path_val)
+
+    raw = str(path_val).replace("/", "\\")
+    upper_raw = raw.upper()
+    if upper_raw.startswith("\\\\?\\UNC\\"):
+        raw = "\\\\" + raw[8:]
+    elif upper_raw.startswith("\\\\?\\"):
+        raw = raw[4:]
+
+    normalized = ntpath.normcase(ntpath.normpath(raw))
+    return PureWindowsPath(normalized)
+
+
+def _is_path_within_root(
+    target_path: Union[str, Path],
+    root_path: Union[str, Path],
+    is_windows: Optional[bool] = None,
+) -> bool:
+    """
+    Returns True if target_path is equal to or strictly inside root_path.
+    Preserves drive and UNC share boundaries on Windows and performs
+    symmetric extended-path and case-insensitive normalization.
+    """
+    win_mode = (os.name == "nt") if is_windows is None else bool(is_windows)
+    norm_target = _normalize_windows_path_for_comparison(target_path, is_windows=win_mode)
+    norm_root = _normalize_windows_path_for_comparison(root_path, is_windows=win_mode)
+
+    if win_mode:
+        if not norm_target.is_absolute() or not norm_root.is_absolute():
+            return False
+        if norm_target.drive != norm_root.drive or norm_target.root != norm_root.root:
+            return False
+
+    try:
+        norm_target.relative_to(norm_root)
+        return True
+    except ValueError:
+        return False
+
+
 def resolve_subtask_target_path(
     target_path: Union[str, Path],
     worktree_path: Optional[Union[str, Path]] = None,
@@ -110,7 +163,7 @@ def resolve_subtask_target_path(
             raise ValueError(f"ERR_WORKTREE_PATH_NOT_FOUND: Assigned worktree directory '{wt_dir}' does not exist.")
 
         active_cwd = Path(cwd).resolve() if cwd is not None else Path.cwd().resolve()
-        if active_cwd != wt_dir:
+        if _normalize_windows_path_for_comparison(active_cwd) != _normalize_windows_path_for_comparison(wt_dir):
             raise ValueError(
                 f"ERR_WORKTREE_IDENTITY_MISMATCH: Current working directory '{active_cwd}' does not match assigned WORKTREE_PATH '{wt_dir}'."
             )
@@ -121,9 +174,7 @@ def resolve_subtask_target_path(
         else:
             resolved_target = (wt_dir / raw_p).resolve()
 
-        try:
-            resolved_target.relative_to(wt_dir)
-        except ValueError:
+        if not _is_path_within_root(resolved_target, wt_dir):
             raise ValueError(
                 f"ERR_WORKTREE_PATH_ESCAPE: Target path '{resolved_target}' escapes assigned worktree directory '{wt_dir}'."
             )
@@ -525,9 +576,7 @@ class AutonomousWorkerRunner:
                         else:
                             resolved_target = (full_path.parent / raw_target_p).resolve(strict=True)
 
-                        try:
-                            resolved_target.relative_to(wt_dir_resolved)
-                        except ValueError:
+                        if not _is_path_within_root(resolved_target, wt_dir_resolved):
                             raise RuntimeError(f"ERR_WORKTREE_SYMLINK_ESCAPE: Symlink '{rel_p}' target '{target_str}' escapes assigned worktree root")
                     except RuntimeError:
                         raise

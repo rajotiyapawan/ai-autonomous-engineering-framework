@@ -24,7 +24,9 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 import unittest
+from unittest import mock
 import uuid
 from pathlib import Path
 
@@ -291,27 +293,19 @@ Subtask goal for {task_id}
         return commit_sha
 
     def _create_fake_gradle_script(self, exit_code=0, sleep_seconds=0):
-        """Creates a cross-platform fake executable script for Gradle verification testing."""
+        """Creates a cross-platform fake Python script for verification testing."""
         temp_dir = Path(tempfile.mkdtemp())
-        if os.name == "nt":
-            script_path = temp_dir / "fake_gradle.bat"
-            lines = ["@echo off"]
-            if sleep_seconds > 0:
-                lines.append(f"timeout /t {sleep_seconds} /nobreak >nul")
-            lines.append(f"echo Fake Gradle Output exit={exit_code}")
-            lines.append(f"exit /b {exit_code}")
-            script_path.write_text("\n".join(lines), encoding="utf-8")
-            return [str(script_path)]
-        else:
-            script_path = temp_dir / "fake_gradle.sh"
-            lines = ["#!/bin/sh"]
-            if sleep_seconds > 0:
-                lines.append(f"sleep {sleep_seconds}")
-            lines.append(f"echo Fake Gradle Output exit={exit_code}")
-            lines.append(f"exit {exit_code}")
-            script_path.write_text("\n".join(lines), encoding="utf-8")
-            script_path.chmod(0o755)
-            return [str(script_path)]
+        script_path = temp_dir / "fake_gradle.py"
+        lines = [
+            "import sys, time",
+            f"if {float(sleep_seconds)} > 0:",
+            f"    time.sleep({float(sleep_seconds)})",
+            f"print('Fake Gradle Output exit={int(exit_code)}')",
+            f"sys.exit({int(exit_code)})",
+        ]
+        with open(script_path, "w", encoding="utf-8", newline="\n") as f:
+            f.write("\n".join(lines) + "\n")
+        return [sys.executable, str(script_path)]
 
     # --- Discovery & Validation Tests ---
 
@@ -665,6 +659,86 @@ Subtask goal for {task_id}
         state_sched2 = self.scheduler.schedule_next_wave()
         st03_info_after = state_sched2["task_states"].get("st-03", {})
         self.assertEqual(st03_info_after.get("internal_state"), "READY", "st-03 MUST become READY once coordinator HEAD B is verified!")
+
+    @staticmethod
+    def _is_pid_running(pid: int) -> bool:
+        if os.name == "nt":
+            import ctypes
+            PROCESS_QUERY_INFORMATION = 0x0400
+            SYNCHRONIZE = 0x00100000
+            STILL_ACTIVE = 259
+            handle = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_INFORMATION | SYNCHRONIZE, False, pid)
+            if not handle:
+                return False
+            try:
+                exit_code = ctypes.c_ulong()
+                if ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return exit_code.value == STILL_ACTIVE
+                return False
+            finally:
+                ctypes.windll.kernel32.CloseHandle(handle)
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+
+    def test_19_post_integration_verification_timeout_terminates_process_tree(self):
+        """19. Process timeout terminates spawned child processes without hanging on inherited stdio pipes."""
+        self._setup_and_commit_worker_subtask("st-01", "target1.txt")
+        runner = CoordinatorIntegrationRunner(scheduler=self.scheduler)
+        runner.integrate_candidate("st-01")
+
+        temp_dir = Path(tempfile.mkdtemp())
+        child_pid_file = temp_dir / "child.pid"
+        parent_script = temp_dir / "spawn_child_and_sleep.py"
+        with open(parent_script, "w", encoding="utf-8", newline="\n") as f:
+            f.write(
+                "import os, subprocess, sys, time\n"
+                "from pathlib import Path\n"
+                f"pid_file = Path({json.dumps(str(child_pid_file))})\n"
+                "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+                "pid_file.write_text(str(child.pid), encoding='utf-8')\n"
+                "time.sleep(30)\n"
+            )
+
+        verifier = CoordinatorVerifier(
+            repo_root=self.repo_root,
+            override_commands=[[sys.executable, str(parent_script)]],
+            timeout_seconds=1,
+        )
+
+        start = time.monotonic()
+        res = runner.verify_integrated_candidate("st-01", verifier=verifier)
+        elapsed = time.monotonic() - start
+
+        self.assertFalse(res["success"])
+        self.assertEqual(res["post_integration_verification_status"], "VERIFICATION_TIMEOUT")
+        self.assertLess(elapsed, 10.0, f"Timeout cleanup hung waiting on child process ({elapsed:.2f}s)")
+
+        self.assertTrue(child_pid_file.exists(), "Parent verification process did not spawn child before timeout")
+        child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and self._is_pid_running(child_pid):
+            time.sleep(0.05)
+        self.assertFalse(self._is_pid_running(child_pid), f"Child PID {child_pid} survived verification timeout")
+
+    def test_20_windows_terminate_process_tree_invokes_taskkill(self):
+        """20. On Windows, _terminate_process_tree invokes taskkill /F /T /PID and falls back to proc.kill()."""
+        fake_proc = mock.MagicMock()
+        fake_proc.pid = 43210
+        fake_proc.poll.return_value = None
+
+        with mock.patch("os.name", "nt"), mock.patch("scripts.coordinate_integration.subprocess.run") as mock_run:
+            CoordinatorVerifier._terminate_process_tree(fake_proc)
+
+        mock_run.assert_called_once()
+        cmd = mock_run.call_args[0][0]
+        self.assertEqual(cmd, ["taskkill", "/F", "/T", "/PID", "43210"])
+        fake_proc.kill.assert_called_once()
 
 
 if __name__ == "__main__":

@@ -3663,13 +3663,25 @@ class TestWorktreeCommitSubtask(TestSchedulerWorktreeGate):
             s, task_info = self._setup_verified_worktree_task(tmpdir, "st-01", allowed_files="outline.md")
             wt_path = Path(task_info["worktree_path"])
             content = "# Precision Content Hash Test\n"
-            (wt_path / "outline.md").write_text(content, encoding="utf-8")
+            with open(wt_path / "outline.md", "w", encoding="utf-8", newline="\n") as f:
+                f.write(content)
             from scripts.validate_platform_state import compute_file_content_signature
             expected_sha = compute_file_content_signature(wt_path / "outline.md")
 
             ok, msg = s.commit_worktree_subtask("st-01")
             self.assertTrue(ok)
-            stored_hashes = s.load_state()["task_states"]["st-01"]["task_commit_output_hashes"]
+            task_state = s.load_state()["task_states"]["st-01"]
+            stored_hashes = task_state["task_commit_output_hashes"]
+            commit_sha = task_state["task_commit_sha"]
+
+            blob_res = run_governed_git_cmd(
+                ["git", "cat-file", "blob", f"{commit_sha}:outline.md"],
+                cwd=wt_path,
+                check=True,
+                capture_output=True,
+            )
+            committed_blob_sha = hashlib.sha256(blob_res.stdout).hexdigest()
+            self.assertEqual(stored_hashes.get("outline.md"), committed_blob_sha)
             self.assertEqual(stored_hashes.get("outline.md"), expected_sha)
 
     def test_12_commit_worktree_subtask_failure_preserves_worktree_data(self):
@@ -4466,6 +4478,53 @@ class TestWorktreeCleanupCondition5ContentPreservation(TestWorktreeCommitSubtask
             self.assertFalse(can_clean, "Cleanup must be denied when rename metadata is inconsistent with producer contract!")
             self.assertIn("Condition 5 Violation", reason)
             self.assertIn("rename", reason.lower())
+
+    def test_14_autocrlf_crlf_working_tree_blob_hash_and_condition5_cleanup(self):
+        """Req 14: Under core.autocrlf=true, CRLF working-tree content records the LF Git blob SHA-256 and passes Condition 5 cleanup."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            self._init_git_repo(tmpdir)
+            run_governed_git_cmd(["git", "config", "--local", "core.autocrlf", "true"], cwd=tmpdir, check=True)
+            s, task_info = self._setup_verified_worktree_task(tmpdir, "st-01", allowed_files="outline.md")
+            wt_path = Path(task_info["worktree_path"])
+
+            crlf_bytes = b"# Autocrlf Heading\r\nLine two\r\n"
+            lf_bytes = b"# Autocrlf Heading\nLine two\n"
+            (wt_path / "outline.md").write_bytes(crlf_bytes)
+            expected_blob_sha = hashlib.sha256(lf_bytes).hexdigest()
+
+            ok, msg = s.commit_worktree_subtask("st-01")
+            self.assertTrue(ok, f"Commit failed: {msg}")
+            state = s.load_state()
+            task_state = state["task_states"]["st-01"]
+            commit_sha = task_state["task_commit_sha"]
+            stored_hashes = task_state["task_commit_output_hashes"]
+
+            blob_res = run_governed_git_cmd(
+                ["git", "cat-file", "blob", f"{commit_sha}:outline.md"],
+                cwd=wt_path,
+                check=True,
+                capture_output=True,
+            )
+            self.assertEqual(blob_res.stdout, lf_bytes)
+            self.assertEqual(hashlib.sha256(blob_res.stdout).hexdigest(), expected_blob_sha)
+            self.assertEqual(stored_hashes.get("outline.md"), expected_blob_sha)
+
+            # Merge into coordinator (checkout under core.autocrlf=true produces CRLF on disk)
+            branch_name = f"worktree/{s.branch_slug}/st-01"
+            run_governed_git_cmd(["git", "merge", "--no-ff", branch_name, "-m", "merge st-01"], cwd=tmpdir, check=True)
+            coord_bytes = (Path(tmpdir) / "outline.md").read_bytes()
+            self.assertIn(b"\r\n", coord_bytes)
+
+            state = s.load_state()
+            info = state["task_states"]["st-01"]
+            info["internal_state"] = "SUCCEEDED"
+            info["verification_passed"] = True
+            info["integration_status"] = "INTEGRATED"
+            s.save_state_atomic(state)
+
+            can_clean, reason = s.can_cleanup_worktree("st-01")
+            self.assertTrue(can_clean, f"Condition 5 cleanup should accept autocrlf CRLF checkout matching LF blob hash: {reason}")
+            self.assertIn("All 9 Cleanup Eligibility Predicate conditions satisfied", reason)
 
 
 class TestCoordinatorIntegrationGate(TestWorktreeCommitSubtask):
