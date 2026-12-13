@@ -30,7 +30,7 @@ python3 -B -m unittest discover -s tests -p "test_*.py" -v
 ### Platform-Specific Tests
 
 - **macOS / Linux / Windows host skips**: `TestLinuxCgroupV2Containment.test_linux_cgroup_kernel_backed_integration` skips on macOS and Windows; the 5 Windows Job Object tests in `TestWindowsJobObjectContainment` skip on Linux and macOS when the host OS lacks that kernel facility.
-- **GitHub Actions CI Matrix**: `.github/workflows/ci.yml` executes the complete suite across `ubuntu-latest` (Python 3.9, 3.10, 3.12), `macos-latest` (Python 3.10, 3.12), and `windows-latest` (Python 3.10, 3.12), enforcing that Linux cgroup v2 tests run unskipped on Ubuntu and all 5 `TestWindowsJobObjectContainment` tests run unskipped on Windows.
+- **GitHub Actions CI Matrix**: `.github/workflows/ci.yml` executes the complete suite across `ubuntu-24.04` (Python 3.9), `ubuntu-latest` (Python 3.10, 3.12), `macos-latest` (Python 3.10, 3.12), and `windows-latest` (Python 3.10, 3.12), enforcing that Linux cgroup v2 tests run unskipped on Ubuntu and all 5 `TestWindowsJobObjectContainment` tests run unskipped on Windows.
 
 ## Pull Request Checklist
 

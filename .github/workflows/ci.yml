@@ -22,7 +22,7 @@ jobs:
         os: [ubuntu-latest, macos-latest]
         python-version: ["3.10", "3.12"]
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             python-version: "3.9"
 
     steps:
@@ -94,8 +94,16 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           cat <<'EOF' > /tmp/run_cgroup_ci.py
+          import os
           import sys
           import unittest
+
+          if len(sys.argv) < 2 or not sys.argv[1]:
+              raise SystemExit("Usage: run_cgroup_ci.py <repo_root>")
+          repo_root = os.path.abspath(sys.argv[1])
+          if repo_root not in sys.path:
+              sys.path.insert(0, repo_root)
+          os.chdir(repo_root)
 
           suite = unittest.defaultTestLoader.loadTestsFromName(
               "tests.test_schedule_task_dag.TestLinuxCgroupV2Containment"
@@ -110,12 +118,13 @@ jobs:
           EOF
           uid="$(id -u)"
           gid="$(id -g)"
+          repo_root="$PWD"
           if systemd-run --user --scope --quiet -p Delegate=yes true 2>/dev/null; then
-              systemd-run --user --scope --quiet -p Delegate=yes python3 -B /tmp/run_cgroup_ci.py
+              systemd-run --user --scope --quiet -p Delegate=yes python3 -B /tmp/run_cgroup_ci.py "$repo_root"
           elif sudo -n systemd-run --scope --quiet -p Delegate=yes "--uid=${uid}" "--gid=${gid}" true 2>/dev/null; then
-              sudo -n systemd-run --scope --quiet -p Delegate=yes "--uid=${uid}" "--gid=${gid}" python3 -B /tmp/run_cgroup_ci.py
+              sudo -n systemd-run --scope --quiet -p Delegate=yes "--uid=${uid}" "--gid=${gid}" python3 -B /tmp/run_cgroup_ci.py "$repo_root"
           else
-              python3 -B /tmp/run_cgroup_ci.py
+              python3 -B /tmp/run_cgroup_ci.py "$repo_root"
           fi
 
       - name: Run empty-repo bootstrap, example adoption, and generic E2E orchestration tests
@@ -129,6 +138,8 @@ jobs:
   windows:
     name: windows-latest (Python ${{ matrix.python-version }})
     runs-on: windows-latest
+    env:
+      PYTHONUTF8: "1"
     strategy:
       fail-fast: false
       matrix:

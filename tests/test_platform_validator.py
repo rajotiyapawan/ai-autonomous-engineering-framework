@@ -12,6 +12,8 @@ Usage:
 
 import os
 import sys
+import io
+import contextlib
 import json
 import copy
 import time
@@ -58,6 +60,8 @@ from scripts.validate_platform_state import (
     generate_and_validate_specification,
     parse_requirements_from_plan,
     run_validation,
+    _configure_stdio_streams,
+    _safe_print,
     SUBTASK_TELEMETRY_SCHEMA_PATH,
     BASELINE_MANIFEST_NAME,
     REQUIRED_PLAN_HEADERS,
@@ -5008,6 +5012,60 @@ class TestPhase2Integration(unittest.TestCase):
             )
             repo_path = self._init_git_repo_with_schemas_and_config(tmpdir, write_config=True, config_dict=cfg_fail)
             self.assertEqual(run_validation(repo_root=repo_path, require_plan=False), 1)
+
+    def test_run_validation_handles_strict_cp1252_stdout_for_pass_and_fail_paths(self):
+        with tempfile.TemporaryDirectory() as tmpdir_pass:
+            repo_pass = self._init_git_repo_with_schemas_and_config(tmpdir_pass, write_config=True)
+            pass_buf = io.BytesIO()
+            pass_stream = io.TextIOWrapper(pass_buf, encoding="cp1252", errors="strict")
+            try:
+                with contextlib.redirect_stdout(pass_stream):
+                    rc_pass = run_validation(repo_root=repo_pass, require_plan=False)
+                    pass_stream.flush()
+                pass_output = pass_buf.getvalue().decode("cp1252")
+            finally:
+                pass_stream.detach()
+            self.assertEqual(rc_pass, 0)
+            self.assertIn("Canonical project contract & docs verified", pass_output)
+            self.assertIn("Platform State Validation PASSED: All contracts satisfied!", pass_output)
+
+        with tempfile.TemporaryDirectory() as tmpdir_fail:
+            repo_fail = self._init_git_repo_with_schemas_and_config(tmpdir_fail, write_config=False)
+            fail_buf = io.BytesIO()
+            fail_stream = io.TextIOWrapper(fail_buf, encoding="cp1252", errors="strict")
+            try:
+                with contextlib.redirect_stdout(fail_stream):
+                    rc_fail = run_validation(repo_root=repo_fail, require_plan=False)
+                    fail_stream.flush()
+                fail_output = fail_buf.getvalue().decode("cp1252")
+            finally:
+                fail_stream.detach()
+            self.assertEqual(rc_fail, 1)
+            self.assertIn("Platform State Validation FAILED:", fail_output)
+            self.assertIn("ERR_PROJECT_CONFIG_MISSING", fail_output)
+
+    def test_configure_stdio_streams_and_safe_print_compatible_with_stringio_and_reconfigurable_streams(self):
+        string_out = io.StringIO()
+        string_err = io.StringIO()
+        with contextlib.redirect_stdout(string_out), contextlib.redirect_stderr(string_err):
+            _configure_stdio_streams()
+            _safe_print("✅ Status OK", "—", "info")
+        self.assertIn("Status OK", string_out.getvalue())
+
+        out_buf = io.BytesIO()
+        err_buf = io.BytesIO()
+        cp1252_out = io.TextIOWrapper(out_buf, encoding="cp1252", errors="strict")
+        cp1252_err = io.TextIOWrapper(err_buf, encoding="cp1252", errors="strict")
+        try:
+            with contextlib.redirect_stdout(cp1252_out), contextlib.redirect_stderr(cp1252_err):
+                _configure_stdio_streams()
+                print("✅ UTF-8 reconfigured output")
+                cp1252_out.flush()
+            reconfigured_output = out_buf.getvalue().decode("utf-8")
+        finally:
+            cp1252_out.detach()
+            cp1252_err.detach()
+        self.assertIn("UTF-8 reconfigured output", reconfigured_output)
 
 
 if __name__ == "__main__":

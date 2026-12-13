@@ -2454,10 +2454,45 @@ def validate_approval_manifest_file(work_dir, repo_root):
     return errors
 
 
+def _configure_stdio_streams():
+    """
+    Configures stdout/stderr to UTF-8 with replacement error handling when supported
+    (e.g., TextIOWrapper), preventing UnicodeEncodeError on Windows CP1252 consoles
+    while remaining safe for StringIO or custom streams lacking .reconfigure().
+    """
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None and callable(getattr(stream, "reconfigure", None)):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
+def _safe_print(*args, **kwargs):
+    """
+    Prints status output safely across non-UTF-8 console encodings (e.g., Windows cp1252).
+    Preserves exact UTF-8 output when supported and degrades unencodable glyphs via
+    replacement characters rather than raising UnicodeEncodeError.
+    """
+    try:
+        print(*args, **kwargs)
+    except UnicodeEncodeError:
+        stream = kwargs.get("file")
+        if stream is None:
+            stream = sys.stdout
+        sep = kwargs.get("sep", " ")
+        end = kwargs.get("end", "\n")
+        flush = kwargs.get("flush", False)
+        encoding = getattr(stream, "encoding", None) or "ascii"
+        rendered = (sep if sep is not None else " ").join(str(arg) for arg in args)
+        safe_rendered = rendered.encode(encoding, errors="replace").decode(encoding, errors="replace")
+        print(safe_rendered, end=end, file=stream, flush=flush)
+
+
 def run_validation(repo_root=None, require_plan=False):
     root = get_git_root(repo_root)
-    print("=== Autonomous Engineering Framework State Validator ===")
-    print(f"Repository Root: {root}")
+    _safe_print("=== Autonomous Engineering Framework State Validator ===")
+    _safe_print(f"Repository Root: {root}")
 
     all_errors = []
     project_config = None
@@ -2466,7 +2501,7 @@ def run_validation(repo_root=None, require_plan=False):
     try:
         project_config = load_project_config(root, verify_docs=True)
         resolve_verification_commands(project_config)
-        print(f"✅ Canonical project contract & docs verified ({project_config.project.name})")
+        _safe_print(f"✅ Canonical project contract & docs verified ({project_config.project.name})")
     except ProjectContractError as err:
         all_errors.append(f"{err.code}: {err.message}")
         for d in err.details:
@@ -2483,7 +2518,7 @@ def run_validation(repo_root=None, require_plan=False):
             has_valid_version = "1.0.0" in version_enum or schema_json.get("schema_version") == "1.0.0"
 
             if has_valid_schema_uri and has_valid_version:
-                print(f"✅ Canonical Subtask Telemetry Schema v1.0.0 verified: {SUBTASK_TELEMETRY_SCHEMA_PATH}")
+                _safe_print(f"✅ Canonical Subtask Telemetry Schema v1.0.0 verified: {SUBTASK_TELEMETRY_SCHEMA_PATH}")
             else:
                 all_errors.append(f"Subtask Telemetry Schema at {SUBTASK_TELEMETRY_SCHEMA_PATH} has invalid $schema or schema_version")
         except Exception as e:
@@ -2496,7 +2531,7 @@ def run_validation(repo_root=None, require_plan=False):
         try:
             spec_schema_json = json.loads(spec_schema_file.read_text(encoding="utf-8"))
             if spec_schema_json.get("$schema") == "http://json-schema.org/draft-07/schema#":
-                print("✅ Canonical Structured Specification Schema v1.0.0 verified: ai/core/schemas/specification.schema.json")
+                _safe_print("✅ Canonical Structured Specification Schema v1.0.0 verified: ai/core/schemas/specification.schema.json")
             else:
                 all_errors.append("Structured Specification Schema has invalid $schema")
         except Exception as e:
@@ -2507,7 +2542,7 @@ def run_validation(repo_root=None, require_plan=False):
     if struct_errors:
         all_errors.extend(struct_errors)
     for adv in struct_advisories:
-        print(f"ℹ️  {adv}")
+        _safe_print(f"ℹ️  {adv}")
 
     # 2b. Autonomous AI Artifact Lifecycle & Manifest Validation
     if manage_ai_artifacts:
@@ -2515,15 +2550,15 @@ def run_validation(repo_root=None, require_plan=False):
         if art_errors:
             all_errors.extend(art_errors)
         for w in art_warnings:
-            print(f"ℹ️  [Artifact Governance] {w}")
+            _safe_print(f"ℹ️  [Artifact Governance] {w}")
 
     # 3. Branch & Active Task State
     branch, branch_err = get_git_branch(root)
     if branch_err or not branch:
-        print(f"⚠️  Git Branch Notice: {branch_err or 'Unknown branch'} (Skipping branch-slug directory checks)")
+        _safe_print(f"⚠️  Git Branch Notice: {branch_err or 'Unknown branch'} (Skipping branch-slug directory checks)")
     else:
         branch_slug = branch.replace("/", "-")
-        print(f"Active Branch: {branch} (Slug: {branch_slug})")
+        _safe_print(f"Active Branch: {branch} (Slug: {branch_slug})")
 
         work_dir = root / "ai" / "work" / branch_slug
         plan_path = work_dir / "plan.md"
@@ -2547,7 +2582,7 @@ def run_validation(repo_root=None, require_plan=False):
                 if not is_spec_valid:
                     all_errors.append(f"Structured specification validation failed at {spec_path.relative_to(root)}: {spec_errs}")
                 else:
-                    print(f"✅ Structured Specification verified: {spec_path.relative_to(root)}")
+                    _safe_print(f"✅ Structured Specification verified: {spec_path.relative_to(root)}")
                     subtask_reqs = {}
                     telemetries = []
                     subtasks_dir = work_dir / "subtasks"
@@ -2576,7 +2611,7 @@ def run_validation(repo_root=None, require_plan=False):
                     if not cov_valid:
                         all_errors.extend(cov_errs)
                     for w in cov_warns:
-                        print(f"⚠️  [Specification Coverage Warning] {w}")
+                        _safe_print(f"⚠️  [Specification Coverage Warning] {w}")
 
                     # Validate acceptance criteria closure in strict mode
                     closure_res = validate_acceptance_criteria_closure(root, branch_slug, strict_mode=True)
@@ -2584,7 +2619,7 @@ def run_validation(repo_root=None, require_plan=False):
                         for err in closure_res["errors"]:
                             all_errors.append(f"Acceptance Criteria Closure Error: {err}")
                     else:
-                        print(f"✅ Acceptance Criteria Closure verified: outcome = {closure_res['outcome']}")
+                        _safe_print(f"✅ Acceptance Criteria Closure verified: outcome = {closure_res['outcome']}")
             except Exception as e:
                 all_errors.append(f"Structured specification file at {spec_path.relative_to(root)} is malformed or unreadable: {e}")
 
@@ -2593,7 +2628,7 @@ def run_validation(repo_root=None, require_plan=False):
             if plan_errors:
                 all_errors.extend(plan_errors)
             else:
-                print(f"✅ Active Task Plan verified: {plan_path.relative_to(root)}")
+                _safe_print(f"✅ Active Task Plan verified: {plan_path.relative_to(root)}")
 
             try:
                 plan_content = plan_path.read_text(encoding="utf-8")
@@ -2603,7 +2638,7 @@ def run_validation(repo_root=None, require_plan=False):
             if require_plan:
                 all_errors.append(f"Active task plan required (--require-plan) but missing at {plan_path.relative_to(root)}")
             else:
-                print(f"ℹ️  No active task plan found at {plan_path.relative_to(root)} (Advisory mode)")
+                _safe_print(f"ℹ️  No active task plan found at {plan_path.relative_to(root)} (Advisory mode)")
 
         if handoffs_dir.exists():
             handoff_files = sorted([f for f in handoffs_dir.glob("*.md") if f.is_file()])
@@ -2613,14 +2648,14 @@ def run_validation(repo_root=None, require_plan=False):
                 if handoff_errors:
                     all_errors.extend(handoff_errors)
                 else:
-                    print(f"✅ Latest Session Handoff verified: {latest_handoff.relative_to(root)}")
+                    _safe_print(f"✅ Latest Session Handoff verified: {latest_handoff.relative_to(root)}")
 
                 try:
                     handoff_content = latest_handoff.read_text(encoding="utf-8")
                 except Exception:
                     pass
             else:
-                print("ℹ️  No handoff files found in handoffs directory")
+                _safe_print("ℹ️  No handoff files found in handoffs directory")
 
         # 4. Proof of failure check if plan content exists
         if plan_content:
@@ -2654,11 +2689,11 @@ def run_validation(repo_root=None, require_plan=False):
                 all_errors.extend(app_errors)
 
             if subtask_count > 0 and not all_errors:
-                print(f"✅ Active Subtask Plans & DAG verified: {subtask_count} subtask plan(s) in {subtasks_dir.relative_to(root)}")
+                _safe_print(f"✅ Active Subtask Plans & DAG verified: {subtask_count} subtask plan(s) in {subtasks_dir.relative_to(root)}")
 
             st_advisories = validate_subtask_ownership_conflicts(subtasks_dir, root)
             for st_adv in st_advisories:
-                print(f"ℹ️  {st_adv}")
+                _safe_print(f"ℹ️  {st_adv}")
 
         # 5b. Baseline-Aware File Boundary Enforcement (P1)
         subtask_metas = []
@@ -2690,7 +2725,7 @@ def run_validation(repo_root=None, require_plan=False):
                     if ownership_errors:
                         all_errors.extend(ownership_errors)
                     else:
-                        print(f"✅ Baseline-aware file boundaries verified ({len(task_delta)} task-introduced delta file(s))")
+                        _safe_print(f"✅ Baseline-aware file boundaries verified ({len(task_delta)} task-introduced delta file(s))")
 
         # 6. Opt-In Validation Adapters (static_mock_cleanup & custom_validators)
         if project_config is not None:
@@ -2711,7 +2746,7 @@ def run_validation(repo_root=None, require_plan=False):
                 if mockk_errors:
                     all_errors.extend(mockk_errors)
                 elif modified_tests:
-                    print(f"✅ Static mock cleanup adapter verified in {len(modified_tests)} modified test file(s)")
+                    _safe_print(f"✅ Static mock cleanup adapter verified in {len(modified_tests)} modified test file(s)")
 
             for custom_val in project_config.validation_adapters.custom_validators:
                 if not custom_val.enabled:
@@ -2732,27 +2767,28 @@ def run_validation(repo_root=None, require_plan=False):
                         if custom_val.fail_on_error:
                             all_errors.append(msg)
                         else:
-                            print(f"⚠️  {msg}")
+                            _safe_print(f"⚠️  {msg}")
                     else:
-                        print(f"✅ Custom validator '{custom_val.id}' passed")
+                        _safe_print(f"✅ Custom validator '{custom_val.id}' passed")
                 except Exception as exc:
                     msg = f"Custom validator '{custom_val.id}' execution error: {exc}"
                     if custom_val.fail_on_error:
                         all_errors.append(msg)
                     else:
-                        print(f"⚠️  {msg}")
+                        _safe_print(f"⚠️  {msg}")
 
     if all_errors:
-        print("\n❌ Platform State Validation FAILED:")
+        _safe_print("\n❌ Platform State Validation FAILED:")
         for err in all_errors:
-            print(f"  • {err}")
+            _safe_print(f"  • {err}")
         return 1
     else:
-        print("\n🎉 Platform State Validation PASSED: All contracts satisfied!")
+        _safe_print("\n🎉 Platform State Validation PASSED: All contracts satisfied!")
         return 0
 
 
 if __name__ == "__main__":
+    _configure_stdio_streams()
     parser = argparse.ArgumentParser(description="Platform State & Governance Validator")
     parser.add_argument("--repo-root", type=str, help="Repository root directory")
     parser.add_argument("--require-plan", action="store_true", help="Require an active task plan to be present")
