@@ -1,0 +1,9 @@
+# Keep local agent scratch and runtime scheduler lock/state artifacts out of git
+.local/
+*.tmp
+*.log
+**/.scheduler_state.lock
+**/.scheduler_state.json
+**/.scheduler_events.jsonl
+**/.approval_manifest.json
+**/.baseline_manifest.json

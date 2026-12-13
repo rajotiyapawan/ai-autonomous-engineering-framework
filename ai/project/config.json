@@ -1,0 +1,130 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "schema_version": "1.0.0",
+  "project": {
+    "name": "ai-autonomous-engineering-framework",
+    "description": "Project-agnostic autonomous AI engineering orchestration, safety, and verification framework.",
+    "default_branch": "main",
+    "primary_languages": ["python", "markdown"],
+    "build_system": "python"
+  },
+  "paths": {
+    "production_paths": [
+      "ai/core/",
+      "scripts/",
+      "templates/"
+    ],
+    "test_paths": [
+      "tests/",
+      "scripts/test_*.py"
+    ],
+    "non_production_paths": [
+      "ai/project/",
+      "ai/work/",
+      "docs/",
+      "examples/",
+      "README.md",
+      "LICENSE",
+      "NOTICE",
+      "CONTRIBUTING.md"
+    ],
+    "production_config_files": [
+      "ai/core/schemas/project-config.schema.json",
+      "ai/project/config.json"
+    ],
+    "default_forbidden_paths": []
+  },
+  "verification": {
+    "post_integration_commands": [
+      {
+        "name": "python-contract-tests",
+        "command": [
+          "python3",
+          "-B",
+          "-m",
+          "unittest",
+          "discover",
+          "-s",
+          "tests",
+          "-p",
+          "test_*.py"
+        ],
+        "timeout_seconds": 300
+      }
+    ],
+    "targeted_test_command_hint": "python3 -B -m unittest tests.<module>",
+    "build_serialization": {
+      "enabled": false,
+      "lock_name": "python_test_suite"
+    }
+  },
+  "documentation": {
+    "required_paths": [
+      "ai/project/overview.md",
+      "ai/project/architecture.md",
+      "ai/project/conventions.md",
+      "ai/project/build-and-test.md",
+      "ai/project/test-blockers.md"
+    ],
+    "optional_paths": [
+      "ai/project/README.md"
+    ],
+    "testing_guide_path": null,
+    "decisions_dir": "ai/project/decisions/"
+  },
+  "cleanup": {
+    "ignored_build_paths": [
+      "__pycache__/",
+      ".pytest_cache/",
+      "build/",
+      "dist/"
+    ],
+    "ignored_file_extensions": [
+      ".pyc",
+      ".pyo",
+      ".pyd",
+      ".log",
+      ".tmp"
+    ],
+    "path_extension_allowlists": {
+      "__pycache__/": [".pyc", ".pyo", ".pyd"],
+      "build/": [".log", ".tmp", ".txt", ".json"]
+    },
+    "always_ignored_files": [
+      ".DS_Store",
+      "Thumbs.db"
+    ]
+  },
+  "worktree": {
+    "strategy": "sibling",
+    "nested_dir": ".worktrees",
+    "branch_prefix": "worktree",
+    "max_workers": 4,
+    "cleanup_require_operator_auth": false
+  },
+  "validation_adapters": {
+    "static_mock_cleanup": {
+      "enabled": false
+    },
+    "compilation_error_detection": {
+      "enabled": false
+    },
+    "custom_validators": [
+      {
+        "id": "project-contract-schema",
+        "enabled": true,
+        "description": "Validates ai/project/config.json against ai/core/schemas/project-config.schema.json.",
+        "command": [
+          "python3",
+          "-B",
+          "scripts/project_contract.py",
+          "--repo-root",
+          ".",
+          "--verify-docs"
+        ],
+        "timeout_seconds": 30,
+        "fail_on_error": true
+      }
+    ]
+  }
+}

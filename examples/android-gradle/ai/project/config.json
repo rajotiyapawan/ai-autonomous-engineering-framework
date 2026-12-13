@@ -1,0 +1,111 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "schema_version": "1.0.0",
+  "project": {
+    "name": "android-sample-app",
+    "description": "Sample Android Gradle Kotlin application demonstrating framework integration.",
+    "default_branch": "main",
+    "primary_languages": ["kotlin"],
+    "build_system": "gradle"
+  },
+  "paths": {
+    "production_paths": [
+      "app/src/main/"
+    ],
+    "test_paths": [
+      "*/src/test*",
+      "*/src/androidTest*"
+    ],
+    "non_production_paths": [
+      "ai/",
+      "docs/",
+      "scripts/",
+      "README.md"
+    ],
+    "production_config_files": [
+      "settings.gradle.kts",
+      "build.gradle.kts",
+      "app/build.gradle.kts",
+      "gradle/libs.versions.toml"
+    ],
+    "default_forbidden_paths": [
+      "app/src/main/"
+    ]
+  },
+  "verification": {
+    "post_integration_commands": [
+      {
+        "name": "app-unit-tests",
+        "command": [
+          "./gradlew",
+          ":app:testDebugUnitTest"
+        ],
+        "timeout_seconds": 900,
+        "unset_env_vars": [
+          "ANDROID_PREFS_ROOT"
+        ]
+      }
+    ],
+    "targeted_test_command_hint": "./gradlew :app:testDebugUnitTest --tests com.example.androidsample.GreetingFormatterTest",
+    "build_serialization": {
+      "enabled": true,
+      "lock_name": "gradle_build_lock"
+    }
+  },
+  "documentation": {
+    "required_paths": [
+      "ai/project/overview.md",
+      "ai/project/architecture.md",
+      "ai/project/conventions.md",
+      "ai/project/build-and-test.md",
+      "ai/project/test-blockers.md"
+    ],
+    "optional_paths": [],
+    "testing_guide_path": "ai/project/testing-guide.md",
+    "decisions_dir": "ai/project/decisions/"
+  },
+  "cleanup": {
+    "ignored_build_paths": [
+      "build/",
+      "app/build/",
+      ".gradle/",
+      ".idea/shelf/"
+    ],
+    "ignored_file_extensions": [
+      ".class",
+      ".jar",
+      ".aar",
+      ".log",
+      ".tmp"
+    ],
+    "path_extension_allowlists": {
+      ".gradle/": [".bin", ".lock", ".lck", ".properties", ".cache", ".log"],
+      "app/build/": [".class", ".jar", ".xml", ".json", ".txt"]
+    },
+    "always_ignored_files": [
+      ".DS_Store",
+      ".idea/workspace.xml"
+    ]
+  },
+  "worktree": {
+    "strategy": "sibling",
+    "nested_dir": ".worktrees",
+    "branch_prefix": "worktree",
+    "max_workers": 4,
+    "cleanup_require_operator_auth": false
+  },
+  "validation_adapters": {
+    "static_mock_cleanup": {
+      "enabled": true,
+      "file_extensions": [".kt", ".java"],
+      "test_path_patterns": ["*/src/test/*", "*/src/androidTest/*"],
+      "setup_patterns": ["mockkStatic(", "mockkObject(", "mockkConstructor("],
+      "cleanup_patterns": ["unmockkAll(", "unmockkStatic(", "unmockkObject("]
+    },
+    "compilation_error_detection": {
+      "enabled": true,
+      "error_patterns": ["Unresolved reference", "BUILD FAILED", "KAPT FAILED"]
+    },
+    "custom_validators": []
+  }
+}

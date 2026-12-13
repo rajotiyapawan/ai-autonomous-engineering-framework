@@ -1,0 +1,93 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "schema_version": "1.0.0",
+  "project": {
+    "name": "my-project",
+    "description": "Replace with a concise summary of your repository.",
+    "default_branch": "main",
+    "primary_languages": ["replace-me"],
+    "build_system": "custom"
+  },
+  "paths": {
+    "production_paths": [
+      "src/"
+    ],
+    "test_paths": [
+      "tests/"
+    ],
+    "non_production_paths": [
+      "ai/",
+      "docs/",
+      "scripts/"
+    ],
+    "production_config_files": [],
+    "default_forbidden_paths": [
+      "src/"
+    ]
+  },
+  "verification": {
+    "post_integration_commands": [
+      {
+        "name": "primary-test-suite",
+        "command": [
+          "<your-test-runner>",
+          "<arg1>"
+        ],
+        "timeout_seconds": 600
+      }
+    ],
+    "targeted_test_command_hint": "<your-test-runner> <target-test>",
+    "build_serialization": {
+      "enabled": false,
+      "lock_name": "default_build_lock"
+    }
+  },
+  "documentation": {
+    "required_paths": [
+      "ai/project/overview.md",
+      "ai/project/architecture.md",
+      "ai/project/conventions.md",
+      "ai/project/build-and-test.md",
+      "ai/project/test-blockers.md"
+    ],
+    "optional_paths": [
+      "ai/project/README.md",
+      "ai/project/glossary.md"
+    ],
+    "testing_guide_path": null,
+    "decisions_dir": "ai/project/decisions/"
+  },
+  "cleanup": {
+    "ignored_build_paths": [
+      "build/",
+      "dist/"
+    ],
+    "ignored_file_extensions": [
+      ".log",
+      ".tmp"
+    ],
+    "path_extension_allowlists": {
+      "build/": [".log", ".tmp", ".txt", ".json"]
+    },
+    "always_ignored_files": [
+      ".DS_Store",
+      "Thumbs.db"
+    ]
+  },
+  "worktree": {
+    "strategy": "sibling",
+    "nested_dir": ".worktrees",
+    "branch_prefix": "worktree",
+    "max_workers": 4,
+    "cleanup_require_operator_auth": false
+  },
+  "validation_adapters": {
+    "static_mock_cleanup": {
+      "enabled": false
+    },
+    "compilation_error_detection": {
+      "enabled": false
+    },
+    "custom_validators": []
+  }
+}

@@ -1,0 +1,230 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://raw.githubusercontent.com/rajotiyapawan/ai-autonomous-engineering-framework/main/ai/core/schemas/subtask-telemetry.schema.json",
+  "title": "SubtaskTelemetrySchema",
+  "description": "Versioned structured subtask telemetry schema v1.0.0 standardizing machine-readable subtask completion metrics while strictly segregating agent-reported claims from runtime-observed evidence.",
+  "type": "object",
+  "required": [
+    "$schema",
+    "schema_version",
+    "task_id",
+    "status",
+    "agent_reported",
+    "runtime_observed"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "requirement_refs": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^REQ-\\d{3}$"
+      },
+      "description": "Optional list of requirement IDs satisfied by this subtask."
+    },
+    "verification_refs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "acceptance_criterion_id",
+          "test_reference",
+          "result",
+          "evidence_reference"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "acceptance_criterion_id": {
+            "type": "string",
+            "pattern": "^REQ-\\d{3}-AC-\\d{3}$"
+          },
+          "test_reference": {
+            "type": "string",
+            "minLength": 1
+          },
+          "result": {
+            "type": "string",
+            "enum": ["passed", "failed"]
+          },
+          "evidence_reference": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      },
+      "description": "Optional list of verification references mapping acceptance criteria to test execution evidence."
+    },
+    "$schema": {
+      "type": "string",
+      "const": "http://json-schema.org/draft-07/schema#",
+      "description": "JSON Schema draft-07 URI."
+    },
+    "schema_version": {
+      "type": "string",
+      "enum": [
+        "1.0.0"
+      ],
+      "pattern": "^\\d+\\.\\d+\\.\\d+$",
+      "description": "Explicit semver schema version."
+    },
+    "task_id": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[a-zA-Z0-9_-]+$",
+      "description": "Non-empty task or subtask identifier matching framework naming conventions (e.g. 'st-01', 'st-02', 'feature-auth')."
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "COMPLETED",
+        "FAILED",
+        "BLOCKED",
+        "CANCELLED",
+        "IN_PROGRESS"
+      ],
+      "description": "Finite enumeration of subtask completion/lifecycle outcomes."
+    },
+    "agent_reported": {
+      "type": "object",
+      "description": "Self-reported completion claims made by the executing AI agent. Cannot be treated as verified runtime truth.",
+      "required": [
+        "summary",
+        "completion_claimed",
+        "reported_timestamp_utc"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "summary": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Human-readable summary of agent work and claimed outcome."
+        },
+        "completion_claimed": {
+          "type": "boolean",
+          "description": "True if agent asserts the subtask is finished, false otherwise."
+        },
+        "reported_timestamp_utc": {
+          "type": "string",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}",
+          "description": "ISO8601 UTC timestamp when agent reported completion."
+        },
+        "artifacts_modified": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Optional list of file paths claimed to be modified by agent."
+        }
+      }
+    },
+    "runtime_observed": {
+      "type": "object",
+      "description": "Objective evidence captured independently by the execution environment or validator. Segregated from agent assertions.",
+      "required": [
+        "evidence_observed",
+        "verification_passed"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "evidence_observed": {
+          "type": "boolean",
+          "description": "True if the runtime environment observed execution evidence, false if unobserved."
+        },
+        "verification_passed": {
+          "type": "boolean",
+          "description": "True if automated verification/governance commands passed, false otherwise."
+        },
+        "exit_code": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "description": "Observed process exit code (e.g., 0 for success, non-zero for failure)."
+        },
+        "executed_commands": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "description": "List of commands actually observed running in the environment."
+        },
+        "observed_timestamp_utc": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}",
+          "description": "ISO8601 UTC timestamp when runtime evidence was recorded."
+        },
+        "error_log_summary": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Optional summary of observed error or failure logs."
+        },
+        "resource_telemetry": {
+          "type": ["object", "null"],
+          "description": "Optional canonical resource telemetry covering CPU, memory, and process metrics captured from OS containment mechanisms.",
+          "additionalProperties": false,
+          "properties": {
+            "cpu_cumulative_user_ms": { "type": ["integer", "null"] },
+            "cpu_cumulative_kernel_ms": { "type": ["integer", "null"] },
+            "memory_current_bytes": { "type": ["integer", "null"] },
+            "memory_peak_bytes": { "type": ["integer", "null"] },
+            "active_processes": { "type": ["integer", "null"] },
+            "total_processes": { "type": ["integer", "null"] },
+            "availability": {
+              "type": "object",
+              "required": ["cpu_available", "memory_available", "process_available"],
+              "additionalProperties": false,
+              "properties": {
+                "cpu_available": { "type": "boolean" },
+                "cpu_capability_reason": { "type": ["string", "null"] },
+                "memory_available": { "type": "boolean" },
+                "memory_capability_reason": { "type": ["string", "null"] },
+                "process_available": { "type": "boolean" },
+                "process_capability_reason": { "type": ["string", "null"] }
+              }
+            },
+            "metadata": {
+              "type": "object",
+              "required": ["metric_source", "platform"],
+              "additionalProperties": false,
+              "properties": {
+                "metric_source": { "type": "string", "enum": ["WINDOWS_JOB_OBJECT", "CGROUP_V2", "UNAVAILABLE"] },
+                "platform": { "type": "string" }
+              }
+            }
+          }
+        },
+        "isolation_telemetry": {
+          "type": ["object", "null"],
+          "description": "Unified isolation and resource telemetry captured across Windows Job Objects and Linux cgroup v2 mechanisms.",
+          "additionalProperties": false,
+          "properties": {
+            "platform": { "type": "string" },
+            "isolation_mechanism": { "type": "string", "enum": ["WINDOWS_JOB_OBJECT", "CGROUP_V2", "UNSUPPORTED", "UNAVAILABLE"] },
+            "capability": { "type": "string", "enum": ["SUPPORTED", "UNSUPPORTED", "UNAVAILABLE"] },
+            "containment_status": { "type": "string", "enum": ["CONTAINED", "UNCONTAINED", "ESTABLISHMENT_FAILED", "NOT_ATTEMPTED", "UNKNOWN"] },
+            "telemetry_status": { "type": "string", "enum": ["SUCCESS", "PARTIAL", "FAILED", "NOT_COLLECTED"] },
+            "workload_isolation_id": { "type": ["string", "null"] },
+            "cleanup_outcome": {
+              "type": "object",
+              "required": ["cleanup_status", "residual_resources_preserved"],
+              "additionalProperties": false,
+              "properties": {
+                "cleanup_status": { "type": "string", "enum": ["SUCCESS", "SKIPPED_UNSAFE", "FAILED", "NOT_REQUIRED"] },
+                "residual_resources_preserved": { "type": "boolean" },
+                "diagnostic_reason": { "type": ["string", "null"] }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,7 @@
+// Copyright 2026 Pawan Kumar Rajotiya
+// SPDX-License-Identifier: Apache-2.0
+
+plugins {
+    alias(libs.plugins.android.application) apply false
+    alias(libs.plugins.kotlin.android) apply false
+}

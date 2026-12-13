@@ -1,0 +1,206 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://raw.githubusercontent.com/rajotiyapawan/ai-autonomous-engineering-framework/main/ai/core/schemas/execution-report.schema.json",
+  "title": "ExecutionReportSchema",
+  "description": "Canonical workflow-level execution report schema v1.0.0 standardizing execution modes, verdict rules, evidence provenance, and schema boundaries across PARALLEL, BATCHED_INVOCATION, SYNCHRONOUS_FALLBACK, and DIRECT_CONVERSATIONAL_INSPECTION.",
+  "type": "object",
+  "required": [
+    "$schema",
+    "schema_version",
+    "execution_mode",
+    "final_verdict",
+    "scheduler_ledger_availability",
+    "timestamp_provenance",
+    "verification_gate_results",
+    "completion_status"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "const": "http://json-schema.org/draft-07/schema#"
+    },
+    "schema_version": {
+      "type": "string",
+      "enum": ["1.0.0"]
+    },
+    "execution_mode": {
+      "type": "string",
+      "enum": [
+        "PARALLEL",
+        "BATCHED_INVOCATION",
+        "SYNCHRONOUS_FALLBACK",
+        "DIRECT_CONVERSATIONAL_INSPECTION"
+      ],
+      "description": "Defines exactly one primary execution mode per run."
+    },
+    "final_verdict": {
+      "type": "string",
+      "enum": [
+        "PASS_OPERATIONAL_WORKFLOW",
+        "PASS_SAFE_FALLBACK",
+        "CONDITIONALLY_PASS",
+        "FAIL_OPERATIONAL_WORKFLOW"
+      ],
+      "description": "Workflow completion verdict adhering to execution-mode matrix rules."
+    },
+    "scheduler_identities": {
+      "type": ["object", "null"],
+      "description": "Scheduler run_id, task, attempt, and dispatch identities. Required for PARALLEL and BATCHED_INVOCATION when actual records exist; MUST be null or omitted for SYNCHRONOUS_FALLBACK and DIRECT_CONVERSATIONAL_INSPECTION.",
+      "additionalProperties": false,
+      "properties": {
+        "run_id": { "type": "string", "minLength": 1 },
+        "task_id": { "type": "string", "minLength": 1 },
+        "attempt_id": { "type": "string", "minLength": 1 },
+        "dispatch_id": { "type": "string", "minLength": 1 }
+      }
+    },
+    "scheduler_ledger_availability": {
+      "type": "string",
+      "enum": ["AVAILABLE", "UNAVAILABLE"],
+      "description": "Indicates whether durable persisted scheduler event records exist (.scheduler_events.jsonl)."
+    },
+    "tool_invocation_evidence": {
+      "type": "object",
+      "required": ["invocation_count", "provenance"],
+      "additionalProperties": false,
+      "properties": {
+        "invocation_count": { "type": "integer", "minimum": 0 },
+        "provenance": {
+          "type": "string",
+          "enum": ["HOST_OBSERVED", "CONVERSATIONAL_OBSERVED", "UNAVAILABLE"]
+        }
+      }
+    },
+    "worker_execution_evidence": {
+      "type": "object",
+      "required": ["independent_worker_interval_verified", "provenance"],
+      "additionalProperties": false,
+      "properties": {
+        "independent_worker_interval_verified": { "type": "boolean" },
+        "provenance": {
+          "type": "string",
+          "enum": ["VERIFIED", "UNAVAILABLE"]
+        }
+      }
+    },
+    "timestamp_provenance": {
+      "type": "object",
+      "required": ["primary_provenance_type"],
+      "additionalProperties": false,
+      "properties": {
+        "primary_provenance_type": {
+          "type": "string",
+          "enum": [
+            "HOST_OBSERVED",
+            "ORCHESTRATOR_OBSERVED",
+            "WORKER_REPORTED",
+            "SCHEDULER_GENERATED",
+            "AGENT_REPORTED",
+            "CONVERSATIONAL_OBSERVED",
+            "UNAVAILABLE"
+          ]
+        },
+        "timestamps_recorded": { "type": "boolean" }
+      }
+    },
+    "verification_gate_results": {
+      "type": "object",
+      "required": ["gate_status"],
+      "additionalProperties": false,
+      "properties": {
+        "gate_status": {
+          "type": "string",
+          "enum": ["PASSED", "FAILED", "NOT_APPLICABLE"]
+        },
+        "gates": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "gate_number": { "type": "integer", "enum": [1, 2, 3, 4] },
+              "passed": { "type": "boolean" }
+            }
+          }
+        }
+      }
+    },
+    "completion_status": {
+      "type": "object",
+      "required": ["completed"],
+      "additionalProperties": false,
+      "properties": {
+        "completed": { "type": "boolean" },
+        "summary": { "type": "string" }
+      }
+    },
+    "fallback_safety_assessment": {
+      "type": ["object", "null"],
+      "description": "Required for SYNCHRONOUS_FALLBACK and DIRECT_CONVERSATIONAL_INSPECTION to assess scope adherence and state preservation.",
+      "additionalProperties": false,
+      "properties": {
+        "scope_adherence_verified": { "type": "boolean" },
+        "developer_state_preserved": { "type": "boolean" },
+        "no_fabricated_identifiers": { "type": "boolean" }
+      }
+    },
+    "resource_telemetry": {
+      "type": ["object", "null"],
+      "description": "Optional canonical resource telemetry covering CPU, memory, and process metrics captured from OS containment mechanisms.",
+      "additionalProperties": false,
+      "properties": {
+        "cpu_cumulative_user_ms": { "type": ["integer", "null"] },
+        "cpu_cumulative_kernel_ms": { "type": ["integer", "null"] },
+        "memory_current_bytes": { "type": ["integer", "null"] },
+        "memory_peak_bytes": { "type": ["integer", "null"] },
+        "active_processes": { "type": ["integer", "null"] },
+        "total_processes": { "type": ["integer", "null"] },
+        "availability": {
+          "type": "object",
+          "required": ["cpu_available", "memory_available", "process_available"],
+          "additionalProperties": false,
+          "properties": {
+            "cpu_available": { "type": "boolean" },
+            "cpu_capability_reason": { "type": ["string", "null"] },
+            "memory_available": { "type": "boolean" },
+            "memory_capability_reason": { "type": ["string", "null"] },
+            "process_available": { "type": "boolean" },
+            "process_capability_reason": { "type": ["string", "null"] }
+          }
+        },
+        "metadata": {
+          "type": "object",
+          "required": ["metric_source", "platform"],
+          "additionalProperties": false,
+          "properties": {
+            "metric_source": { "type": "string", "enum": ["WINDOWS_JOB_OBJECT", "CGROUP_V2", "UNAVAILABLE"] },
+            "platform": { "type": "string" }
+          }
+        }
+      }
+    },
+    "isolation_telemetry": {
+      "type": ["object", "null"],
+      "description": "Unified isolation and resource telemetry captured across Windows Job Objects and Linux cgroup v2 mechanisms.",
+      "additionalProperties": false,
+      "properties": {
+        "platform": { "type": "string" },
+        "isolation_mechanism": { "type": "string", "enum": ["WINDOWS_JOB_OBJECT", "CGROUP_V2", "UNSUPPORTED", "UNAVAILABLE"] },
+        "capability": { "type": "string", "enum": ["SUPPORTED", "UNSUPPORTED", "UNAVAILABLE"] },
+        "containment_status": { "type": "string", "enum": ["CONTAINED", "UNCONTAINED", "ESTABLISHMENT_FAILED", "NOT_ATTEMPTED", "UNKNOWN"] },
+        "telemetry_status": { "type": "string", "enum": ["SUCCESS", "PARTIAL", "FAILED", "NOT_COLLECTED"] },
+        "workload_isolation_id": { "type": ["string", "null"] },
+        "cleanup_outcome": {
+          "type": "object",
+          "required": ["cleanup_status", "residual_resources_preserved"],
+          "additionalProperties": false,
+          "properties": {
+            "cleanup_status": { "type": "string", "enum": ["SUCCESS", "SKIPPED_UNSAFE", "FAILED", "NOT_REQUIRED"] },
+            "residual_resources_preserved": { "type": "boolean" },
+            "diagnostic_reason": { "type": ["string", "null"] }
+          }
+        }
+      }
+    }
+  }
+}

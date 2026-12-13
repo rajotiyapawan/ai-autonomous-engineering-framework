@@ -1,0 +1,250 @@
+# Copyright 2026 Pawan Kumar Rajotiya
+# SPDX-License-Identifier: Apache-2.0
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.os }} (Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python-version: ["3.10", "3.12"]
+        include:
+          - os: ubuntu-latest
+            python-version: "3.9"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Configure Git identity for isolated repo tests
+        run: |
+          git config --global user.name "CI Test Runner"
+          git config --global user.email "ci-test@example.com"
+
+      - name: Verify bytecode compilation and stdlib-only imports
+        run: |
+          python3 -B -m py_compile scripts/*.py tests/*.py
+          python3 -B - <<'EOF'
+          import ast
+          import pathlib
+          import sys
+
+          allowed_local = {"scripts", "tests"}
+          stdlib_roots = set(sys.builtin_module_names)
+          if hasattr(sys, "stdlib_module_names"):
+              stdlib_roots |= sys.stdlib_module_names
+          else:
+              import sysconfig
+              for key in ("stdlib", "platstdlib"):
+                  base = pathlib.Path(sysconfig.get_path(key))
+                  if base.exists():
+                      for entry in base.iterdir():
+                          if entry.name not in {"site-packages", "dist-packages"}:
+                              stdlib_roots.add(entry.name.split(".", 1)[0])
+                      lib_dynload = base / "lib-dynload"
+                      if lib_dynload.is_dir():
+                          for entry in lib_dynload.iterdir():
+                              stdlib_roots.add(entry.name.split(".", 1)[0])
+              stdlib_roots |= {"__future__", "msvcrt", "winreg", "nt"}
+
+          violations = []
+          for folder in ("scripts", "tests"):
+              for path in sorted(pathlib.Path(folder).glob("*.py")):
+                  tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+                  for node in ast.walk(tree):
+                      if isinstance(node, ast.Import):
+                          for alias in node.names:
+                              root = alias.name.split(".")[0]
+                              if root not in allowed_local and root not in stdlib_roots:
+                                  violations.append(f"{path}: import {alias.name}")
+                      elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                          root = node.module.split(".")[0]
+                          if root not in allowed_local and root not in stdlib_roots:
+                              violations.append(f"{path}: from {node.module} import ...")
+
+          if violations:
+              raise SystemExit("Non-stdlib imports detected:\n" + "\n".join(violations))
+          print("Stdlib-only check passed.")
+          EOF
+
+      - name: Validate Project Contract and Platform State
+        run: |
+          python3 -B scripts/project_contract.py --repo-root . --verify-docs --json
+          python3 -B scripts/validate_platform_state.py --repo-root .
+
+      - name: Verify Linux cgroup v2 kernel-backed integration tests execute (Ubuntu)
+        if: runner.os == 'Linux'
+        run: |
+          cat <<'EOF' > /tmp/run_cgroup_ci.py
+          import sys
+          import unittest
+
+          suite = unittest.defaultTestLoader.loadTestsFromName(
+              "tests.test_schedule_task_dag.TestLinuxCgroupV2Containment"
+          )
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if result.testsRun == 0:
+              raise SystemExit("No Linux cgroup v2 tests were discovered.")
+          if result.skipped:
+              raise SystemExit(f"Linux cgroup v2 tests must not be skipped on Ubuntu CI: {result.skipped}")
+          if not result.wasSuccessful():
+              raise SystemExit(1)
+          EOF
+          uid="$(id -u)"
+          gid="$(id -g)"
+          if systemd-run --user --scope --quiet -p Delegate=yes true 2>/dev/null; then
+              systemd-run --user --scope --quiet -p Delegate=yes python3 -B /tmp/run_cgroup_ci.py
+          elif sudo -n systemd-run --scope --quiet -p Delegate=yes "--uid=${uid}" "--gid=${gid}" true 2>/dev/null; then
+              sudo -n systemd-run --scope --quiet -p Delegate=yes "--uid=${uid}" "--gid=${gid}" python3 -B /tmp/run_cgroup_ci.py
+          else
+              python3 -B /tmp/run_cgroup_ci.py
+          fi
+
+      - name: Run empty-repo bootstrap, example adoption, and generic E2E orchestration tests
+        run: |
+          python3 -B -m unittest tests.test_bootstrap_and_examples tests.test_e2e_generic_orchestration tests.test_materialize_plan -v
+
+      - name: Run full standard-library test suite
+        run: |
+          python3 -B -m unittest discover -s tests -p "test_*.py" -v
+
+  windows:
+    name: windows-latest (Python ${{ matrix.python-version }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.12"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Ensure python3 executable alias for cross-platform subprocess tests
+        shell: pwsh
+        run: |
+          $pyExe = (Get-Command python).Source
+          $pyDir = Split-Path -Parent $pyExe
+          $py3Exe = Join-Path $pyDir "python3.exe"
+          if (-not (Test-Path $py3Exe)) {
+            Copy-Item -Path $pyExe -Destination $py3Exe
+          }
+          python3 --version
+
+      - name: Configure Git identity for isolated repo tests
+        shell: pwsh
+        run: |
+          git config --global user.name "CI Test Runner"
+          git config --global user.email "ci-test@example.com"
+
+      - name: Verify bytecode compilation and stdlib-only imports
+        shell: pwsh
+        run: |
+          @'
+          import ast
+          import os
+          import pathlib
+          import py_compile
+          import sys
+          import tempfile
+
+          with tempfile.TemporaryDirectory() as tmpdir:
+              idx = 0
+              for folder in ("scripts", "tests"):
+                  for path in sorted(pathlib.Path(folder).glob("*.py")):
+                      idx += 1
+                      py_compile.compile(
+                          str(path),
+                          cfile=os.path.join(tmpdir, f"{idx}.pyc"),
+                          doraise=True,
+                      )
+
+          allowed_local = {"scripts", "tests"}
+          stdlib_roots = set(sys.builtin_module_names)
+          if hasattr(sys, "stdlib_module_names"):
+              stdlib_roots |= sys.stdlib_module_names
+          else:
+              stdlib_roots |= {"__future__", "msvcrt", "winreg", "nt"}
+
+          violations = []
+          for folder in ("scripts", "tests"):
+              for path in sorted(pathlib.Path(folder).glob("*.py")):
+                  tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+                  for node in ast.walk(tree):
+                      if isinstance(node, ast.Import):
+                          for alias in node.names:
+                              root = alias.name.split(".")[0]
+                              if root not in allowed_local and root not in stdlib_roots:
+                                  violations.append(f"{path}: import {alias.name}")
+                      elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                          root = node.module.split(".")[0]
+                          if root not in allowed_local and root not in stdlib_roots:
+                              violations.append(f"{path}: from {node.module} import ...")
+
+          if violations:
+              raise SystemExit("Non-stdlib imports detected:\n" + "\n".join(violations))
+          print("Windows bytecode compile and stdlib-only check passed.")
+          '@ | python -B -
+
+      - name: Validate Project Contract and Platform State
+        shell: pwsh
+        run: |
+          python -B scripts/project_contract.py --repo-root . --verify-docs --json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B scripts/validate_platform_state.py --repo-root .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify Windows Job Object containment tests execute (Windows)
+        shell: pwsh
+        run: |
+          @'
+          import unittest
+
+          suite = unittest.defaultTestLoader.loadTestsFromName(
+              "tests.test_schedule_task_dag.TestWindowsJobObjectContainment"
+          )
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if result.testsRun < 5:
+              raise SystemExit(
+                  f"Expected all 5 Windows Job Object tests, discovered {result.testsRun}."
+              )
+          if result.skipped:
+              raise SystemExit(
+                  f"Windows Job Object tests must not be skipped on Windows CI: {result.skipped}"
+              )
+          if not result.wasSuccessful():
+              raise SystemExit(1)
+          '@ | python -B -
+
+      - name: Run empty-repo bootstrap, example adoption, and generic E2E orchestration tests
+        shell: pwsh
+        run: |
+          python -B -m unittest tests.test_bootstrap_and_examples tests.test_e2e_generic_orchestration tests.test_materialize_plan -v
+
+      - name: Run full standard-library test suite
+        shell: pwsh
+        run: |
+          python -B -m unittest discover -s tests -p "test_*.py" -v

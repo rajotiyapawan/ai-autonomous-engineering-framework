@@ -1,0 +1,75 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://raw.githubusercontent.com/rajotiyapawan/ai-autonomous-engineering-framework/main/ai/core/schemas/closure.schema.json",
+  "title": "AcceptanceCriteriaClosureSchema",
+  "description": "Versioned acceptance criteria closure record schema v1.0.0 linking execution-time dispositions and evidence to authoritative specifications via SHA-256 fingerprinting.",
+  "type": "object",
+  "required": [
+    "$schema",
+    "schema_version",
+    "spec_fingerprint",
+    "closures"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "const": "http://json-schema.org/draft-07/schema#"
+    },
+    "schema_version": {
+      "type": "string",
+      "enum": ["1.0.0"]
+    },
+    "spec_fingerprint": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[a-fA-F0-9]{64}$"
+    },
+    "closures": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["ac_id", "disposition"],
+        "additionalProperties": false,
+        "properties": {
+          "ac_id": {
+            "type": "string",
+            "pattern": "^REQ-\\d{3}-AC-\\d{3}$"
+          },
+          "disposition": {
+            "type": "string",
+            "enum": ["VERIFIED", "PARTIALLY_VERIFIED", "DEFERRED", "NOT_APPLICABLE"]
+          },
+          "evidence_references": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["path", "evidence_type"],
+              "additionalProperties": false,
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "evidence_type": {
+                  "type": "string",
+                  "enum": ["test_implementation", "test_execution", "build_verification", "read_only_audit"]
+                },
+                "execution_result": {
+                  "type": "string",
+                  "enum": ["PASSED", "FAILED"]
+                }
+              }
+            }
+          },
+          "justification": {
+            "type": ["string", "null"]
+          },
+          "authorization_ref": {
+            "type": ["string", "null"]
+          }
+        }
+      }
+    }
+  }
+}

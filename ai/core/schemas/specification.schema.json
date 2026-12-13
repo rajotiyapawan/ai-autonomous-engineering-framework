@@ -1,0 +1,147 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://raw.githubusercontent.com/rajotiyapawan/ai-autonomous-engineering-framework/main/ai/core/schemas/specification.schema.json",
+  "title": "StructuredSpecificationSchema",
+  "description": "Versioned structured specification schema v1.0.0 standardizing normalized high-level software development prompts into schema-validated requirement specifications.",
+  "type": "object",
+  "required": [
+    "$schema",
+    "schema_version",
+    "spec_id",
+    "created_utc",
+    "original_prompt",
+    "request_summary",
+    "scope",
+    "requirements",
+    "constraints",
+    "assumptions",
+    "dependencies",
+    "ambiguities",
+    "execution_readiness"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "const": "http://json-schema.org/draft-07/schema#"
+    },
+    "schema_version": {
+      "type": "string",
+      "enum": ["1.0.0"]
+    },
+    "spec_id": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[a-zA-Z0-9_-]+$"
+    },
+    "created_utc": {
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}"
+    },
+    "original_prompt": {
+      "type": "string",
+      "minLength": 1
+    },
+    "request_summary": {
+      "type": "string",
+      "minLength": 1
+    },
+    "scope": {
+      "type": "object",
+      "required": ["functional_scope", "explicit_exclusions"],
+      "additionalProperties": false,
+      "properties": {
+        "functional_scope": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "explicit_exclusions": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "affected_components": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "requirements": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["requirement_id", "description", "source_reference", "category", "acceptance_criteria"],
+        "additionalProperties": false,
+        "properties": {
+          "requirement_id": {
+            "type": "string",
+            "pattern": "^REQ-\\d{3}$"
+          },
+          "description": {
+            "type": "string",
+            "minLength": 1
+          },
+          "source_reference": {
+            "type": "string",
+            "minLength": 1
+          },
+          "category": {
+            "type": "string",
+            "enum": ["functional", "non_functional", "constraint", "architecture", "ui"]
+          },
+          "priority": {
+            "type": ["string", "null"]
+          },
+          "acceptance_criteria": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["ac_id", "description"],
+              "additionalProperties": false,
+              "properties": {
+                "ac_id": {
+                  "type": "string",
+                  "pattern": "^REQ-\\d{3}-AC-\\d{3}$"
+                },
+                "description": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              }
+            }
+          },
+          "clarification_status": {
+            "type": "string",
+            "enum": ["confirmed", "unknown", "clarification_required"]
+          }
+        }
+      }
+    },
+    "constraints": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "assumptions": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "dependencies": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "ambiguities": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "execution_readiness": {
+      "type": "object",
+      "required": ["structurally_valid", "clarification_required", "ready_for_plan", "approval_required"],
+      "additionalProperties": false,
+      "properties": {
+        "structurally_valid": { "type": "boolean" },
+        "clarification_required": { "type": "boolean" },
+        "ready_for_plan": { "type": "boolean" },
+        "approval_required": { "type": "boolean" }
+      }
+    }
+  }
+}

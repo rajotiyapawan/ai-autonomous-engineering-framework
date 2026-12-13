@@ -1,0 +1,5 @@
+[project]
+name = "sample-python-service"
+version = "0.1.0"
+description = "Minimal Python service demonstrating AI Autonomous Engineering Framework adoption."
+requires-python = ">=3.9"

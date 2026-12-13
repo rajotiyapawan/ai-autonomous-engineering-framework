@@ -1,0 +1,33 @@
+# Python bytecode & packaging
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# Test & coverage artifacts
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Framework local runtime & IDE state
+.artifacts/
+.worktrees/
+ai/work/.local/
+.scheduler_state.lock
+.git/approval.key
+*.log
+*.tmp
+
+# OS & Editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

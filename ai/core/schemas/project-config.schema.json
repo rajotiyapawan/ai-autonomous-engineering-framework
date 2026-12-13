@@ -1,0 +1,376 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://raw.githubusercontent.com/rajotiyapawan/ai-autonomous-engineering-framework/main/ai/core/schemas/project-config.schema.json",
+  "title": "ProjectIntegrationConfigSchema",
+  "description": "Versioned machine-readable contract schema v1.0.0 defining the boundary between the Universal Core and Project Integration layers.",
+  "type": "object",
+  "required": [
+    "$schema",
+    "schema_version",
+    "project",
+    "paths",
+    "verification",
+    "documentation",
+    "cleanup",
+    "worktree"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "const": "http://json-schema.org/draft-07/schema#",
+      "description": "JSON Schema draft-07 URI."
+    },
+    "schema_version": {
+      "type": "string",
+      "enum": ["1.0.0"],
+      "pattern": "^\\d+\\.\\d+\\.\\d+$",
+      "description": "Contract schema semantic version."
+    },
+    "project": {
+      "type": "object",
+      "description": "Repository identity, default integration branch, and high-level stack metadata.",
+      "required": ["name", "default_branch"],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[a-zA-Z0-9._-]+$",
+          "description": "Short machine-safe project identifier."
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Human-readable project summary."
+        },
+        "default_branch": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s~^:?*\\[\\\\]+$",
+          "description": "Canonical default/target Git branch name (e.g., 'main')."
+        },
+        "primary_languages": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Primary programming languages in the repository."
+        },
+        "build_system": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Primary build/test toolchain identifier (e.g., 'python', 'gradle', 'npm', 'cargo', 'go', 'make', 'custom', 'none')."
+        }
+      }
+    },
+    "paths": {
+      "type": "object",
+      "description": "Relative path classification rules separating production code, test suites, governance docs, and default subtask guards.",
+      "required": ["production_paths", "test_paths"],
+      "additionalProperties": false,
+      "properties": {
+        "production_paths": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Relative prefixes or globs treated as production source paths."
+        },
+        "test_paths": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Relative prefixes or globs treated as automated test paths."
+        },
+        "non_production_paths": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Relative prefixes or exact files treated as non-production governance/documentation paths."
+        },
+        "production_config_files": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Relative config/build files outside production_paths that still require production-change approval."
+        },
+        "default_forbidden_paths": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Default forbidden path prefixes enforced on subtasks when no subtask-level override is declared."
+        }
+      }
+    },
+    "verification": {
+      "type": "object",
+      "description": "Mandatory post-integration and subtask verification command configuration. Empty commands fail closed.",
+      "required": ["post_integration_commands"],
+      "additionalProperties": false,
+      "properties": {
+        "post_integration_commands": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": ["name", "command"],
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "^[a-zA-Z0-9._-]+$",
+                "description": "Unique identifier for this verification step."
+              },
+              "command": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "description": "Executable argv token array (executed directly without shell interpolation)."
+              },
+              "timeout_seconds": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 7200,
+                "description": "Maximum execution time in seconds before failing closed with timeout."
+              },
+              "working_dir": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Optional repository-relative working directory for the command."
+              },
+              "unset_env_vars": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "description": "Optional environment variables to strip before executing this command."
+              }
+            }
+          }
+        },
+        "targeted_test_command_hint": {
+          "type": ["string", "null"],
+          "description": "Human-readable template showing how agents run targeted single-test checks."
+        },
+        "build_serialization": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "description": "Whether build/test steps require cross-worker lock serialization."
+            },
+            "lock_name": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Logical lock resource name when build_serialization.enabled is true."
+            }
+          }
+        }
+      }
+    },
+    "documentation": {
+      "type": "object",
+      "description": "Project Integration documentation paths required or discovered by governance validators.",
+      "required": ["required_paths"],
+      "additionalProperties": false,
+      "properties": {
+        "required_paths": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Repository-relative Markdown or config paths that MUST exist for governance validation to pass."
+        },
+        "optional_paths": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Additional advisory project documentation paths."
+        },
+        "testing_guide_path": {
+          "type": ["string", "null"],
+          "description": "Optional repository-relative path to a project-specific mocking or testing guide."
+        },
+        "decisions_dir": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Repository-relative directory storing Architecture Decision Records (ADRs)."
+        }
+      }
+    },
+    "cleanup": {
+      "type": "object",
+      "description": "Ignored build directories, artifact extensions, and allowlists used by leakage detection and workspace cleanup.",
+      "required": ["ignored_build_paths", "ignored_file_extensions"],
+      "additionalProperties": false,
+      "properties": {
+        "ignored_build_paths": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Repository-relative build, cache, or IDE directories excluded from main leakage checks."
+        },
+        "ignored_file_extensions": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^\\.[a-zA-Z0-9._-]+$"
+          },
+          "description": "Default artifact extensions considered benign inside ignored_build_paths."
+        },
+        "path_extension_allowlists": {
+          "type": "object",
+          "description": "Per-directory prefix map overriding allowed extensions for specific build/cache directories.",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^\\.[a-zA-Z0-9._-]+$"
+            }
+          }
+        },
+        "always_ignored_files": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Exact relative file paths or filenames safely ignored during cleanup checks."
+        }
+      }
+    },
+    "worktree": {
+      "type": "object",
+      "description": "Workspace isolation policy for parallel/governed subtask execution.",
+      "required": ["strategy"],
+      "additionalProperties": false,
+      "properties": {
+        "strategy": {
+          "type": "string",
+          "enum": ["sibling", "nested", "disabled"],
+          "description": "Worktree placement strategy: 'sibling' (<parent>/<repo>-<task>), 'nested' (<repo>/<nested_dir>/<task>), or 'disabled'."
+        },
+        "nested_dir": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Relative directory inside repo root used when strategy is 'nested' (e.g., '.worktrees')."
+        },
+        "branch_prefix": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s~^:?*\\[\\\\]+$",
+          "description": "Git branch prefix for worker worktrees (default 'worktree')."
+        },
+        "max_workers": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 32,
+          "description": "Default maximum concurrent worker limit for DAG scheduling."
+        },
+        "cleanup_require_operator_auth": {
+          "type": "boolean",
+          "description": "Whether worktree cleanup requires explicit operator cleanup authorization by default."
+        }
+      }
+    },
+    "validation_adapters": {
+      "type": "object",
+      "description": "Optional toolchain-specific or language-specific validation adapters plugged into Universal Core.",
+      "additionalProperties": false,
+      "properties": {
+        "static_mock_cleanup": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "file_extensions": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^\\.[a-zA-Z0-9._-]+$"
+              }
+            },
+            "test_path_patterns": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 }
+            },
+            "setup_patterns": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 }
+            },
+            "cleanup_patterns": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 }
+            }
+          }
+        },
+        "compilation_error_detection": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "error_patterns": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 }
+            }
+          }
+        },
+        "custom_validators": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "enabled", "command"],
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "^[a-zA-Z0-9._-]+$"
+              },
+              "enabled": { "type": "boolean" },
+              "description": { "type": "string" },
+              "command": {
+                "type": "array",
+                "minItems": 1,
+                "items": { "type": "string", "minLength": 1 }
+              },
+              "timeout_seconds": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 3600
+              },
+              "fail_on_error": { "type": "boolean" }
+            }
+          }
+        }
+      }
+    }
+  }
+}
