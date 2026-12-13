@@ -156,15 +156,37 @@ def run_governed_git_cmd(cmd, **kwargs):
     return subprocess.run(normalized_cmd, **kwargs)
 
 
+def _is_windows():
+    return os.name == "nt"
+
+
+def split_command_args(cmd_str):
+    """
+    Splits a command string into argv tokens for shell=False subprocess execution.
+    Uses POSIX shlex rules on POSIX platforms, while preserving literal backslashes
+    on Windows (os.name == "nt") so Windows file paths and trailing backslashes are
+    not corrupted while still stripping outer quotes cleanly.
+    """
+    if _is_windows():
+        lex = shlex.shlex(cmd_str, posix=True)
+        lex.whitespace_split = True
+        lex.escape = ""
+        return list(lex)
+    return shlex.split(cmd_str, posix=True)
+
+
 def needs_shell_execution(cmd_str):
     """
     Determines whether cmd_str requires shell interpretation due to unquoted
     shell operators (&&, ||, |, ;, >, <, $(, backticks). Quoted arguments such
     as `python3 -c "import a; print(1)"` do NOT trigger shell=True.
     """
+    win_mode = _is_windows()
     try:
         lex = shlex.shlex(cmd_str, posix=True, punctuation_chars=True)
         lex.whitespace_split = True
+        if win_mode:
+            lex.escape = ""
         tokens = list(lex)
         shell_ops = {"&&", "||", "|", ";", ">", ">>", "<", "<<", "&"}
         if any(tok in shell_ops for tok in tokens):
@@ -177,7 +199,7 @@ def needs_shell_execution(cmd_str):
     i = 0
     while i < len(cmd_str):
         ch = cmd_str[i]
-        if ch == "\\" and not in_single and i + 1 < len(cmd_str):
+        if not win_mode and ch == "\\" and not in_single and i + 1 < len(cmd_str):
             i += 2
             continue
         if ch == "'" and not in_double:

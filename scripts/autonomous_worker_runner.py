@@ -17,7 +17,6 @@ import json
 import logging
 import os
 import re
-import shlex
 import stat
 import subprocess
 import sys
@@ -38,7 +37,12 @@ from scripts.schedule_task_dag import (
     compute_payload_hash,
     parse_subtask_plan_metadata_full,
 )
-from scripts.subprocess_utils import get_safe_subprocess_env, needs_shell_execution, run_sanitized_subprocess_run
+from scripts.subprocess_utils import (
+    get_safe_subprocess_env,
+    needs_shell_execution,
+    run_sanitized_subprocess_run,
+    split_command_args,
+)
 from scripts.validate_platform_state import compute_file_content_signature, get_porcelain_z_status
 
 logger = logging.getLogger(__name__)
@@ -46,6 +50,7 @@ logger = logging.getLogger(__name__)
 
 HANDOFF_FILENAME_REGEX = re.compile(r'^\d{4}-\d{2}-\d{2}-\d{4}-[a-zA-Z0-9_-]+\.md$')
 SUBTASK_ID_REGEX_PATTERN = re.compile(r'^[a-zA-Z0-9_-]{1,64}$')
+RUN_SCOPED_SCHEDULER_FILE_REGEX = re.compile(r'^scheduler_run_[a-zA-Z0-9_-]{1,64}\.json(?:\.(?:tmp|bak|lock))?$')
 KNOWN_ARTIFACT_NAMES = {
     "task.artifact.md",
     "implementation_plan.artifact.md",
@@ -54,10 +59,9 @@ KNOWN_ARTIFACT_NAMES = {
     "research_notes.artifact.md",
     "experiment_results.artifact.md",
 }
-KNOWN_ROOT_METADATA_FILES = {
-    "plan.md",
-    "manifest.json",
+KNOWN_SCHEDULER_RUNTIME_FILES = {
     ".scheduler_state.json",
+    ".scheduler_state.json.tmp",
     ".scheduler_state.json.bak",
     ".scheduler_state.json.lock",
     ".scheduler_events.jsonl",
@@ -66,6 +70,11 @@ KNOWN_ROOT_METADATA_FILES = {
     "implementation_approval_document.md",
     "execution_report.json",
     "execution_report.md",
+}
+KNOWN_ROOT_METADATA_FILES = {
+    "plan.md",
+    "manifest.json",
+    *KNOWN_SCHEDULER_RUNTIME_FILES,
 }
 
 
@@ -411,20 +420,7 @@ class AutonomousWorkerRunner:
                 status == "!!"
                 or (len(p_parts) > 0 and p_parts[0] in (".git", ".artifacts", nested_dir_top))
                 or is_configured_build_path
-                or norm_p in (
-                    ".scheduler_state.json",
-                    ".scheduler_state.json.bak",
-                    ".scheduler_state.json.lock",
-                    ".scheduler_events.jsonl",
-                    ".approval_manifest.json",
-                    ".baseline_manifest.json",
-                    "implementation_approval_document.md",
-                    "execution_report.json",
-                    "execution_report.md",
-                    ".preparation_state.json"
-                )
-                or norm_p.endswith("/.preparation_state.json")
-                or self._is_framework_metadata_path(p_parts, norm_p)
+                or self._is_known_runtime_or_metadata_path(norm_p, include_prep_state=True)
             ):
                 continue
 
@@ -573,7 +569,11 @@ class AutonomousWorkerRunner:
         # Level 1: ai/work/<branch-slug>/<filename> (len(p_parts) == 4)
         if len(p_parts) == 4:
             filename = p_parts[3]
-            if filename in KNOWN_ROOT_METADATA_FILES or filename in KNOWN_ARTIFACT_NAMES:
+            if (
+                filename in KNOWN_ROOT_METADATA_FILES
+                or filename in KNOWN_ARTIFACT_NAMES
+                or bool(RUN_SCOPED_SCHEDULER_FILE_REGEX.match(filename))
+            ):
                 return True
             return False
 
@@ -588,6 +588,18 @@ class AutonomousWorkerRunner:
             return bool(SUBTASK_ID_REGEX_PATTERN.match(subtask_id))
 
         return False
+
+    def _is_known_runtime_or_metadata_path(self, norm_p: str, include_prep_state: bool = False) -> bool:
+        """
+        Centralized check for known framework runtime files and ai/work metadata paths.
+        Preserves strict rejection of arbitrary .tmp or developer files outside exact framework locations.
+        """
+        p_parts = Path(norm_p).parts
+        if norm_p in KNOWN_SCHEDULER_RUNTIME_FILES:
+            return True
+        if include_prep_state and (norm_p == ".preparation_state.json" or norm_p.endswith("/.preparation_state.json")):
+            return True
+        return self._is_framework_metadata_path(p_parts, norm_p)
 
     def prepare_host_subtask(self, task_id: str) -> Dict[str, Any]:
         """
@@ -832,22 +844,7 @@ class AutonomousWorkerRunner:
                             combined_active_paths.add(rel_p)
 
             for p_norm in combined_active_paths:
-                p_parts = Path(p_norm).parts
-                if (
-                    p_norm in (
-                        ".scheduler_state.json",
-                        ".scheduler_state.json.bak",
-                        ".scheduler_state.json.lock",
-                        ".scheduler_events.jsonl",
-                        ".approval_manifest.json",
-                        ".baseline_manifest.json",
-                        "implementation_approval_document.md",
-                        "execution_report.json",
-                        "execution_report.md",
-                        ".preparation_state.json"
-                    )
-                    or self._is_framework_metadata_path(p_parts, p_norm)
-                ):
+                if self._is_known_runtime_or_metadata_path(p_norm, include_prep_state=True):
                     continue
 
                 is_allowed = any(
@@ -1388,21 +1385,7 @@ class AutonomousWorkerRunner:
 
             # Requirement B: 100% Worktree Scope Compliance Audit across active combined inventory
             for p_norm in combined_active_paths:
-                p_parts = Path(p_norm).parts
-                if (
-                    p_norm in (
-                        ".scheduler_state.json",
-                        ".scheduler_state.json.bak",
-                        ".scheduler_state.json.lock",
-                        ".scheduler_events.jsonl",
-                        ".approval_manifest.json",
-                        ".baseline_manifest.json",
-                        "implementation_approval_document.md",
-                        "execution_report.json",
-                        "execution_report.md"
-                    )
-                    or self._is_framework_metadata_path(p_parts, p_norm)
-                ):
+                if self._is_known_runtime_or_metadata_path(p_norm, include_prep_state=False):
                     continue
 
                 is_allowed = any(
@@ -1679,7 +1662,7 @@ def main(argv=None) -> int:
         if needs_shell_execution(cmd):
             res = run_sanitized_subprocess_run(cmd, shell=True, cwd=str(curr), capture_output=True, text=True)
         else:
-            argv = shlex.split(cmd)
+            argv = split_command_args(cmd)
             res = run_sanitized_subprocess_run(argv, shell=False, cwd=str(curr), capture_output=True, text=True)
         if res.returncode != 0:
             print(f"❌ Worker verification command failed (exit code {res.returncode}): {cmd}", file=sys.stderr)

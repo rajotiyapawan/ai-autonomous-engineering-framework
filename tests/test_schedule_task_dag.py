@@ -36,7 +36,7 @@ SCRIPTS_DIR = REPO_ROOT / "scripts"
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 from scripts.project_contract import ProjectContractError
-from scripts.subprocess_utils import run_governed_git_cmd
+from scripts.subprocess_utils import needs_shell_execution, run_governed_git_cmd, split_command_args
 from scripts.schedule_task_dag import (
     TaskScheduler,
     BuildLockManager,
@@ -6517,6 +6517,135 @@ File-scoped shared workspace
             captured_env = out_marker.read_text(encoding="utf-8")
             self.assertNotIn("top-secret-token", captured_env)
             self.assertEqual(captured_env, "CLEAN")
+
+    def test_split_command_args_and_shell_detection_cross_platform(self):
+        """B1 regression: split_command_args and needs_shell_execution preserve Windows paths, spaces, quoted code, and trailing backslashes while preserving POSIX semantics."""
+        # Windows cases (tested via _is_windows=True on all hosts, and native on Windows)
+        with unittest.mock.patch("scripts.subprocess_utils._is_windows", return_value=True):
+            win_cmd = (
+                r'C:\hostedtoolcache\windows\Python\3.12.10\x64\python.exe '
+                r'-B -c "from src.calc import add, sub; assert add(2, 3) == 5 and sub(5, 2) == 3"'
+            )
+            self.assertFalse(needs_shell_execution(win_cmd))
+            self.assertEqual(
+                split_command_args(win_cmd),
+                [
+                    r"C:\hostedtoolcache\windows\Python\3.12.10\x64\python.exe",
+                    "-B",
+                    "-c",
+                    "from src.calc import add, sub; assert add(2, 3) == 5 and sub(5, 2) == 3",
+                ],
+            )
+
+            # Quoted Windows executable with spaces and nested single quotes
+            win_spaced_clean = r'"C:\Program Files\Python312\python.exe" -B -c "import os; print(' + "'ok'" + r')"'
+            self.assertFalse(needs_shell_execution(win_spaced_clean))
+            self.assertEqual(
+                split_command_args(win_spaced_clean),
+                [
+                    r"C:\Program Files\Python312\python.exe",
+                    "-B",
+                    "-c",
+                    "import os; print('ok')",
+                ],
+            )
+
+            # Single-quoted verification snippet with Windows exe path
+            win_single_quoted = r"""C:\Python312\python.exe -c 'import os; print("ok")'"""
+            self.assertFalse(needs_shell_execution(win_single_quoted))
+            self.assertEqual(
+                split_command_args(win_single_quoted),
+                [r"C:\Python312\python.exe", "-c", 'import os; print("ok")'],
+            )
+
+            # Unquoted and quoted trailing backslashes
+            self.assertEqual(
+                split_command_args(r"python.exe C:\dir\ arg2"),
+                ["python.exe", "C:\\dir\\", "arg2"],
+            )
+            self.assertEqual(
+                split_command_args(r'"C:\Program Files\App\" arg2'),
+                ["C:\\Program Files\\App\\", "arg2"],
+            )
+            self.assertTrue(needs_shell_execution(r'"C:\dir\" && echo ok'))
+            self.assertTrue(needs_shell_execution(r'C:\Python312\python.exe -V && echo done'))
+
+        # POSIX cases (preserved intact)
+        with unittest.mock.patch("scripts.subprocess_utils._is_windows", return_value=False):
+            posix_cmd = '/usr/bin/python3 -B -c "import sys; print(\\"ok\\")"'
+            self.assertFalse(needs_shell_execution(posix_cmd))
+            self.assertEqual(
+                split_command_args(posix_cmd),
+                ["/usr/bin/python3", "-B", "-c", 'import sys; print("ok")'],
+            )
+            self.assertTrue(needs_shell_execution("echo one && echo two"))
+
+    def test_execute_subtask_verification_windows_backslash_path_invocation(self):
+        """B1 regression: execute_subtask_verification preserves Windows backslash executable path and unquoted -c payload under Windows mode."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo_dir = Path(tmpdir) / "repo_win_verify"
+            repo_dir.mkdir()
+            run_governed_git_cmd(["git", "init"], cwd=repo_dir, check=True)
+            self._write_contract(repo_dir)
+            s = TaskScheduler(repo_root=repo_dir, branch_slug="feature-win")
+
+            win_cmd = (
+                r'C:\hostedtoolcache\windows\Python\3.12.10\x64\python.exe '
+                r'-B -c "from src.calc import add, sub; assert add(2, 3) == 5 and sub(5, 2) == 3"'
+            )
+            st_dir = s.subtasks_dir / "st-01"
+            st_dir.mkdir(parents=True, exist_ok=True)
+            (st_dir / "plan.md").write_text(
+                f"""# Subtask Plan - st-01
+## Goal
+Verify Windows path tokenization
+## Category
+Category A
+## Depends On
+- None
+## Allowed Files
+- src/calc.py
+## Forbidden Files
+- None
+## Workspace Isolation Strategy
+File-scoped shared workspace
+## Verification Commands
+- `{win_cmd}`
+""",
+                encoding="utf-8",
+            )
+            state = s.load_state()
+            state["task_states"]["st-01"] = {
+                "internal_state": "IN_PROGRESS",
+                "workspace_isolation": "File-scoped shared workspace",
+                "verification_commands": [win_cmd],
+            }
+            s.save_state_atomic(state)
+
+            captured_calls = []
+
+            def fake_run(cmd, **kwargs):
+                captured_calls.append((cmd, kwargs.get("shell")))
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with unittest.mock.patch("scripts.subprocess_utils._is_windows", return_value=True):
+                with unittest.mock.patch("scripts.schedule_task_dag.run_sanitized_subprocess_run", side_effect=fake_run):
+                    evidence = s.execute_subtask_verification("st-01")
+
+            self.assertTrue(evidence["verification_passed"], evidence)
+            self.assertEqual(evidence["exit_code"], 0)
+            self.assertEqual(len(captured_calls), 1)
+            argv, shell_flag = captured_calls[0]
+            self.assertFalse(shell_flag)
+            self.assertEqual(
+                argv,
+                [
+                    r"C:\hostedtoolcache\windows\Python\3.12.10\x64\python.exe",
+                    "-B",
+                    "-c",
+                    "from src.calc import add, sub; assert add(2, 3) == 5 and sub(5, 2) == 3",
+                ],
+            )
 
 
 if __name__ == "__main__":

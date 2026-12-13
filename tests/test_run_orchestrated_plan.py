@@ -349,7 +349,7 @@ class TestUnifiedOrchestratorBridge(unittest.TestCase):
         self.assertEqual(res["terminal_status"], "NEEDS_REVIEW")
 
     def test_10_execution_reporting_generated(self):
-        """10. Execution report EXECUTION_REPORT.md is persisted upon orchestration completion."""
+        """10. Execution report execution_report.md is persisted upon orchestration completion."""
         plan_file = self._create_sample_plan()
         valid_secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
@@ -390,8 +390,9 @@ class TestUnifiedOrchestratorBridge(unittest.TestCase):
         )
 
         self.assertTrue(res["success"])
-        report_file = self.work_dir / "EXECUTION_REPORT.md"
+        report_file = self.work_dir / "execution_report.md"
         self.assertTrue(report_file.exists())
+        self.assertIn("execution_report.md", [p.name for p in self.work_dir.iterdir()])
         report_content = report_file.read_text(encoding="utf-8")
         self.assertIn("Consolidated Execution Report", report_content)
 
@@ -707,7 +708,8 @@ class TestUnifiedOrchestratorBridge(unittest.TestCase):
 
         # Verify files exist in repository worktree / branch
         self.assertTrue((self.repo_root / "proof1.txt").exists() or (proof_work_dir / "proof1.txt").exists())
-        self.assertTrue((proof_work_dir / "EXECUTION_REPORT.md").exists())
+        self.assertTrue((proof_work_dir / "execution_report.md").exists())
+        self.assertIn("execution_report.md", [p.name for p in proof_work_dir.iterdir()])
 
     def test_21_complete_lifecycle_with_dod_verification(self):
         """21. Phase 3 Complete lifecycle integration test exercising both successful and failed DoD verification gates."""
@@ -748,7 +750,8 @@ class TestUnifiedOrchestratorBridge(unittest.TestCase):
 
         self.assertTrue(res_a["success"], f"DoD success scenario failed: {res_a}")
         self.assertEqual(res_a["exit_code"], 0)
-        self.assertTrue((success_work_dir / "EXECUTION_REPORT.md").exists())
+        self.assertTrue((success_work_dir / "execution_report.md").exists())
+        self.assertIn("execution_report.md", [p.name for p in success_work_dir.iterdir()])
 
         # Scenario B: DoD Verification Fails
         fail_slug = "proof-dod-fail"

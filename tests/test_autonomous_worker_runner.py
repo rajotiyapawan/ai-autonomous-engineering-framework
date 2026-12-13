@@ -2206,6 +2206,156 @@ Verification Commands: python3 -c "print('ok')"
         self.assertTrue(fin2["success"])
         self.assertTrue(fin2.get("resumed_cached", False))
 
+    def test_scheduler_tmp_and_run_scoped_metadata_exclusions_preserve_tmp_leakage_rejection(self):
+        """A2 regression: transient .scheduler_state.json.tmp and valid run-scoped scheduler files are excluded only in exact ai/work/<slug>/ path; arbitrary .tmp leakage fails closed."""
+        scheduler = TaskScheduler(repo_root=self.repo_root, branch_slug=self.branch_slug)
+        runner = AutonomousWorkerRunner(scheduler=scheduler, adapter=FakeWorkerExecutionAdapter())
+
+        # Allowed framework scheduler files inside ai/work/<branch-slug>/
+        allowed_paths = [
+            f"ai/work/{self.branch_slug}/.scheduler_state.json.tmp",
+            f"ai/work/{self.branch_slug}/scheduler_run_run_abc_123.json",
+            f"ai/work/{self.branch_slug}/scheduler_run_run_abc_123.json.tmp",
+            f"ai/work/{self.branch_slug}/scheduler_run_run_abc_123.json.bak",
+            f"ai/work/{self.branch_slug}/scheduler_run_run_abc_123.json.lock",
+        ]
+        for rel in allowed_paths:
+            self.assertTrue(
+                runner._is_known_runtime_or_metadata_path(rel),
+                f"Expected valid framework path '{rel}' to be excluded",
+            )
+
+        # Rejected arbitrary .tmp and mislocated run-scoped files
+        rejected_paths = [
+            f"ai/work/{self.branch_slug}/arbitrary.tmp",
+            f"ai/work/{self.branch_slug}/scheduler_run_run_abc_123.tmp",
+            f"ai/work/{self.branch_slug}/scheduler_run_bad$id.json.tmp",
+            "scheduler_run_run_abc_123.json.tmp",
+            "app/src/scheduler_run_run_abc_123.json.tmp",
+            "developer_scratch.tmp",
+        ]
+        for rel in rejected_paths:
+            self.assertFalse(
+                runner._is_known_runtime_or_metadata_path(rel),
+                f"Expected arbitrary/mislocated path '{rel}' NOT to be excluded",
+            )
+
+        # End-to-end leakage enforcement: arbitrary .tmp inside ai/work/<slug>/ must still fail closed
+        st_id = "st-arbitrary-tmp-leak"
+        st_dir = self.work_dir / "subtasks" / st_id
+        st_dir.mkdir(parents=True, exist_ok=True)
+        (st_dir / "plan.md").write_text(f"""# Subtask Plan - {st_id}
+Category: Category A (Independent)
+Allowed Files: valid_file.txt
+Verification Commands: {sys.executable} -B -c "print('ok')"
+""", encoding="utf-8")
+
+        worktree_dir = self.repo_root / ".worktrees" / st_id
+        worktree_dir.mkdir(parents=True, exist_ok=True)
+        (worktree_dir / "valid_file.txt").write_text("initial", encoding="utf-8")
+
+        scheduler.load_approval_manifest = lambda: ({"approval_record": {"status": "APPROVED"}, "schema_version": "2.1.0"}, None)
+        scheduler.commit_worktree_subtask = lambda tid: (True, "commit-sha-123")
+        state = scheduler.load_state()
+        state.setdefault("task_states", {})[st_id] = {
+            "internal_state": "DISPATCHED",
+            "active_attempt_id": f"{st_id}-att-1",
+            "dispatch_id": "dsp-arb-tmp-1",
+            "working_directory": str(worktree_dir),
+        }
+        scheduler.save_state_atomic(state)
+
+        class ArbitraryTmpAdapter(WorkerExecutionAdapter):
+            def __init__(self, work_dir, wt_dir):
+                self.work_dir = work_dir
+                self.wt_dir = wt_dir
+            def execute_subtask(self, subtask_context, timeout_seconds=300.0):
+                (self.wt_dir / "valid_file.txt").write_text("updated", encoding="utf-8")
+                (self.work_dir / "arbitrary_worker.tmp").write_text("leak", encoding="utf-8")
+                return WorkerExecutionResult(exit_code=0, completion_claimed=True)
+
+        leak_runner = AutonomousWorkerRunner(
+            scheduler=scheduler,
+            adapter=ArbitraryTmpAdapter(self.work_dir, worktree_dir),
+        )
+        res = leak_runner.run_subtask(st_id)
+        self.assertFalse(res.get("success", True))
+        self.assertIn("ERR_MAIN_REPO_LEAKAGE_DETECTED", str(res.get("error", "")))
+
+    def test_concurrent_scheduler_state_tmp_writes_do_not_trigger_false_leakage(self):
+        """A2 regression: concurrent Wave-1 .scheduler_state.json.tmp writes do not trigger ERR_MAIN_REPO_LEAKAGE_DETECTED."""
+        import threading
+
+        for st_id, fname in (("st-c1", "c1.txt"), ("st-c2", "c2.txt")):
+            st_dir = self.work_dir / "subtasks" / st_id
+            st_dir.mkdir(parents=True, exist_ok=True)
+            (st_dir / "plan.md").write_text(f"""# Subtask Plan - {st_id}
+## Goal
+Exercise concurrent scheduler temporary file handling
+## Category
+Category A (Independent)
+## Depends On
+- None
+## Allowed Files
+- {fname}
+## Forbidden Files
+- None
+## Workspace Isolation Strategy
+Git worktree
+## Verification Commands
+- `{sys.executable} -B -c "from pathlib import Path; assert Path('{fname}').exists()"`
+""", encoding="utf-8")
+
+        scheduler = TaskScheduler(repo_root=self.repo_root, branch_slug=self.branch_slug, max_workers=2)
+        scheduler.load_approval_manifest = lambda: ({"approval_record": {"status": "APPROVED"}, "schema_version": "2.1.0"}, None)
+        scheduler.validate_task_authorization = lambda tid: (True, "ok")
+        scheduler.commit_worktree_subtask = lambda tid: (True, f"commit-sha-{tid}")
+
+        wt_paths = {}
+        for st_id in ("st-c1", "st-c2"):
+            ok, wt_str = scheduler.setup_worktree(st_id, branch_slug=self.branch_slug)
+            self.assertTrue(ok, wt_str)
+            wt_paths[st_id] = Path(wt_str).resolve()
+
+        state = scheduler.load_state()
+        for st_id in ("st-c1", "st-c2"):
+            state.setdefault("task_states", {})[st_id] = {
+                "internal_state": "READY",
+                "worktree_path": str(wt_paths[st_id]),
+            }
+        scheduler.save_state_atomic(state)
+
+        barrier = threading.Barrier(2, timeout=10.0)
+
+        class ConcurrentTmpAdapter(WorkerExecutionAdapter):
+            def __init__(self, sched, work_dir, repo_root):
+                self.sched = sched
+                self.work_dir = work_dir
+                self.repo_root = repo_root
+            def execute_subtask(self, subtask_context, timeout_seconds=300.0):
+                tid = subtask_context["task_id"]
+                wt = Path(subtask_context["working_directory"]).resolve()
+                assert wt != self.repo_root, f"Expected isolated worktree, got repo_root {wt}"
+                target_name = "c1.txt" if tid == "st-c1" else "c2.txt"
+                (wt / target_name).write_text(f"impl {tid}\n", encoding="utf-8")
+                barrier.wait()
+                # Actively exercise transient .scheduler_state.json.tmp presence during post_baseline capture
+                (self.work_dir / ".scheduler_state.json.tmp").write_text('{"transient": true}', encoding="utf-8")
+                self.sched.acquire_lock()
+                try:
+                    cur = self.sched.load_state()
+                    self.sched.save_state_atomic(cur)
+                finally:
+                    self.sched.release_lock()
+                (self.work_dir / ".scheduler_state.json.tmp").write_text('{"transient": 2}', encoding="utf-8")
+                return WorkerExecutionResult(exit_code=0, completion_claimed=True)
+
+        runner = AutonomousWorkerRunner(scheduler=scheduler, adapter=ConcurrentTmpAdapter(scheduler, self.work_dir, self.repo_root))
+        results = runner.run_cycle()
+        self.assertEqual(len(results), 2)
+        for res in results:
+            self.assertTrue(res.get("success"), f"Unexpected failure during concurrent scheduler tmp write: {res}")
+
 
 if __name__ == "__main__":
     unittest.main()

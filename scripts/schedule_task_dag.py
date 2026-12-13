@@ -25,7 +25,6 @@ import os
 import sys
 import re
 import json
-import shlex
 import time
 import copy
 import uuid
@@ -66,6 +65,7 @@ from scripts.subprocess_utils import (
     needs_shell_execution,
     run_governed_git_cmd,
     run_sanitized_subprocess_run,
+    split_command_args,
 )
 from scripts.validate_platform_state import (
     get_git_root,
@@ -4781,7 +4781,7 @@ class TaskScheduler:
                         cmd_str, shell=True, cwd=cwd, env=safe_env, capture_output=True, text=True
                     )
                 else:
-                    argv = shlex.split(cmd_str)
+                    argv = split_command_args(cmd_str)
                     res = run_sanitized_subprocess_run(
                         argv, shell=False, cwd=cwd, env=safe_env, capture_output=True, text=True
                     )
@@ -6298,7 +6298,7 @@ if __name__ == "__main__":
         )
         lock_mgr = BuildLockManager(git_common_dir, lock_name=lock_name, repo_root=scheduler.repo_root)
         try:
-            cmd_args = shlex.split(args.run_serialized_task)
+            cmd_args = split_command_args(args.run_serialized_task)
             exit_code, stdout, stderr = lock_mgr.execute_build_command(cmd_args)
             if stdout:
                 print(stdout)
