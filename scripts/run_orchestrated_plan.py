@@ -266,13 +266,20 @@ def run_orchestrated_plan(
         orch_res = engine.run_orchestration_cycle(max_waves=max_waves)
 
         # Evaluate task_states for failed, blocked, or needs_review tasks
-        task_states = scheduler.load_state().get("task_states", {})
+        task_states = orch_res.get("task_states")
+        if not isinstance(task_states, dict):
+            scheduler.acquire_lock()
+            try:
+                task_states = scheduler.load_state().get("task_states", {})
+            finally:
+                scheduler.release_lock()
         has_blocked_preflight = any(
             info.get("internal_state") == "BLOCKED" and "ERR_PREFLIGHT_BASELINE_DIRTY" in str(info.get("preflight_blocked_reason", ""))
             for info in task_states.values()
         )
         has_failed = any(
-            info.get("internal_state") in ["FAILED", "NEEDS_REVIEW", "BLOCKED"] or info.get("verification_passed") is False
+            info.get("internal_state") in ["FAILED", "NEEDS_REVIEW", "BLOCKED", "UNKNOWN_TERMINATION", "CANCELLED"]
+            or info.get("verification_passed") is False
             for info in task_states.values()
         )
 
@@ -299,12 +306,24 @@ def run_orchestrated_plan(
 
     except Exception as e:
         logger.error(f"Orchestration engine exception: {e}")
-        return {
+        err_payload: Dict[str, Any] = {
             "success": False,
             "error": f"ERR_ORCHESTRATION_ENGINE_EXCEPTION: {e}",
             "terminal_status": "ENGINE_EXCEPTION",
             "exit_code": 3,
+            "branch_slug": clean_branch,
+            "work_dir": str(scheduler.work_dir),
+            "materialized_subtasks": mat_res.get("materialized_subtasks", []),
         }
+        try:
+            scheduler.acquire_lock()
+            try:
+                err_payload["task_states"] = scheduler.load_state().get("task_states", {})
+            finally:
+                scheduler.release_lock()
+        except Exception:
+            pass
+        return err_payload
 
 
 def main(argv=None):

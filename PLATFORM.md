@@ -116,12 +116,12 @@ A code-changing task is **DONE** only when all conditions in [`ai/core/definitio
 ## 11. Autonomous AI Artifact Lifecycle & Ownership Management Contract
 
 1. **Four Core Lifecycle Classifications**: `PERMANENT`, `ACTIVE`, `ARCHIVAL`, `TEMPORARY`.
-2. **Configurable Age-Based Retention Defaults**: 0–89 days `RETAIN_ACTIVE`; 90–179 days `ARCHIVAL_REVIEW_ELIGIBLE`; 180+ days `CLEANUP_REVIEW_ELIGIBLE`. Human approval required for deletion.
+2. **Configurable Age-Based Retention & Bounds**: Default age thresholds (`RETENTION_THRESHOLDS`: 0–89 days `RETAIN_ACTIVE`; 90–179 days `ARCHIVAL_REVIEW_ELIGIBLE`; 180+ days `CLEANUP_REVIEW_ELIGIBLE`) are surfaced advisory-only by `validate_platform_state.py`, while `cleanup.retention` in `ai/project/config.json` bounds `ledger_compaction_threshold_events` (`500`), `max_snapshot_events` (`100`), `max_build_tombstones` (`200`), `max_run_state_files` (`20`), `max_archived_bundles` (`20`), and `retention_max_age_days` (`180`). Active, locked, corrupt, blocked, uncleaned, unmerged, pinned, and `NEEDS_REVIEW` artifacts are always preserved.
 3. **Branch Lifecycle & Remote Synchronization**: Completed `ai/work/<branch-slug>/` paths remain immutable post-merge.
 4. **Workspace Manifest Contract**: Maintain `ai/work/<branch-slug>/manifest.json` via `python3 scripts/manage_ai_artifacts.py register`.
 5. **Knowledge Promotion Governance**: Promote durable decisions via `python3 scripts/manage_ai_artifacts.py promote`.
-6. **Nine Mandatory Cleanup Safety Invariants**: Cleanup via `manage_ai_artifacts.py cleanup` requires all 9 invariants to pass; otherwise status transitions to `NEEDS_REVIEW`.
-7. **Developer Baseline & Historical Protection**: Never auto-delete uncommitted developer files or Git branches.
+6. **Nine Mandatory Cleanup Safety Invariants & Zero-Write Dry-Run**: Cleanup via `manage_ai_artifacts.py cleanup` requires all 9 invariants to pass; otherwise status transitions to `NEEDS_REVIEW`. `--dry-run` performs strictly zero filesystem writes (no archive creation, `index.json` updates, or temporary files).
+7. **Developer Baseline & Branch Protection**: Never auto-delete uncommitted developer files or unmerged/feature Git branches (`git branch -D`, `git worktree remove --force`, `git reset --hard`, and `git clean` are prohibited). Only verified-integrated subtask branches (`<branch_prefix>/<branch-slug>/<task-id>`) may be conservatively retired via `git branch -d` after worktree removal and ancestry verification when `worktree.retire_integrated_branches` is `true`.
 
 ---
 
@@ -129,10 +129,10 @@ A code-changing task is **DONE** only when all conditions in [`ai/core/definitio
 
 1. **Disaggregated Capability Model**: Truthful reporting of `SCHEDULER_STATE_DURABILITY` vs synchronous IDE tool limitations.
 2. **Durable Reservation Identity & Write-Ahead Exposure (`DISPATCH_EXPOSED`)**: Persist and `fsync` before returning dispatch payloads.
-3. **Baseline-Aware Preflight & Non-Destructive Worktree Lifecycle**: Overlapping uncommitted changes fail preflight with `ERR_PREFLIGHT_BASELINE_DIRTY`; merge conflicts set `NEEDS_REVIEW` with zero calls to `git reset --hard`, `git clean -fd`, or `git restore`.
-4. **Strict 4-Phase Recovery Protocol Order & Atomic Compaction (`LEDGER_ANCHOR`)**: Truncate incomplete EOF -> validate hash chain -> cross-check watermark -> replay delta.
+3. **Baseline-Aware Preflight & Non-Destructive Worktree Lifecycle**: Overlapping uncommitted changes fail preflight with `ERR_PREFLIGHT_BASELINE_DIRTY`; merge conflicts set `NEEDS_REVIEW` with zero calls to `git reset --hard`, `git clean -fd`, `git worktree remove --force`, `git branch -D`, or `git restore`.
+4. **Strict 4-Phase Recovery Protocol Order & Atomic Compaction (`LEDGER_ANCHOR`)**: Truncate incomplete EOF -> validate hash chain -> cross-check watermark (`compaction_in_progress` recovery-safe) -> replay delta; compact at `ledger_compaction_threshold_events` and bound snapshot history via `max_snapshot_events`.
 5. **Verification Gates 1–4**: Correlated identity (Gate 1), NUL-delimited dual-path ownership boundary (Gate 2), telemetry schema v1.0.0 (Gate 3), and runtime verification execution (Gate 4).
-6. **Coordinator Merge Orchestration & 5-Condition Cleanup Predicate**: `--no-ff` merge after Gates 1–4 pass; cleanup only when integration, verification, DoD (`validate_platform_state.py`), worktree identity, and review checks pass.
+6. **Coordinator Merge Orchestration, 9-Condition Cleanup Predicate & Quarantine**: `--no-ff` merge after Gates 1–4 pass; non-forced worktree cleanup (`git worktree remove`) when all 9 conditions in `WorkspaceCleanupEvaluator.can_cleanup_worktree()` pass (respecting `worktree.cleanup_require_operator_auth` and `worktree.auto_cleanup_on_completion`), pre/post atomic `ExecutionReporter` persistence without leaving `CLEANUP_IN_PROGRESS` stranded, dirty/unmerged/uncertain terminal worktree quarantine (`CLEANUP_NEEDS_REVIEW`), interrupted cleanup recovery on startup, and conservative `git branch -d` retirement of verified integrated branches.
 7. **Empirical Concurrency Provenance**: `concurrency_capability_status` becomes `VERIFIED` only when $st_A < et_B \land st_B < et_A$ across distinct subtasks.
 8. **Execution Report Contract (`ai/core/schemas/execution-report.schema.json`)**: Mutually exclusive modes (`PARALLEL`, `BATCHED_INVOCATION`, `SYNCHRONOUS_FALLBACK`, `DIRECT_CONVERSATIONAL_INSPECTION`) with strict provenance segregation.
 9. **Main Repository Leakage Detection**: `get_porcelain_z_status()` inspects all modified/untracked files excluding configured `cleanup.ignored_build_paths` and runtime ledger files under `ai/work/<branch-slug>/`.

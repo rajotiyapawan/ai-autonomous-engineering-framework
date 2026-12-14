@@ -1020,6 +1020,7 @@ class AutonomousWorkerRunner:
                 t_info_ack = state_ack.setdefault("task_states", {}).setdefault(task_id, {})
                 if not t_info_ack.get("dispatch_timestamp_utc"):
                     t_info_ack["dispatch_timestamp_utc"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                t_info_ack["coordinator_host_pid"] = os.getpid()
                 self.scheduler.save_state_atomic(state_ack)
             except Exception as e:
                 logger.warning(f"Failed to ingest DISPATCH_ACK for {task_id}: {e}")
@@ -1065,22 +1066,129 @@ class AutonomousWorkerRunner:
         finally:
             self.scheduler.release_lock()
 
+    @staticmethod
+    def _is_host_pid_alive(pid: Any) -> Optional[bool]:
+        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+            return None
+        if os.name == "nt":
+            try:
+                import ctypes
+                handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)
+                if not handle:
+                    return False
+                try:
+                    exit_code = ctypes.c_ulong()
+                    if ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                        return exit_code.value == 259
+                    return True
+                finally:
+                    ctypes.windll.kernel32.CloseHandle(handle)
+            except Exception:
+                return None
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        except OSError:
+            return None
+
+    def _record_worker_process_termination(
+        self,
+        task_id: str,
+        attempt_id: str,
+        exit_code: Optional[int],
+        containment_status: str,
+        process_tree_reaped: bool,
+        provenance: str = "HOST_OBSERVED",
+    ) -> None:
+        self.scheduler.acquire_lock()
+        try:
+            state_term = self.scheduler.load_state()
+            t_info_term = state_term.setdefault("task_states", {}).setdefault(task_id, {})
+            t_info_term["worker_process_termination"] = {
+                "attempt_id": attempt_id,
+                "pid": os.getpid(),
+                "exit_code": exit_code,
+                "containment_status": containment_status,
+                "process_tree_reaped": process_tree_reaped,
+                "provenance": provenance,
+            }
+            self.scheduler.save_state_atomic(state_term)
+        finally:
+            self.scheduler.release_lock()
+
     def recover_interrupted_subtasks(self) -> List[str]:
         """
-        Inspects tasks in DISPATCHED or IN_PROGRESS and recovers/resumes active tasks safely.
+        Inspects tasks in DISPATCH_RESERVED, DISPATCHED, or IN_PROGRESS following restarts.
+        Skips tasks owned by another still-live coordinator host PID; transitions orphaned/crashed
+        tasks without a committed handoff to UNKNOWN_TERMINATION and blocks downstream dependents.
         """
         self.scheduler.acquire_lock()
         try:
             state = self.scheduler.load_state()
             t_states = state.get("task_states", {})
             recovered = []
+            state_modified = False
 
-            for tid, t_info in t_states.items():
+            for tid, t_info in sorted(t_states.items(), key=lambda x: str(x[0])):
                 st = t_info.get("internal_state")
+                if st not in ["DISPATCH_RESERVED", "DISPATCHED", "IN_PROGRESS"]:
+                    continue
+                if t_info.get("task_commit_status") == "COMMITTED":
+                    continue
+
                 w_id = t_info.get("worker_id")
-                if st in ["DISPATCHED", "IN_PROGRESS"]:
-                    if not w_id or w_id == self.worker_id:
-                        recovered.append(tid)
+                host_pid = t_info.get("coordinator_host_pid")
+                pid_alive = self._is_host_pid_alive(host_pid)
+
+                # If another active process is demonstrably running this subtask, do not interrupt it.
+                if host_pid is not None and host_pid != os.getpid() and pid_alive is True:
+                    continue
+
+                if w_id and w_id != self.worker_id and pid_alive is True:
+                    continue
+
+                attempt_id = t_info.get("active_attempt_id") or f"{tid}-att-1"
+                containment_status = "CONTAINED" if (host_pid is not None and pid_alive is False) else "UNCERTAIN"
+
+                self.scheduler._transition_task_state(state, "UNKNOWN_TERMINATION", tid)
+                t_info["verification_passed"] = False
+                t_info["failure_reason"] = (
+                    f"ERR_WORKER_INTERRUPTED: Subtask '{tid}' interrupted in state '{st}' before completion"
+                )
+                t_info["end_timestamp_utc"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                t_info["worker_process_termination"] = {
+                    "attempt_id": attempt_id,
+                    "pid": host_pid,
+                    "exit_code": -1,
+                    "containment_status": containment_status,
+                    "process_tree_reaped": False,
+                    "provenance": "RECOVERY_OBSERVED",
+                }
+                self.scheduler._block_downstream_dependents(state, tid)
+
+                rec_evt = {
+                    "domain": "ENGINEERING_PLATFORM_V2",
+                    "protocol_version": "v2.0.0",
+                    "event_type": "WORKER_INTERRUPTED_RECOVERY",
+                    "run_id": state.get("run_id"),
+                    "task_id": tid,
+                    "attempt_id": attempt_id,
+                    "payload": {
+                        "previous_state": st,
+                        "coordinator_host_pid": host_pid,
+                        "containment_status": containment_status,
+                    },
+                }
+                self.scheduler._append_event_to_ledger_sync(state, rec_evt)
+                recovered.append(tid)
+                state_modified = True
+
+            if state_modified:
+                self.scheduler.save_state_atomic(state)
 
             return recovered
         finally:
@@ -1237,6 +1345,14 @@ class AutonomousWorkerRunner:
                     },
                 },
             )
+            is_contained = bool(result.terminated_confirmed and not result.terminated_uncertain)
+            self._record_worker_process_termination(
+                task_id=task_id,
+                attempt_id=attempt_id,
+                exit_code=result.exit_code or 124,
+                containment_status="CONTAINED" if is_contained else "UNCERTAIN",
+                process_tree_reaped=is_contained,
+            )
             return {
                 "success": False,
                 "task_id": task_id,
@@ -1266,6 +1382,13 @@ class AutonomousWorkerRunner:
                     },
                 },
             )
+            self._record_worker_process_termination(
+                task_id=task_id,
+                attempt_id=attempt_id,
+                exit_code=result.exit_code or -1,
+                containment_status="UNCERTAIN",
+                process_tree_reaped=False,
+            )
             return {
                 "success": False,
                 "task_id": task_id,
@@ -1293,6 +1416,14 @@ class AutonomousWorkerRunner:
                         "error_log_summary": result.error_message or f"Process exit code {result.exit_code}",
                     },
                 },
+            )
+            is_contained = bool(result.terminated_confirmed and not result.terminated_uncertain)
+            self._record_worker_process_termination(
+                task_id=task_id,
+                attempt_id=attempt_id,
+                exit_code=result.exit_code,
+                containment_status="CONTAINED" if is_contained else "UNCERTAIN",
+                process_tree_reaped=is_contained,
             )
             return {
                 "success": False,
@@ -1554,6 +1685,14 @@ class AutonomousWorkerRunner:
                         "error_log_summary": f"Verification commands failed with exit code {ver_exit}",
                     },
                 },
+            )
+            is_contained = bool(result.terminated_confirmed and not result.terminated_uncertain)
+            self._record_worker_process_termination(
+                task_id=task_id,
+                attempt_id=attempt_id,
+                exit_code=ver_exit,
+                containment_status="CONTAINED" if is_contained else "UNCERTAIN",
+                process_tree_reaped=is_contained,
             )
             return {
                 "success": False,

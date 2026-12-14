@@ -28,14 +28,18 @@ To run targeted test classes for specific subsystems:
   ```
 - **Coordinator Integration & DEFECT-04/05:**
   ```bash
-  python3 -B -m unittest tests.test_schedule_task_dag.TestCoordinatorIntegrationAndAnchoring
+  python3 -B -m unittest tests.test_schedule_task_dag.TestCoordinatorIntegrationGate tests.test_schedule_task_dag.TestDependencyIntegrationGate
   ```
-- **Lock Management & Reentrancy:**
+- **9-Condition Worktree Cleanup, Branch Retirement & Atomic Reporting:**
   ```bash
-  python3 -B -m unittest tests.test_schedule_task_dag.TestLockReentrancyAndDepth
+  python3 -B -m unittest tests.test_workspace_cleanup_and_reporting tests.test_autonomous_orchestration_engine
+  ```
+- **Ledger Compaction, Snapshot/Tombstone Bounds & Artifact Retention:**
+  ```bash
+  python3 -B -m unittest tests.test_schedule_task_dag.TestPhase3RetentionAndCompaction tests.test_manage_ai_artifacts
   ```
 
-### 1.3 Platform-Specific Skips (macOS vs. Linux/Windows)
+### 1.3 Platform-Specific Skips (macOS vs. Linux/Windows) & Isolation
 The test suite contains 6 tests that are conditionally skipped on macOS based on OS host capabilities:
 - **Windows Job Object Containment (5 tests):**
   - Decorated with `@unittest.skipUnless(sys.platform == "win32", ...)` / `sys.platform.startswith("win")`.
@@ -44,7 +48,7 @@ The test suite contains 6 tests that are conditionally skipped on macOS based on
   - Decorated with `@unittest.skipUnless(sys.platform.startswith("linux"), ...)`.
   - Skipped on macOS and Windows because `/sys/fs/cgroup` is Linux-specific; executed and enforced on `ubuntu-latest` CI.
 
-These skips are expected and intentional; they do not represent missing test coverage.
+These skips are expected locally on macOS; native Linux and Windows CI runs in [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) execute the non-skipping OS-specific containment assertions and Windows `msvcrt` locking paths. Tests isolate temporary repositories and run cleanly under `GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1` without mutating host-global Git config.
 
 ---
 
@@ -62,7 +66,7 @@ python3 scripts/validate_platform_state.py
 ### 2.2 What the Validator Checks
 1. **Canonical Project Files:** Ensures `AI_RULES.md`, `PLATFORM.md`, `README.md`, `ai/project/overview.md`, etc., are present.
 2. **Schema Compliance:** Validates that `subtask-telemetry.schema.json` and `specification.schema.json` exist and match version 1.0.0.
-3. **Workspace Governance:** Scans `ai/work/` for unregistered workspaces, orphaned scratch files, or stale branches.
+3. **Workspace Governance & Retention Advisories:** Scans `ai/work/` for unregistered workspaces, orphaned scratch files, stale branches, and surfaces `evaluate_artifact_retention_age()` advisories (`ARCHIVAL_REVIEW_ELIGIBLE`, `CLEANUP_REVIEW_ELIGIBLE`) while protecting active, locked, corrupt, uncleaned, and pinned workspaces/archives.
 4. **Active Plan Headers:** Validates that `plan.md` on the active branch contains all 12 mandatory section headers.
 5. **Subtask DAG & File Boundaries:** Validates subtask plan headers, acyclic dependencies, and compares uncommitted changes (`git status -z`) against `.baseline_manifest.json` to detect file boundary violations.
 6. **Acceptance Criteria Closure:** Checks that requirements cited in the plan have verified closure evidence.
@@ -88,7 +92,7 @@ The framework's capabilities have been empirically validated through three contr
 - **Artifact Evidence:** `ai/work/_e2e-test/c/`
 
 ### Probe D: Two-Wave Worktree Isolation & Integration
-- **Objective:** End-to-end verification of worktree provisioning, subtask commits, coordinator merge, DEFECT-05 dependency gating, and 5-condition cleanup.
+- **Objective:** End-to-end verification of worktree provisioning, subtask commits, coordinator merge, DEFECT-05 dependency gating, and 9-condition cleanup.
 - **Outcome:**
   1. Wave 1: `st-d-01` executed in `.worktrees/st-d-01`, verified, committed as `19e0a1ab08`, and merged into coordinator HEAD (`dfbc240049`).
   2. Dependency Gate: `st-d-02` held `PENDING` until merge commit `dfbc240049` was created and ancestry verified.

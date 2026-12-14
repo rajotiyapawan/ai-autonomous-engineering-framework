@@ -33,10 +33,23 @@ from scripts.project_contract import (
     DEFAULT_CONFIG_REL_PATH,
     ProjectConfig,
     ProjectContractError,
+    RetentionConfig,
     is_production_path as contract_is_production_path,
     load_project_config,
     resolve_verification_commands,
 )
+
+try:
+    import fcntl
+    HAS_FCNTL = True
+except ImportError:
+    HAS_FCNTL = False
+
+try:
+    import msvcrt
+    HAS_MSVCRT = True
+except ImportError:
+    HAS_MSVCRT = False
 
 try:
     from scripts import manage_ai_artifacts
@@ -2339,12 +2352,264 @@ def validate_manifest_retention_rules(manifest_path, repo_root):
     return (len(errors) == 0), errors
 
 
+def _get_retention_thresholds(root_path):
+    """Loads RetentionConfig thresholds safely with backward-compatible defaults."""
+    ret_cfg = RetentionConfig()
+    cfg_path = Path(root_path) / DEFAULT_CONFIG_REL_PATH
+    if cfg_path.exists():
+        try:
+            project_cfg = load_project_config(root_path)
+            ret_cfg = project_cfg.cleanup.retention
+        except ProjectContractError:
+            ret_cfg = RetentionConfig()
+    cleanup_days = max(1, int(ret_cfg.retention_max_age_days))
+    archival_days = max(0, cleanup_days - 1)
+    retain_days = min(89, max(0, archival_days // 2))
+    return {
+        "RETAIN_ACTIVE_DAYS": retain_days,
+        "ARCHIVAL_REVIEW_DAYS": archival_days,
+        "CLEANUP_REVIEW_DAYS": cleanup_days,
+    }
+
+
+def _probe_lock_unheld_for_validation(lock_path):
+    if not lock_path.exists():
+        return True
+    fd = None
+    try:
+        fd = os.open(str(lock_path), os.O_RDWR)
+        if HAS_FCNTL:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        elif HAS_MSVCRT:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        return True
+    except (IOError, OSError, PermissionError):
+        return False
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except Exception:
+                pass
+
+
+def _inspect_workspace_retention_state(work_item, archive_dir=None, has_uncommitted=False):
+    """
+    Inspects workspace scheduler states, locks, execution report, manifest, and archive
+    closure metadata to derive inputs for evaluate_artifact_retention_age().
+    Fails closed (treats workspace as active/protected) on any corrupt or uncertain state.
+    Returns (completion_utc_str, is_terminal_completed, is_blocked_or_active).
+    """
+    if has_uncommitted:
+        return None, False, True
+
+    for lock_path in work_item.glob("*.lock"):
+        if not _probe_lock_unheld_for_validation(lock_path):
+            return None, False, True
+
+    candidate_timestamps = []
+    saw_terminal_metadata = False
+
+    state_files = []
+    legacy_state = work_item / ".scheduler_state.json"
+    if legacy_state.is_file():
+        state_files.append(legacy_state)
+    state_files.extend(sorted(work_item.glob("scheduler_run_*.json"), key=lambda p: p.name))
+
+    safe_terminal_states = {"SUCCEEDED", "VERIFIED_INTEGRATED", "CANCELLED"}
+    protected_integration_states = {"INTEGRATION_IN_PROGRESS", "NEEDS_REVIEW"}
+    protected_verif_states = {
+        "VERIFICATION_IN_PROGRESS",
+        "VERIFICATION_FAILED",
+        "VERIFICATION_TIMEOUT",
+        "VERIFICATION_ERROR",
+    }
+    protected_cleanup_states = {"CLEANUP_PENDING", "CLEANUP_IN_PROGRESS", "CLEANUP_NEEDS_REVIEW"}
+
+    for st_file in state_files:
+        try:
+            st_data = json.loads(st_file.read_text(encoding="utf-8"))
+        except Exception:
+            return None, False, True
+        if not isinstance(st_data, dict):
+            return None, False, True
+        if st_data.get("compaction_in_progress") is True:
+            return None, False, True
+        if st_data.get("scheduler_status") != "COMPLETED":
+            return None, False, True
+        t_states = st_data.get("task_states")
+        if not isinstance(t_states, dict):
+            return None, False, True
+        for t_info in t_states.values():
+            if not isinstance(t_info, dict):
+                return None, False, True
+            if t_info.get("internal_state") not in safe_terminal_states:
+                return None, False, True
+            if t_info.get("integration_status") in protected_integration_states:
+                return None, False, True
+            if t_info.get("post_integration_verification_status") in protected_verif_states:
+                return None, False, True
+            if t_info.get("cleanup_status") in protected_cleanup_states:
+                return None, False, True
+            if t_info.get("branch_retirement_status") == "RETAINED_NEEDS_REVIEW":
+                return None, False, True
+            if t_info.get("worktree_path") and t_info.get("cleanup_status") not in ("CLEANUP_COMPLETED", "NOT_REQUIRED"):
+                return None, False, True
+            for ts_key in (
+                "cleanup_completed_utc",
+                "post_integration_verification_completed_utc",
+                "integration_completed_utc",
+                "end_timestamp_utc",
+            ):
+                parsed = _parse_iso_utc(t_info.get(ts_key))
+                if parsed is not None:
+                    candidate_timestamps.append(parsed)
+        for st_ts_key in ("completed_at", "last_updated_utc"):
+            parsed = _parse_iso_utc(st_data.get(st_ts_key))
+            if parsed is not None:
+                candidate_timestamps.append(parsed)
+        saw_terminal_metadata = True
+
+    exec_report = work_item / "execution_report.json"
+    if exec_report.is_file():
+        try:
+            rep_data = json.loads(exec_report.read_text(encoding="utf-8"))
+        except Exception:
+            return None, False, True
+        if not isinstance(rep_data, dict):
+            return None, False, True
+        comp_status = rep_data.get("completion_status")
+        if isinstance(comp_status, dict) and comp_status.get("completed") is False:
+            return None, False, True
+        if rep_data.get("final_verdict") and rep_data.get("final_verdict") != "PASS_OPERATIONAL_WORKFLOW":
+            return None, False, True
+        for rep_ts_key in ("completed_at", "generated_at"):
+            parsed = _parse_iso_utc(rep_data.get(rep_ts_key))
+            if parsed is not None:
+                candidate_timestamps.append(parsed)
+        if isinstance(comp_status, dict) and comp_status.get("completed") is True:
+            saw_terminal_metadata = True
+
+    manifest_file = work_item / "manifest.json"
+    if manifest_file.is_file():
+        try:
+            m_data = json.loads(manifest_file.read_text(encoding="utf-8"))
+        except Exception:
+            return None, False, True
+        if not isinstance(m_data, dict):
+            return None, False, True
+        for art in m_data.get("artifacts", []):
+            if isinstance(art, dict) and art.get("lifecycle_status") in ("BLOCKED", "NEEDS_REVIEW"):
+                return None, False, True
+        parsed_m = _parse_iso_utc(m_data.get("completed_at"))
+        if parsed_m is not None:
+            candidate_timestamps.append(parsed_m)
+
+    if archive_dir is not None and archive_dir.is_dir():
+        closure_file = archive_dir / f"{work_item.name}.json"
+        if closure_file.is_file():
+            try:
+                c_data = json.loads(closure_file.read_text(encoding="utf-8"))
+                if not isinstance(c_data, dict):
+                    return None, False, True
+                if c_data.get("pinned") or c_data.get("protected") or c_data.get("recovery_relevant"):
+                    return None, False, True
+                parsed_c = _parse_iso_utc(c_data.get("archived_at"))
+                if parsed_c is not None:
+                    candidate_timestamps.append(parsed_c)
+                    saw_terminal_metadata = True
+            except Exception:
+                return None, False, True
+
+    if saw_terminal_metadata and candidate_timestamps:
+        return max(candidate_timestamps).isoformat(), True, False
+
+    return None, False, False
+
+
+def _audit_archive_directory_retention(archive_dir, thresholds, advisories):
+    """
+    Evaluates retention age advisories for archived closure/bundle artifacts under
+    ai/work/archive/ without falsely treating 'archive' as an inactive branch folder.
+    """
+    index_branches = {}
+    index_file = archive_dir / "index.json"
+    if index_file.is_file():
+        try:
+            idx_data = json.loads(index_file.read_text(encoding="utf-8"))
+            if not isinstance(idx_data, dict) or not isinstance(idx_data.get("archived_branches", {}), dict):
+                advisories.append("Archive ai/work/archive/index.json: REVIEW REQUIRED (Malformed archive index structure)")
+                return
+            index_branches = idx_data.get("archived_branches", {})
+        except Exception as e:
+            advisories.append(f"Archive ai/work/archive/index.json: REVIEW REQUIRED (Corrupt archive index JSON: {e})")
+            return
+
+    slugs = set()
+    for p in sorted(archive_dir.iterdir(), key=lambda x: x.name):
+        if not p.is_file() or p.suffix != ".json" or p.name == "index.json":
+            continue
+        if p.name.endswith("_bundle.json"):
+            slugs.add(p.name[:-len("_bundle.json")])
+        else:
+            slugs.add(p.name[:-len(".json")])
+
+    for slug in sorted(slugs):
+        closure_p = archive_dir / f"{slug}.json"
+        bundle_p = archive_dir / f"{slug}_bundle.json"
+        idx_entry = index_branches.get(slug) if isinstance(index_branches.get(slug), dict) else None
+
+        protected = False
+        ts_candidates = []
+        for meta_p, ts_key in ((closure_p, "archived_at"), (bundle_p, "created_at")):
+            if not meta_p.is_file():
+                continue
+            try:
+                m_obj = json.loads(meta_p.read_text(encoding="utf-8"))
+                if not isinstance(m_obj, dict) or m_obj.get("branch_slug") != slug:
+                    protected = True
+                    break
+                if m_obj.get("pinned") or m_obj.get("protected") or m_obj.get("recovery_relevant"):
+                    protected = True
+                    break
+                parsed_ts = _parse_iso_utc(m_obj.get(ts_key))
+                if parsed_ts is not None:
+                    ts_candidates.append(parsed_ts)
+            except Exception:
+                protected = True
+                break
+
+        if not protected and idx_entry is not None:
+            if idx_entry.get("pinned") or idx_entry.get("protected") or idx_entry.get("recovery_relevant"):
+                protected = True
+            else:
+                parsed_idx_ts = _parse_iso_utc(idx_entry.get("archived_at"))
+                if parsed_idx_ts is not None:
+                    ts_candidates.append(parsed_idx_ts)
+
+        ts_str = max(ts_candidates).isoformat() if (not protected and ts_candidates) else None
+        is_completed = (not protected) and (ts_str is not None)
+        status_cat, _, reason_msg = evaluate_artifact_retention_age(
+            ts_str,
+            is_terminal_completed=is_completed,
+            is_blocked_or_active=protected,
+            thresholds=thresholds,
+        )
+        if status_cat in ("ARCHIVAL_REVIEW_ELIGIBLE", "CLEANUP_REVIEW_ELIGIBLE"):
+            advisories.append(f"Archive ai/work/archive/{slug} Retention ({status_cat}): {reason_msg}")
+
+
 def validate_work_directory_structure(root_dir):
     """
     Validates structural rules for ai/work/ directory:
     1. Unscoped plan files (ai/work/plan.md) are reported as structural errors.
-    2. Work folders are audited against active git branches (local & remote).
-       Advisory cleanup candidates and folders requiring review are reported.
+    2. Work folders are audited against active git branches (local & remote) and
+       evaluated against artifact retention age policies.
+       Advisory cleanup candidates, retention review eligibilities, and folders
+       requiring review are reported.
     """
     errors = []
     advisories = []
@@ -2353,6 +2618,9 @@ def validate_work_directory_structure(root_dir):
 
     if not work_base.exists():
         return errors, advisories
+
+    retention_thresholds = _get_retention_thresholds(root_path)
+    archive_dir = work_base / "archive"
 
     # 1. Unscoped plan detection
     unscoped_plan = work_base / "plan.md"
@@ -2396,9 +2664,12 @@ def validate_work_directory_structure(root_dir):
         pass
 
     # Audit folders under ai/work/
-    for item in work_base.iterdir():
+    for item in sorted(work_base.iterdir(), key=lambda p: p.name):
         if item.is_dir() and not item.name.startswith("."):
             folder_slug = item.name
+            if folder_slug == "archive":
+                _audit_archive_directory_retention(item, retention_thresholds, advisories)
+                continue
 
             # Check for workspace manifest validation
             manifest_file = item / "manifest.json"
@@ -2408,15 +2679,29 @@ def validate_work_directory_structure(root_dir):
                     for err_msg in m_errs:
                         advisories.append(f"Folder ai/work/{folder_slug} Manifest Notice: {err_msg}")
 
+            folder_rel_path = f"ai/work/{folder_slug}"
+            has_uncommitted = any(f.startswith(folder_rel_path) for f in changed_work_files)
+
+            completion_utc_str, is_terminal_completed, is_blocked_or_active = _inspect_workspace_retention_state(
+                item,
+                archive_dir=archive_dir,
+                has_uncommitted=has_uncommitted,
+            )
+            ret_status, _, ret_reason = evaluate_artifact_retention_age(
+                completion_utc_str,
+                is_terminal_completed=is_terminal_completed,
+                is_blocked_or_active=is_blocked_or_active,
+                thresholds=retention_thresholds,
+            )
+            if ret_status in ("ARCHIVAL_REVIEW_ELIGIBLE", "CLEANUP_REVIEW_ELIGIBLE"):
+                advisories.append(f"Folder {folder_rel_path} Retention ({ret_status}): {ret_reason}")
+
             if not has_git_branch_info:
                 advisories.append(f"Folder ai/work/{folder_slug}: UNKNOWN / REVIEW REQUIRED (Git branch info unavailable)")
                 continue
 
             if folder_slug in recognized_slugs:
                 continue
-
-            folder_rel_path = f"ai/work/{folder_slug}"
-            has_uncommitted = any(f.startswith(folder_rel_path) for f in changed_work_files)
 
             if has_uncommitted:
                 advisories.append(f"Folder {folder_rel_path}: REVIEW REQUIRED (Inactive branch, but uncommitted changes present)")

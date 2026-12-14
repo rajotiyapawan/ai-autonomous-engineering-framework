@@ -66,8 +66,8 @@ Every adopting repository configures its project identity, paths, verification c
 - `paths`: `production_paths`, `test_paths`, `non_production_paths`, `production_config_files`, `default_forbidden_paths`
 - `verification`: `post_integration_commands` (explicit `argv` arrays, no shell strings), `targeted_test_command_hint`, `build_serialization`
 - `documentation`: `required_paths`, `optional_paths`, `testing_guide_path`, `decisions_dir`
-- `cleanup`: `ignored_build_paths`, `ignored_file_extensions`, `path_extension_allowlists`, `always_ignored_files`
-- `worktree`: `strategy` (`"sibling"`, `"nested"`, or `"disabled"`), `nested_dir`, `branch_prefix`, `max_workers`, `cleanup_require_operator_auth`
+- `cleanup`: `ignored_build_paths`, `ignored_file_extensions`, `path_extension_allowlists`, `always_ignored_files`, and optional `retention` bounds (`ledger_compaction_threshold_events`, `max_snapshot_events`, `max_build_tombstones`, `max_run_state_files`, `max_archived_bundles`, `retention_max_age_days`)
+- `worktree`: `strategy` (`"sibling"`, `"nested"`, or `"disabled"`), `nested_dir`, `branch_prefix`, `max_workers`, `cleanup_require_operator_auth`, `auto_cleanup_on_completion`, `retire_integrated_branches`, `stale_terminal_worktree_ttl_hours`
 - `validation_adapters`: opt-in `static_mock_cleanup`, `compilation_error_detection`, and `custom_validators`
 
 **Fail-Closed Guarantee**: Missing `ai/project/config.json`, unconfigured `<your-test-runner>` placeholders, empty verification commands, or path-traversal configs (`..`, absolute paths) immediately fail closed with explicit `ERR_*` diagnostics rather than guessing defaults or passing silently.

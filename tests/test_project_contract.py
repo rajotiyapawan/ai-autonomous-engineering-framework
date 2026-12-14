@@ -548,6 +548,62 @@ class TestProjectContract(unittest.TestCase):
                 f"Unexpected probe digest match in generic doc '{doc_path}'",
             )
 
+    def test_20_cleanup_retention_and_worktree_lifecycle_defaults_and_overrides(self) -> None:
+        # 1. Backward-compatible defaults when optional retention and lifecycle keys are omitted.
+        base_cfg = _minimal_valid_config()
+        self._write_config(base_cfg)
+        cfg = load_project_config(self.repo_root)
+        self.assertTrue(cfg.worktree.auto_cleanup_on_completion)
+        self.assertTrue(cfg.worktree.retire_integrated_branches)
+        self.assertIsNone(cfg.worktree.stale_terminal_worktree_ttl_hours)
+        self.assertEqual(cfg.cleanup.retention.ledger_compaction_threshold_events, 500)
+        self.assertEqual(cfg.cleanup.retention.max_snapshot_events, 100)
+        self.assertEqual(cfg.cleanup.retention.max_build_tombstones, 200)
+        self.assertEqual(cfg.cleanup.retention.max_run_state_files, 20)
+        self.assertEqual(cfg.cleanup.retention.max_archived_bundles, 20)
+        self.assertEqual(cfg.cleanup.retention.retention_max_age_days, 180)
+
+        # 2. Explicit overrides and partial retention section validate cleanly.
+        custom_cfg = _minimal_valid_config()
+        custom_cfg["worktree"]["auto_cleanup_on_completion"] = False
+        custom_cfg["worktree"]["retire_integrated_branches"] = False
+        custom_cfg["worktree"]["stale_terminal_worktree_ttl_hours"] = 48
+        custom_cfg["cleanup"]["retention"] = {
+            "ledger_compaction_threshold_events": 120,
+            "max_run_state_files": 5,
+        }
+        self._write_config(custom_cfg)
+        cfg2 = load_project_config(self.repo_root)
+        self.assertFalse(cfg2.worktree.auto_cleanup_on_completion)
+        self.assertFalse(cfg2.worktree.retire_integrated_branches)
+        self.assertEqual(cfg2.worktree.stale_terminal_worktree_ttl_hours, 48)
+        self.assertEqual(cfg2.cleanup.retention.ledger_compaction_threshold_events, 120)
+        self.assertEqual(cfg2.cleanup.retention.max_run_state_files, 5)
+        self.assertEqual(cfg2.cleanup.retention.max_snapshot_events, 100)
+        self.assertEqual(cfg2.cleanup.retention.retention_max_age_days, 180)
+
+        # Explicit null TTL is valid.
+        custom_cfg["worktree"]["stale_terminal_worktree_ttl_hours"] = None
+        self._write_config(custom_cfg)
+        self.assertIsNone(load_project_config(self.repo_root).worktree.stale_terminal_worktree_ttl_hours)
+
+        # 3. Invalid types, unknown keys, or out-of-range limits fail closed.
+        invalid_mutations = [
+            lambda d: d["worktree"].__setitem__("auto_cleanup_on_completion", "true"),
+            lambda d: d["worktree"].__setitem__("stale_terminal_worktree_ttl_hours", 0),
+            lambda d: d["cleanup"].__setitem__("retention", {"unknown_limit": 10}),
+            lambda d: d["cleanup"].__setitem__("retention", {"ledger_compaction_threshold_events": 0}),
+            lambda d: d["cleanup"].__setitem__("retention", {"max_archived_bundles": True}),
+            lambda d: d["cleanup"].__setitem__("retention", None),
+        ]
+        for mutate in invalid_mutations:
+            bad = _minimal_valid_config()
+            mutate(bad)
+            self._write_config(bad)
+            with self.assertRaises(ProjectContractError) as ctx:
+                load_project_config(self.repo_root)
+            self.assertEqual(ctx.exception.code, "ERR_PROJECT_CONFIG_SCHEMA_VIOLATION")
+
 
 if __name__ == "__main__":
     unittest.main()

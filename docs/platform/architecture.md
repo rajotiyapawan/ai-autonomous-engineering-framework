@@ -62,17 +62,19 @@ graph TD
 | Component | Source Location | Primary Responsibility |
 | :--- | :--- | :--- |
 | **Interactive Approval Tool** | `scripts/approve_plan.py` | Displays IAD summary, prompts human for dynamic challenge confirmation (`APPROVE <hash8>`), and generates Schema v2.1.0 `.approval_manifest.json`. |
-| **Platform State Validator** | `scripts/validate_platform_state.py` | Audits canonical project configuration, Markdown plan structures, file boundary ownership (allowed/forbidden files), and telemetry schema compliance. |
-| **Task DAG Scheduler** | `scripts/schedule_task_dag.py` (`TaskScheduler`) | Evaluates DAG dependencies, enforces concurrency limits (`max_workers`), manages lock hierarchy, verifies authorization tokens, and transitions task states. |
-| **Worktree Subsystem** | `scripts/schedule_task_dag.py` | Provisions isolated worktrees, checks branch slug invariants, stages authorized files, validates commits, and captures immutable blob hashes. |
-| **Coordinator Integrator** | `scripts/schedule_task_dag.py` | Orchestrates 4-phase integration: pre-merge HEAD capture, Git merge (`--no-ff`), post-merge HEAD advance verification, and commit ancestry check. |
-| **Artifact Manager** | `scripts/manage_ai_artifacts.py` | Tracks active vs archival artifacts, workspace ownership, and retention policies. |
+| **Platform State Validator** | `scripts/validate_platform_state.py` | Audits canonical project configuration, Markdown plan structures, file boundary ownership (allowed/forbidden files), telemetry schemas, and retention advisories. |
+| **Task DAG Scheduler** | `scripts/schedule_task_dag.py` (`TaskScheduler`) | Evaluates DAG dependencies, enforces concurrency limits (`max_workers`), manages lock hierarchy, compacts ledgers (`LEDGER_ANCHOR`), bounds run-state files, and retires verified branches (`git branch -d`). |
+| **Worktree Subsystem** | `scripts/schedule_task_dag.py` | Provisions isolated worktrees, checks branch slug invariants, stages authorized files, validates commits, captures immutable blob hashes, and removes clean worktrees without `--force`. |
+| **Coordinator Integrator** | `scripts/coordinate_integration.py` / `scripts/schedule_task_dag.py` | Orchestrates 4-phase integration: pre-merge HEAD capture, Git merge (`--no-ff`), post-merge HEAD advance verification, ancestry check, and `CoordinatorVerifier`. |
+| **Cleanup & Reporting Engine** | `scripts/workspace_cleanup.py` (`WorkspaceCleanupEvaluator`, `WorkspaceCleaner`, `ExecutionReporter`) | Evaluates the 9-condition cleanup predicate, reconciles interrupted cleanups, quarantines dirty/uncertain terminal worktrees, triggers safe branch retirement, and writes atomic JSON/MD execution reports. |
+| **Orchestration Engine** | `scripts/autonomous_orchestration_engine.py` | Coordinates startup recovery, wave scheduling, worker execution, integration, verification, automatic terminal cleanup/quarantine, exception recovery, and report persistence. |
+| **Artifact Manager** | `scripts/manage_ai_artifacts.py` | Tracks active vs archival artifacts, workspace ownership, zero-write `--dry-run` cleanup simulation, and bounded archive-bundle retention. |
 
 ---
 
 ## 3. End-to-End Task Lifecycle
 
-The platform executes tasks through nine strictly ordered phases:
+The platform executes tasks through ordered, crash-recoverable phases:
 
 ```mermaid
 sequenceDiagram
@@ -80,28 +82,30 @@ sequenceDiagram
     actor Human as Human Operator
     participant Plan as Plan & Subtasks (ai/work/)
     participant Auth as approve_plan.py
+    participant Engine as AutonomousOrchestrationEngine
     participant Sched as TaskScheduler
     participant WT as Git Worktree
     participant Coord as Coordinator Branch
 
     Human->>Plan: 1. Author plan.md and subtask plan.md files
-    Human->>Auth: 2. Run approve_plan.py (enter 256-bit token + challenge)
+    Human->>Auth: 2. Run approve_plan.py (enter token + challenge)
     Auth->>Plan: 3. Write .approval_manifest.json (0600 permissions)
-    
-    Human->>Sched: 4. Invoke scheduler with verification token
-    Sched->>Plan: 5. Verify HMAC signature & plan hash integrity
-    Sched->>Sched: 6. Resolve DAG & compute execution waves
-    
-    Sched->>WT: 7. Provision .worktrees/<task-id> on task branch
-    WT->>WT: 8. Worker implements change & runs verification command
-    WT->>Sched: 9. Ingest DISPATCH_ACK, WORKER_START, WORKER_COMPLETED
-    Sched->>WT: 10. Evaluate Gate 1-4 verification commands & boundaries
-    Sched->>WT: 11. Commit authorized outputs (capture blob SHA-256)
-    
-    Sched->>Coord: 12. Merge task commit into coordinator HEAD (--no-ff)
-    Sched->>Coord: 13. Verify coordinator HEAD strictly advanced & ancestry holds
-    Sched->>WT: 14. Evaluate 5-Condition Cleanup Predicate & prune worktree
-    Sched->>Sched: 15. Advance dependent tasks to READY for subsequent wave
+
+    Human->>Engine: 4. Run run_orchestrated_plan.py / run_orchestration_cycle()
+    Engine->>Sched: 5. Recover interrupted subtasks, integrations, verifications, cleanups
+    Sched->>Plan: 6. Verify HMAC signature & plan hash integrity
+    Sched->>Sched: 7. Resolve DAG & compute execution waves
+
+    Sched->>WT: 8. Provision worktree on <branch_prefix>/<slug>/<task-id>
+    WT->>WT: 9. Worker implements change & runs verification command
+    WT->>Sched: 10. Ingest DISPATCH_ACK, WORKER_START, WORKER_COMPLETED
+    Sched->>WT: 11. Evaluate Gate 1-4 verification commands & boundaries
+    Sched->>WT: 12. Commit authorized outputs (capture blob SHA-256)
+
+    Sched->>Coord: 13. Merge task commit into coordinator HEAD (--no-ff) & verify
+    Engine->>WT: 14. Evaluate 9-Condition Predicate, write atomic reports, remove clean worktree
+    Engine->>Coord: 15. Conservatively retire verified branch (git branch -d) or quarantine dirty state
+    Sched->>Sched: 16. Compact ledger at threshold & advance dependent waves
 ```
 
 ---
@@ -113,22 +117,26 @@ Dependency satisfaction does **not** grant execution authorization. A task whose
 
 ### 4.2 Integration-Gated Dependency Readiness (DEFECT-05)
 For Git-worktree tasks, prerequisite completion requires coordinator integration:
-- `internal_state == "SUCCEEDED"`
+- `internal_state` in `("SUCCEEDED", "VERIFIED_INTEGRATED")`
 - `integration_status == "INTEGRATED"`
 - Authoritative non-empty `task_commit_sha`
 - `git merge-base --is-ancestor <task_commit_sha> <coordinator_head>` returns 0.
 
 Dependent subtasks remain strictly `PENDING` until the prerequisite commit is physically merged into the coordinator branch. When provisioned, the dependent worktree inherits prerequisite deliverables directly from the updated coordinator HEAD.
 
-### 4.3 5-Condition Worktree Cleanup Predicate (DEFECT-02 & DEFECT-03)
-A worktree directory (`.worktrees/<task-id>`) is never deleted merely because a subtask reported success. Deletion is authorized if and only if all five conditions pass:
-1. **Verified Integration & Ancestry:** `integration_status == "INTEGRATED"`, `task_commit_sha` is present and verified as an ancestor of current coordinator HEAD.
-2. **Gate Verification Passed:** `verification_passed == True`.
-3. **Zero Unresolved Error State:** `internal_state != "NEEDS_REVIEW"` and `cleanup_status != "NEEDS_REVIEW"`.
-4. **Identity Match:** Worktree path and branch match expected slug (`worktree/<slug>/<task-id>`).
-5. **Content-Aware Preservation:** The worktree contains zero unpreserved unique files, and every file listed in `task_commit_files` exists in the coordinator root with raw-byte SHA-256 matching the immutable Git blob hash recorded at commit time.
+### 4.3 9-Condition Worktree Cleanup Predicate & Quarantine (DEFECT-02 & DEFECT-03)
+An integrated worktree directory is never deleted merely because a subtask reported success. [`WorkspaceCleanupEvaluator.can_cleanup_worktree()`](../../scripts/workspace_cleanup.py) authorizes deletion if and only if all **9 conditions** pass:
+1. **Operator Cleanup Authorization & Terminal State:** `operator_cleanup_authorization.status == "AUTHORIZED"` when `worktree.cleanup_require_operator_auth` is `true`, and `internal_state` is `SUCCEEDED` or `VERIFIED_INTEGRATED`.
+2. **Conclusive Process Termination Evidence:** `worker_process_termination.containment_status == "CONTAINED"`.
+3. **Git Integration Completed:** `integration_status == "INTEGRATED"` and non-empty `task_commit_sha`.
+4. **Post-Integration Verification Passed:** `post_integration_verification_status == "VERIFIED_INTEGRATED"` (when gate/auth enforcement applies).
+5. **Completion Gates 1–4 Passed:** `verification_passed == True`.
+6. **Verified Coordinator HEAD & Ancestry:** Coordinator HEAD matches `coordinator_verified_head` and `task_commit_sha` is an ancestor of coordinator HEAD.
+7. **Worktree & Branch Identity Match:** Worktree path does not escape repo parent, is registered in Git, and matches `<branch_prefix>/<slug>/<task-id>`.
+8. **Cleanliness, Allowlist & Content Preservation:** `git status --porcelain=v1 --untracked-files=all` is clean, any Git-ignored files match `cleanup.*` allowlists, and every `task_commit_files` entry exists in the coordinator root with raw-byte SHA-256 matching `task_commit_output_hashes`.
+9. **Zero Review / Stale Error State:** `internal_state != "NEEDS_REVIEW"`, `cleanup_status != "NEEDS_REVIEW"`, and directory is not missing while still registered in Git.
 
-If any condition fails, cleanup fails closed and the worktree is preserved on disk for manual operator inspection.
+If any condition fails (or if a failed/cancelled/timed-out/crashed subtask has dirty files, unmerged commits, or uncertain process containment), cleanup fails closed (`CLEANUP_NEEDS_REVIEW`), preserving both the worktree and branch for inspection. Integrated worktrees that pass removal are removed via non-forced `git worktree remove`, and their verified branches are conservatively retired via `git branch -d` only when `retire_integrated_branches` is enabled and ancestry holds.
 
 ### 4.4 Coordinator Merge Verification (DEFECT-04)
 The coordinator integration lifecycle prevents no-op merges and phantom success:
@@ -153,23 +161,27 @@ stateDiagram-v2
     DISPATCH_RESERVED --> DISPATCHED: Worktree Provisioned & DISPATCH_ACK Ingested
     DISPATCHED --> IN_PROGRESS: WORKER_START Ingested
     IN_PROGRESS --> COMPLETED_PENDING_VERIFICATION: WORKER_COMPLETED & Gates 1-4 Validated
-    IN_PROGRESS --> UNKNOWN_TERMINATION: Gate 1-4 Failed
+    IN_PROGRESS --> UNKNOWN_TERMINATION: Gate Failed / Timeout / Crash
+    IN_PROGRESS --> FAILED: Execution Failure
+    IN_PROGRESS --> CANCELLED: Task Cancelled
     COMPLETED_PENDING_VERIFICATION --> SUCCEEDED: VERIFIED_COMPLETION Ingested
-    SUCCEEDED --> INTEGRATED: Merged into Coordinator HEAD & Ancestry Verified
+    SUCCEEDED --> VERIFIED_INTEGRATED: Merged & Post-Integration Verified
     SUCCEEDED --> NEEDS_REVIEW: Coordinator Merge Conflict / Failure
-    INTEGRATED --> REMOVED: 5-Condition Cleanup Predicate Satisfied
-    UNKNOWN_TERMINATION --> NEEDS_REVIEW: Operator Triage Required
+    VERIFIED_INTEGRATED --> CLEANUP_COMPLETED: 9-Condition Cleanup & Safe Branch Retirement
+    FAILED --> CLEANUP_NEEDS_REVIEW: Dirty/Unmerged Quarantined
+    CANCELLED --> CLEANUP_NEEDS_REVIEW: Dirty/Unmerged Quarantined
+    UNKNOWN_TERMINATION --> CLEANUP_NEEDS_REVIEW: Uncertain/Dirty Quarantined
 ```
 
 ---
 
 ## 6. Worktree vs Coordinator Responsibilities
 
-| Responsibility | Subtask Worktree (`.worktrees/<task-id>`) | Coordinator Workspace (`repo_root`) |
+| Responsibility | Subtask Worktree | Coordinator Workspace (`repo_root`) |
 | :--- | :--- | :--- |
-| **Git Branch** | Dedicated branch: `worktree/<slug>/<task-id>` | Active feature branch: `<slug>` (e.g. `feature-auth`) |
+| **Git Branch** | Dedicated branch: `<branch_prefix>/<slug>/<task-id>` | Active feature branch: `<slug>` (e.g. `feature-auth`) |
 | **Working Directory** | Isolated worktree path configured via `worktree.strategy` | Repository root |
 | **File Modifications** | Strictly limited to declared `allowed_files` | Prohibited during subtask execution; updated only via merge |
 | **Staging & Commit** | Incremental explicit staging via `commit_worktree_subtask()` | Coordinator integration commit (`--no-ff`) via scheduler |
 | **Baseline Check** | Validated against worktree HEAD | Validated against `.baseline_manifest.json` (porcelain-z delta) |
-| **Branch Lifecycle** | Retained in `.git/refs/heads/worktree/` post-cleanup | Maintained throughout feature development |
+| **Branch Lifecycle** | Verified integrated branches conservatively retired via `git branch -d` when `retire_integrated_branches=true`; non-integrated/unmerged branches retained | Maintained throughout feature development |

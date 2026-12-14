@@ -421,6 +421,169 @@ class TestManageAiArtifactsSafetyRemediation(unittest.TestCase):
         self.assertEqual(len(errors), 0)
         self.assertTrue(any(i["relative_path"].endswith("plan.md") for i in deletion_set))
 
+    # Phase 3: cleanup --dry-run must perform strictly zero filesystem writes
+    def test_phase3_cleanup_dry_run_performs_zero_filesystem_writes(self):
+        self._setup_valid_manifest_and_metadata()
+        archive_dir = self.repo_root / "ai" / "work" / "archive"
+        bundle_file = archive_dir / f"{self.branch_slug}_bundle.json"
+        self.assertFalse(bundle_file.exists())
+
+        def _snapshot_tree(root_p):
+            snap = {}
+            for p in sorted(root_p.rglob("*")):
+                if ".git" in p.parts:
+                    continue
+                rel = str(p.relative_to(root_p))
+                if p.is_file():
+                    snap[rel] = ("file", p.stat().st_mtime_ns, hashlib.sha256(p.read_bytes()).hexdigest())
+                elif p.is_dir():
+                    snap[rel] = ("dir", p.stat().st_mtime_ns, None)
+            return snap
+
+        before_snap = _snapshot_tree(self.repo_root)
+
+        # 1. Direct cmd_cleanup(dry_run=True)
+        class DryArgs:
+            branch = self.branch_slug
+            target_branch = "main"
+            execute = False
+            dry_run = True
+
+        rc = mam.cmd_cleanup(DryArgs(), self.repo_root)
+        self.assertEqual(rc, 0)
+        self.assertFalse(bundle_file.exists(), "Dry-run must not create archive bundle file")
+        self.assertEqual(before_snap, _snapshot_tree(self.repo_root))
+
+        # 2. CLI subprocess invocation with --dry-run
+        cli_dry = subprocess.run(
+            [sys.executable, str(REPO_ROOT / "scripts" / "manage_ai_artifacts.py"), "--repo-root", str(self.repo_root), "cleanup", "--branch", self.branch_slug, "--dry-run"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(cli_dry.returncode, 0, cli_dry.stdout + cli_dry.stderr)
+        self.assertIn("DRY-RUN (Safe Simulation)", cli_dry.stdout)
+        self.assertIn("DRY-RUN COMPLETE", cli_dry.stdout)
+        self.assertFalse(bundle_file.exists(), "CLI --dry-run must perform zero writes")
+        self.assertEqual(before_snap, _snapshot_tree(self.repo_root))
+
+        # 3. Conflicting --dry-run --execute must be rejected with zero writes
+        cli_conflict = subprocess.run(
+            [sys.executable, str(REPO_ROOT / "scripts" / "manage_ai_artifacts.py"), "--repo-root", str(self.repo_root), "cleanup", "--branch", self.branch_slug, "--dry-run", "--execute"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(cli_conflict.returncode, 0)
+        self.assertEqual(before_snap, _snapshot_tree(self.repo_root))
+
+        # 4. Also verify when ai/work/archive/ is absent, dry-run does NOT create it
+        shutil.rmtree(archive_dir)
+        subprocess.run(["git", "add", "-A"], cwd=self.repo_root, capture_output=True, check=True)
+        subprocess.run(["git", "commit", "-m", "Remove archive dir"], cwd=self.repo_root, capture_output=True, check=True)
+        snap_no_arch = _snapshot_tree(self.repo_root)
+        mam.cmd_cleanup(DryArgs(), self.repo_root)
+        self.assertFalse(archive_dir.exists())
+        self.assertEqual(snap_no_arch, _snapshot_tree(self.repo_root))
+
+    # Phase 3: bounded archive-bundle retention & atomic index updates
+    def test_phase3_prune_archived_bundles_bounds_and_protects_uncertain_and_unmerged(self):
+        from scripts.project_contract import RetentionConfig
+
+        archive_dir = self.repo_root / "ai" / "work" / "archive"
+        archive_dir.mkdir(parents=True, exist_ok=True)
+        head_sha = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=self.repo_root, capture_output=True, text=True, check=True
+        ).stdout.strip()
+
+        # Create an unmerged commit on a separate branch
+        subprocess.run(["git", "checkout", "-b", "unmerged-feat"], cwd=self.repo_root, capture_output=True, check=True)
+        (self.repo_root / "unmerged.txt").write_text("unmerged", encoding="utf-8")
+        subprocess.run(["git", "add", "unmerged.txt"], cwd=self.repo_root, capture_output=True, check=True)
+        subprocess.run(["git", "commit", "-m", "Unmerged commit"], cwd=self.repo_root, capture_output=True, check=True)
+        unmerged_sha = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=self.repo_root, capture_output=True, text=True, check=True
+        ).stdout.strip()
+        subprocess.run(["git", "checkout", "main"], cwd=self.repo_root, capture_output=True, check=True)
+
+        now = datetime.datetime.now(datetime.timezone.utc)
+        index_branches = {}
+
+        def _seed_archive(slug, days_ago, commit_sha, pinned=False):
+            ts = (now - datetime.timedelta(days=days_ago)).isoformat() if days_ago is not None else "not-a-timestamp"
+            bundle = {
+                "schema_version": "1.0.0",
+                "branch_slug": slug,
+                "created_at": ts,
+                "final_commit": commit_sha,
+                "items": [],
+            }
+            closure = {
+                "branch_slug": slug,
+                "archived_at": ts,
+                "final_commit": commit_sha,
+                "summary": f"Archived {slug}",
+            }
+            if pinned:
+                bundle["pinned"] = True
+            (archive_dir / f"{slug}_bundle.json").write_text(json.dumps(bundle, indent=2), encoding="utf-8")
+            (archive_dir / f"{slug}.json").write_text(json.dumps(closure, indent=2), encoding="utf-8")
+            index_branches[slug] = {
+                "archived_at": ts,
+                "final_commit": commit_sha,
+                "metadata_file": f"ai/work/archive/{slug}.json",
+            }
+
+        # Protected archives (old age, but must be preserved)
+        _seed_archive(self.branch_slug, 60, head_sha)  # Active workspace still exists in ai/work/test-branch
+        _seed_archive("arch-unmerged", 60, unmerged_sha)
+        _seed_archive("arch-pinned", 60, head_sha, pinned=True)
+        _seed_archive("arch-bad-ts", None, head_sha)
+
+        # Prunable archives: 1 expired (45d), 3 recent (10d, 5d, 1d -> keep newest 2, prune 10d)
+        _seed_archive("arch-expired-45d", 45, head_sha)
+        _seed_archive("arch-rec-10d", 10, head_sha)
+        _seed_archive("arch-rec-5d", 5, head_sha)
+        _seed_archive("arch-rec-1d", 1, head_sha)
+
+        index_file = archive_dir / "index.json"
+        index_file.write_text(json.dumps({"schema_version": "1.0.0", "archived_branches": index_branches}, indent=2), encoding="utf-8")
+
+        cfg = RetentionConfig(max_archived_bundles=2, retention_max_age_days=30)
+
+        # Dry-run must make zero writes
+        dry_res = mam.prune_archived_bundles(self.repo_root, retention_config=cfg, dry_run=True, target_branch="main")
+        self.assertEqual(dry_res["errors"], [])
+        self.assertEqual({p["branch_slug"] for p in dry_res["pruned"]}, {"arch-expired-45d", "arch-rec-10d"})
+        self.assertTrue((archive_dir / "arch-expired-45d_bundle.json").exists())
+        self.assertTrue((archive_dir / "arch-rec-10d_bundle.json").exists())
+
+        # Execute pruning
+        exec_res = mam.prune_archived_bundles(self.repo_root, retention_config=cfg, dry_run=False, target_branch="main")
+        self.assertEqual(exec_res["errors"], [])
+        self.assertEqual({p["branch_slug"] for p in exec_res["pruned"]}, {"arch-expired-45d", "arch-rec-10d"})
+
+        # Pruned bundles and closure files deleted
+        self.assertFalse((archive_dir / "arch-expired-45d_bundle.json").exists())
+        self.assertFalse((archive_dir / "arch-expired-45d.json").exists())
+        self.assertFalse((archive_dir / "arch-rec-10d_bundle.json").exists())
+        self.assertFalse((archive_dir / "arch-rec-10d.json").exists())
+
+        # Protected and newest-2 bundles preserved
+        for kept in (self.branch_slug, "arch-unmerged", "arch-pinned", "arch-bad-ts", "arch-rec-5d", "arch-rec-1d"):
+            self.assertTrue((archive_dir / f"{kept}_bundle.json").exists(), f"Expected archive {kept} to be preserved")
+
+        # index.json updated atomically without dangling pruned slugs
+        updated_idx = json.loads(index_file.read_text(encoding="utf-8"))["archived_branches"]
+        self.assertNotIn("arch-expired-45d", updated_idx)
+        self.assertNotIn("arch-rec-10d", updated_idx)
+        for kept in (self.branch_slug, "arch-unmerged", "arch-pinned", "arch-bad-ts", "arch-rec-5d", "arch-rec-1d"):
+            self.assertIn(kept, updated_idx)
+
+        # Corrupt index.json must fail closed and preserve remaining files
+        index_file.write_text("{corrupt", encoding="utf-8")
+        fail_res = mam.prune_archived_bundles(self.repo_root, retention_config=RetentionConfig(max_archived_bundles=1, retention_max_age_days=1), dry_run=False, target_branch="main")
+        self.assertTrue(any("ERR_ARCHIVE_INDEX_CORRUPT" in e for e in fail_res["errors"]))
+        self.assertTrue((archive_dir / "arch-rec-5d_bundle.json").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

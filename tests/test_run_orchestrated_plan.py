@@ -48,8 +48,6 @@ class TestUnifiedOrchestratorBridge(unittest.TestCase):
         subprocess.run(["git", "init"], cwd=repo_dir, check=True, capture_output=True)
         subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo_dir, check=True, capture_output=True)
         subprocess.run(["git", "config", "user.name", "Test User"], cwd=repo_dir, check=True, capture_output=True)
-        subprocess.run(["git", "config", "--global", "user.email", "test@example.com"], capture_output=True)
-        subprocess.run(["git", "config", "--global", "user.name", "Test User"], capture_output=True)
         project_dir = Path(repo_dir) / "ai" / "project"
         project_dir.mkdir(parents=True, exist_ok=True)
         (project_dir / "config.json").write_text(json.dumps({
@@ -917,6 +915,166 @@ class TestUnifiedOrchestratorBridge(unittest.TestCase):
         self.assertEqual(res["terminal_status"], "BLOCKED")
         self.assertEqual(res["exit_code"], 3)
         self.assertIn("ERR_PREFLIGHT_BASELINE_DIRTY", res["error"])
+
+    def test_25_global_git_config_never_modified_by_bridge_tests(self):
+        """25. Repo-local git identity suffices; bridge setup and execution never mutate global git config."""
+        sentinel_cfg = Path(self.tmpdir) / "isolated_gitconfig"
+        sentinel_text = "[user]\n\tname = Sentinel Global\n\temail = sentinel@example.com\n"
+        sentinel_cfg.write_text(sentinel_text, encoding="utf-8")
+
+        iso_repo = Path(self.tmpdir) / "iso_repo"
+        iso_repo.mkdir(parents=True, exist_ok=True)
+        with patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(sentinel_cfg)}):
+            self._init_git_repo(iso_repo)
+            work_dir = iso_repo / "ai" / "work" / self.branch_slug
+            work_dir.mkdir(parents=True, exist_ok=True)
+            plan_file = work_dir / "plan.md"
+            plan_file.write_text("""# Implementation Plan
+
+## Proposed Changes
+
+### Subtask st-01 (Isolated Git Config Test)
+- Category: Category A (Independent)
+- Depends On: None
+- Allowed Files: src/iso.py
+- Verification Commands:
+  - python3 -c "from pathlib import Path; assert Path('src/iso.py').exists()"
+""", encoding="utf-8")
+
+            def fake_exec(ctx, timeout):
+                wt = Path(ctx["working_directory"])
+                (wt / "src").mkdir(parents=True, exist_ok=True)
+                (wt / "src" / "iso.py").write_text("# iso\n", encoding="utf-8")
+                return WorkerExecutionResult(exit_code=0, completion_claimed=True)
+
+            adapter = FakeWorkerExecutionAdapter(behavior_map={"st-01": fake_exec})
+            res = run_orchestrated_plan(
+                plan_file=plan_file,
+                branch_slug=self.branch_slug,
+                repo_root=iso_repo,
+                ide_approval_mode=True,
+                worker_adapter=adapter,
+                interactive=False,
+                output_stream=io.StringIO(),
+                max_waves=5,
+            )
+
+        self.assertTrue(res["success"], res)
+        self.assertEqual(sentinel_cfg.read_text(encoding="utf-8"), sentinel_text)
+
+    def test_26_uses_returned_task_states_and_evaluates_unknown_termination_and_cancelled(self):
+        """26. run_orchestrated_plan uses returned task_states (no unlocked load_state) and marks UNKNOWN_TERMINATION/CANCELLED as failed."""
+        valid_secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+        for term_state in ("UNKNOWN_TERMINATION", "CANCELLED"):
+            with self.subTest(term_state=term_state):
+                sub_slug = f"test-bridge-{term_state.lower().replace('_', '-')}"
+                sub_work_dir = self.repo_root / "ai" / "work" / sub_slug
+                sub_work_dir.mkdir(parents=True, exist_ok=True)
+                plan_file = sub_work_dir / "plan.md"
+                plan_file.write_text(self._create_sample_plan().read_text(encoding="utf-8"), encoding="utf-8")
+                returned_states = {
+                    "st-01": {"internal_state": term_state},
+                }
+                with patch(
+                    "scripts.autonomous_orchestration_engine.AutonomousOrchestrationEngine.run_orchestration_cycle",
+                    return_value={
+                        "success": True,
+                        "waves_executed": 1,
+                        "terminal_status": "COMPLETED_OR_BLOCKED",
+                        "task_states": returned_states,
+                    },
+                ), patch(
+                    "scripts.schedule_task_dag.TaskScheduler.load_state",
+                    side_effect=AssertionError("Unlocked scheduler.load_state() should not be called when task_states is returned"),
+                ):
+                    res = run_orchestrated_plan(
+                        plan_file=plan_file,
+                        branch_slug=sub_slug,
+                        repo_root=self.repo_root,
+                        user_secret=valid_secret,
+                        interactive=False,
+                        output_stream=io.StringIO(),
+                        max_waves=5,
+                    )
+                self.assertFalse(res["success"], res)
+                self.assertEqual(res["terminal_status"], "NEEDS_REVIEW", res)
+                self.assertEqual(res["exit_code"], 3, res)
+
+    def test_27_mid_wave_engine_exception_cleans_completed_quarantines_interrupted_and_persists_report(self):
+        """27. Mid-wave engine exception returns ENGINE_EXCEPTION while cleaning wave-1 worktree, quarantining wave-2, and persisting report."""
+        cfg_path = self.repo_root / "ai" / "project" / "config.json"
+        cfg_data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        cfg_data["worktree"]["cleanup_require_operator_auth"] = False
+        cfg_path.write_text(json.dumps(cfg_data, indent=2), encoding="utf-8")
+        subprocess.run(["git", "add", "ai/project/config.json"], cwd=self.repo_root, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "Enable auto cleanup"], cwd=self.repo_root, check=True, capture_output=True)
+
+        plan_file = self.work_dir / "plan.md"
+        plan_file.write_text("""# Implementation Plan
+
+## Proposed Changes
+
+### Subtask st-01 (Create Model)
+- Category: Category A (Independent)
+- Depends On: None
+- Allowed Files: src/example/model.py
+- Verification Commands:
+  - python3 -c "from pathlib import Path; assert Path('src/example/model.py').exists()"
+
+### Subtask st-02 (Implement Service)
+- Category: Category B (Dependent)
+- Depends On: st-01
+- Allowed Files: src/example/service.py
+- Verification Commands:
+  - python3 -c "from pathlib import Path; assert Path('src/example/service.py').exists()"
+""", encoding="utf-8")
+
+        def exec_task(ctx, timeout):
+            wt = Path(ctx["working_directory"])
+            (wt / "src" / "example").mkdir(parents=True, exist_ok=True)
+            if ctx["task_id"] == "st-01":
+                (wt / "src" / "example" / "model.py").write_text("# model\n", encoding="utf-8")
+                return WorkerExecutionResult(exit_code=0, completion_claimed=True)
+            # Simulate partial work left in st-02 before unexpected mid-wave orchestrator crash
+            (wt / "src" / "example" / "service.py").write_text("# partial\n", encoding="utf-8")
+            raise RuntimeError("Simulated wave-2 worker dispatch crash")
+
+        adapter = FakeWorkerExecutionAdapter(behavior_map={"st-01": exec_task, "st-02": exec_task})
+        res = run_orchestrated_plan(
+            plan_file=plan_file,
+            branch_slug=self.branch_slug,
+            repo_root=self.repo_root,
+            ide_approval_mode=True,
+            worker_adapter=adapter,
+            interactive=False,
+            output_stream=io.StringIO(),
+            max_workers=1,
+            max_waves=5,
+        )
+
+        self.assertFalse(res["success"])
+        self.assertEqual(res["terminal_status"], "ENGINE_EXCEPTION")
+        self.assertEqual(res["exit_code"], 3)
+        self.assertIn("ERR_ORCHESTRATION_ENGINE_EXCEPTION: Simulated wave-2 worker dispatch crash", res["error"])
+
+        t_states = res.get("task_states", {})
+        self.assertEqual(t_states["st-01"]["internal_state"], "VERIFIED_INTEGRATED")
+        self.assertEqual(t_states["st-01"]["cleanup_status"], "CLEANUP_COMPLETED")
+        self.assertEqual(t_states["st-01"]["branch_retirement_status"], "BRANCH_RETIRED")
+        self.assertFalse(Path(t_states["st-01"]["worktree_path"]).exists())
+
+        self.assertEqual(t_states["st-02"]["internal_state"], "UNKNOWN_TERMINATION")
+        self.assertEqual(t_states["st-02"]["cleanup_status"], "CLEANUP_NEEDS_REVIEW")
+        wt2 = Path(t_states["st-02"]["worktree_path"])
+        self.assertTrue((wt2 / "src" / "example" / "service.py").exists())
+
+        report_data = json.loads((self.work_dir / "execution_report.json").read_text(encoding="utf-8"))
+        summary_by_id = {entry["task_id"]: entry for entry in report_data["tasks_summary"]}
+        self.assertEqual(summary_by_id["st-01"]["cleanup_status"], "CLEANUP_COMPLETED")
+        self.assertEqual(summary_by_id["st-01"]["branch_retirement_status"], "BRANCH_RETIRED")
+        self.assertEqual(summary_by_id["st-02"]["internal_state"], "UNKNOWN_TERMINATION")
+        self.assertEqual(summary_by_id["st-02"]["cleanup_status"], "CLEANUP_NEEDS_REVIEW")
 
 
 if __name__ == "__main__":

@@ -99,11 +99,22 @@ class DocumentationConfig:
 
 
 @dataclass(frozen=True)
+class RetentionConfig:
+    ledger_compaction_threshold_events: int = 500
+    max_snapshot_events: int = 100
+    max_build_tombstones: int = 200
+    max_run_state_files: int = 20
+    max_archived_bundles: int = 20
+    retention_max_age_days: int = 180
+
+
+@dataclass(frozen=True)
 class CleanupConfig:
     ignored_build_paths: Tuple[str, ...]
     ignored_file_extensions: Tuple[str, ...]
     path_extension_allowlists: Dict[str, Tuple[str, ...]] = field(default_factory=dict)
     always_ignored_files: Tuple[str, ...] = (".DS_Store", "Thumbs.db")
+    retention: RetentionConfig = field(default_factory=RetentionConfig)
 
 
 @dataclass(frozen=True)
@@ -113,6 +124,9 @@ class WorktreeConfig:
     branch_prefix: str = "worktree"
     max_workers: int = 4
     cleanup_require_operator_auth: bool = False
+    auto_cleanup_on_completion: bool = True
+    retire_integrated_branches: bool = True
+    stale_terminal_worktree_ttl_hours: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -509,6 +523,15 @@ def _build_project_config(data: Dict[str, Any], repo_root: Path, config_path: Pa
         _normalize_rel_pattern(k): tuple(ext.lower() for ext in v)
         for k, v in cleanup_raw.get("path_extension_allowlists", {}).items()
     }
+    ret_raw = cleanup_raw.get("retention", {})
+    retention = RetentionConfig(
+        ledger_compaction_threshold_events=int(ret_raw.get("ledger_compaction_threshold_events", 500)),
+        max_snapshot_events=int(ret_raw.get("max_snapshot_events", 100)),
+        max_build_tombstones=int(ret_raw.get("max_build_tombstones", 200)),
+        max_run_state_files=int(ret_raw.get("max_run_state_files", 20)),
+        max_archived_bundles=int(ret_raw.get("max_archived_bundles", 20)),
+        retention_max_age_days=int(ret_raw.get("retention_max_age_days", 180)),
+    )
     cleanup = CleanupConfig(
         ignored_build_paths=tuple(_normalize_rel_pattern(p) for p in cleanup_raw["ignored_build_paths"]),
         ignored_file_extensions=tuple(ext.lower() for ext in cleanup_raw["ignored_file_extensions"]),
@@ -517,15 +540,20 @@ def _build_project_config(data: Dict[str, Any], repo_root: Path, config_path: Pa
             _normalize_rel_pattern(p)
             for p in cleanup_raw.get("always_ignored_files", [".DS_Store", "Thumbs.db"])
         ),
+        retention=retention,
     )
 
     wt_raw = data["worktree"]
+    raw_ttl = wt_raw.get("stale_terminal_worktree_ttl_hours")
     worktree = WorktreeConfig(
         strategy=wt_raw["strategy"],
         nested_dir=_normalize_rel_pattern(wt_raw.get("nested_dir", ".worktrees")).rstrip("/") or ".worktrees",
         branch_prefix=wt_raw.get("branch_prefix", "worktree").strip("/"),
         max_workers=int(wt_raw.get("max_workers", 4)),
         cleanup_require_operator_auth=bool(wt_raw.get("cleanup_require_operator_auth", False)),
+        auto_cleanup_on_completion=bool(wt_raw.get("auto_cleanup_on_completion", True)),
+        retire_integrated_branches=bool(wt_raw.get("retire_integrated_branches", True)),
+        stale_terminal_worktree_ttl_hours=int(raw_ttl) if raw_ttl is not None else None,
     )
 
     ad_raw = data.get("validation_adapters", {})

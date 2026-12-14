@@ -261,6 +261,49 @@
             "minLength": 1
           },
           "description": "Exact relative file paths or filenames safely ignored during cleanup checks."
+        },
+        "retention": {
+          "type": "object",
+          "description": "Bounded retention and compaction limits for scheduler ledgers, snapshots, build queue tombstones, run artifacts, and archive bundles.",
+          "additionalProperties": false,
+          "properties": {
+            "ledger_compaction_threshold_events": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100000,
+              "description": "Maximum appended ledger events before compacting .scheduler_events.jsonl to a LEDGER_ANCHOR snapshot watermark."
+            },
+            "max_snapshot_events": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 10000,
+              "description": "Maximum historical event entries retained inside .scheduler_state.json snapshots."
+            },
+            "max_build_tombstones": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 10000,
+              "description": "Maximum finalized tombstones retained in build lock queue state."
+            },
+            "max_run_state_files": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000,
+              "description": "Maximum terminal scheduler_run_*.json files retained per work directory."
+            },
+            "max_archived_bundles": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000,
+              "description": "Maximum archived workspace bundles retained under ai/work/archive/."
+            },
+            "retention_max_age_days": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 3650,
+              "description": "Maximum retention age in days for terminal run artifacts and archive bundles."
+            }
+          }
         }
       }
     },
@@ -295,6 +338,20 @@
         "cleanup_require_operator_auth": {
           "type": "boolean",
           "description": "Whether worktree cleanup requires explicit operator cleanup authorization by default."
+        },
+        "auto_cleanup_on_completion": {
+          "type": "boolean",
+          "description": "Whether normal orchestration automatically cleans up eligible terminal subtask worktrees."
+        },
+        "retire_integrated_branches": {
+          "type": "boolean",
+          "description": "Whether integrated worker branches are safely retired via non-forced 'git branch -d' after worktree removal and ancestry verification."
+        },
+        "stale_terminal_worktree_ttl_hours": {
+          "type": ["integer", "null"],
+          "minimum": 1,
+          "maximum": 8760,
+          "description": "Optional TTL in hours before clean terminal worktrees may be automatically reclaimed; null disables age-based reclamation."
         }
       }
     },

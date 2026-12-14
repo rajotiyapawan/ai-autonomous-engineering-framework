@@ -57,6 +57,7 @@ if str(REPO_PKG_ROOT) not in sys.path:
 from scripts.project_contract import (
     ProjectConfig,
     ProjectContractError,
+    RetentionConfig,
     load_project_config,
     resolve_worktree_dir,
 )
@@ -1136,7 +1137,7 @@ def validate_event_shape(event_dict, is_replay=False, line_idx=None):
         if run_id is not None and (not isinstance(run_id, str) or not run_id.strip()):
             raise error_cls(f"{prefix}ERR_EVENT_INVALID_RUN_ID: Event 'run_id' must be a non-empty string if present")
 
-    if event_type == "SCHEDULER_SESSION_STARTED":
+    if event_type in ("SCHEDULER_SESSION_STARTED", "LEDGER_ANCHOR"):
         pass
     else:
         task_id = event_dict.get("task_id")
@@ -1873,15 +1874,29 @@ class BuildLockManager:
     sanitization (`spawn_sanitized_subprocess`).
     """
 
-    def __init__(self, git_common_dir, lock_name="default_build_lock", repo_root=None):
+    def __init__(self, git_common_dir, lock_name="default_build_lock", repo_root=None, retention_config=None):
         self.git_common_dir = Path(git_common_dir)
         self.lock_name = lock_name or "default_build_lock"
         self.repo_root = Path(repo_root) if repo_root else self.git_common_dir.parent
+        self.retention_config = self._resolve_retention_config(retention_config)
         self.execution_lock_file = self.git_common_dir / f"{self.lock_name}_execution.lock"
         self.queue_lock_file = self.git_common_dir / f"{self.lock_name}_queue.lock"
         self.queue_json_file = self.git_common_dir / f"{self.lock_name}_queue.json"
         self._execution_fd = None
         self._queue_fd = None
+
+    def _resolve_retention_config(self, retention_config):
+        if retention_config is not None:
+            return retention_config
+        cfg_file = self.repo_root / "ai" / "project" / "config.json"
+        if cfg_file.exists():
+            try:
+                cfg = load_project_config(self.repo_root)
+                if cfg and getattr(cfg, "cleanup", None) and getattr(cfg.cleanup, "retention", None):
+                    return cfg.cleanup.retention
+            except ProjectContractError:
+                pass
+        return RetentionConfig()
 
     # --- Rank 3: Repository Queue Coordination Lock ---
 
@@ -2455,7 +2470,72 @@ class BuildLockManager:
         tombstones[req_id] = target_req
         q_data["active_queue"] = [r for r in active_q if r["request_id"] != req_id]
         q_data["queue_head_seq"] = seq_num + 1
-        return tombstones[req_id]
+        self._prune_finalized_tombstones(q_data)
+        return tombstones.get(req_id, target_req)
+
+    def _prune_finalized_tombstones(self, q_data):
+        """
+        Enforces configured count (max_build_tombstones) and age (retention_max_age_days)
+        bounds on finalized_tombstones while strictly preserving active_queue entries
+        and queue_head_seq correctness.
+        """
+        tombstones = q_data.get("finalized_tombstones")
+        if not isinstance(tombstones, dict) or not tombstones:
+            return []
+
+        ret_cfg = self.retention_config or RetentionConfig()
+        max_tombstones = max(1, int(ret_cfg.max_build_tombstones))
+        max_age_days = max(1, int(ret_cfg.retention_max_age_days))
+        cutoff_dt = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=max_age_days)
+
+        active_ids = {
+            r.get("request_id")
+            for r in q_data.get("active_queue", [])
+            if isinstance(r, dict) and r.get("request_id")
+        }
+        terminal_tombstone_statuses = {"COMPLETED", "COMPLETED_RECOVERED", "FAILED", "CANCELLED"}
+
+        pruned_ids = []
+        prunable_candidates = []
+        for rid, trec in list(tombstones.items()):
+            if rid in active_ids or not isinstance(trec, dict):
+                continue
+            if trec.get("status") not in terminal_tombstone_statuses:
+                continue
+            fin_dt = _parse_iso_utc(trec.get("finalized_timestamp_utc"))
+            if fin_dt is not None and fin_dt < cutoff_dt:
+                del tombstones[rid]
+                pruned_ids.append(rid)
+                continue
+            seq_val = trec.get("queue_seq")
+            prunable_candidates.append((
+                0 if fin_dt is not None else 1,
+                fin_dt if fin_dt is not None else datetime.datetime.max.replace(tzinfo=datetime.timezone.utc),
+                int(seq_val) if isinstance(seq_val, int) and not isinstance(seq_val, bool) else 0,
+                str(rid),
+            ))
+
+        if len(prunable_candidates) > max_tombstones:
+            prunable_candidates.sort()
+            excess = len(prunable_candidates) - max_tombstones
+            for _, _, _, rid in prunable_candidates[:excess]:
+                if rid in tombstones and rid not in active_ids:
+                    del tombstones[rid]
+                    pruned_ids.append(rid)
+
+        return pruned_ids
+
+    def prune_finalized_tombstones(self):
+        """Thread/process-safe bounded pruning of finalized_tombstones under Rank 3 queue lock."""
+        self._acquire_queue_lock()
+        try:
+            q_data = self._read_queue_json()
+            pruned = self._prune_finalized_tombstones(q_data)
+            if pruned:
+                self._write_queue_json(q_data)
+            return pruned
+        finally:
+            self._release_queue_lock()
 
     # --- Non-Inverting Crash Recovery Protocol (5 Phases) ---
 
@@ -2590,8 +2670,13 @@ class GradleLockManager(BuildLockManager):
     and `--no-daemon` enforcement while delegating to `BuildLockManager`.
     """
 
-    def __init__(self, git_common_dir, repo_root=None):
-        super().__init__(git_common_dir=git_common_dir, lock_name="gradle", repo_root=repo_root)
+    def __init__(self, git_common_dir, repo_root=None, retention_config=None):
+        super().__init__(
+            git_common_dir=git_common_dir,
+            lock_name="gradle",
+            repo_root=repo_root,
+            retention_config=retention_config,
+        )
 
     def execute_gradle_command(self, cmd_args, request_id=None):
         return self.execute_build_command(
@@ -2735,6 +2820,8 @@ class TaskScheduler:
         self._lock_owner_thread = None
         self._thread_lock = threading.RLock()
         self._verification_token = None
+        self._compacting = False
+        self._pruning_runs = False
         self._require_project_config = bool(require_project_config)
         self._run_scoped = bool(run_scoped)
 
@@ -2800,6 +2887,13 @@ class TaskScheduler:
         self.config_source = config_source or ("CLI" if max_workers is not None else "DEFAULT")
         self.max_workers = self._resolve_max_workers(max_workers)
 
+    def _get_retention_config(self):
+        if self.project_config is not None and getattr(self.project_config, "cleanup", None) is not None:
+            ret_cfg = getattr(self.project_config.cleanup, "retention", None)
+            if ret_cfg is not None:
+                return ret_cfg
+        return RetentionConfig()
+
     def get_build_lock_manager(self):
         """
         Returns a configured BuildLockManager when `verification.build_serialization.enabled`
@@ -2808,7 +2902,12 @@ class TaskScheduler:
         if self.project_config and self.project_config.verification.build_serialization.enabled:
             git_common_dir = self.repo_root / ".git"
             lock_name = self.project_config.verification.build_serialization.lock_name
-            return BuildLockManager(git_common_dir=git_common_dir, lock_name=lock_name, repo_root=self.repo_root)
+            return BuildLockManager(
+                git_common_dir=git_common_dir,
+                lock_name=lock_name,
+                repo_root=self.repo_root,
+                retention_config=self._get_retention_config(),
+            )
         return None
 
     def _resolve_max_workers(self, cli_max_workers):
@@ -3491,10 +3590,23 @@ class TaskScheduler:
                 w_hash = anchor_payload.get("watermark_event_hash")
                 snapshot_wm = state.get("snapshot_watermark", {})
                 if snapshot_wm:
-                    if (w_seq != snapshot_wm.get("last_event_seq") or
-                        w_id != snapshot_wm.get("last_event_id") or
-                        w_hash != snapshot_wm.get("last_event_hash")):
-                        raise RecoveryError("ERR_WATERMARK_MISMATCH: LEDGER_ANCHOR payload does not match snapshot watermark")
+                    matches_current_wm = (
+                        w_seq == snapshot_wm.get("last_event_seq")
+                        and w_id == snapshot_wm.get("last_event_id")
+                        and w_hash == snapshot_wm.get("last_event_hash")
+                    )
+                    if not matches_current_wm:
+                        prev_wm = state.get("previous_snapshot_watermark", {})
+                        resuming_compaction = (
+                            state.get("compaction_in_progress") is True
+                            and isinstance(prev_wm, dict)
+                            and prev_wm
+                            and w_seq == prev_wm.get("last_event_seq")
+                            and w_id == prev_wm.get("last_event_id")
+                            and w_hash == prev_wm.get("last_event_hash")
+                        )
+                        if not resuming_compaction:
+                            raise RecoveryError("ERR_WATERMARK_MISMATCH: LEDGER_ANCHOR payload does not match snapshot watermark")
                 parsed_events.append(event_dict)
                 continue
 
@@ -3545,22 +3657,34 @@ class TaskScheduler:
             parsed_events.append(event_dict)
 
         # Phase 3: Snapshot Watermark Cross-Validation
-        if not is_compacted and watermark_seq > 0:
-            wm_event = None
-            for evt in parsed_events:
+        anchor_seq = parsed_events[0].get("payload", {}).get("watermark_event_seq") if is_compacted else None
+        needs_wm_event_check = (
+            (not is_compacted and watermark_seq > 0)
+            or (
+                is_compacted
+                and state.get("compaction_in_progress") is True
+                and state.get("snapshot_watermark")
+                and anchor_seq != state.get("snapshot_watermark", {}).get("last_event_seq")
+            )
+        )
+        if needs_wm_event_check:
+            wm_pair = None
+            for idx_e, evt in enumerate(parsed_events):
+                if evt.get("event_type") == "LEDGER_ANCHOR":
+                    continue
                 if evt.get("event_seq") == watermark_seq:
-                    wm_event = evt
+                    wm_pair = (idx_e, evt)
                     break
             snapshot_wm = state.get("snapshot_watermark", {})
             if snapshot_wm:
-                if not wm_event:
-                    raise RecoveryError(f"ERR_WATERMARK_MISMATCH: Watermark event_seq {watermark_seq} not found in uncompacted ledger")
-                wm_idx = wm_event.get("event_seq", 1) - 1
+                if not wm_pair:
+                    raise RecoveryError(f"ERR_WATERMARK_MISMATCH: Watermark event_seq {watermark_seq} not found in ledger")
+                wm_idx, wm_event = wm_pair
                 calculated_hash = hashlib.sha256(raw_lines[wm_idx]).hexdigest()
                 if (wm_event.get("event_id") != snapshot_wm.get("last_event_id") or
                     wm_event.get("event_seq") != snapshot_wm.get("last_event_seq") or
                     calculated_hash != snapshot_wm.get("last_event_hash")):
-                    raise RecoveryError("ERR_WATERMARK_MISMATCH: Snapshot watermark does not match uncompacted ledger event")
+                    raise RecoveryError("ERR_WATERMARK_MISMATCH: Snapshot watermark does not match ledger event")
 
         # Phase 4: Snapshot Restoration & Selective Event Replay (seq_num > watermark_seq)
         working_state = copy.deepcopy(state)
@@ -3590,10 +3714,270 @@ class TaskScheduler:
             working_state["last_processed_event_seq"] = e_seq
             replayed_count += 1
 
-        if replayed_count > 0:
+        compaction_pending = bool(working_state.get("compaction_in_progress"))
+        if compaction_pending:
+            self._finalize_compaction_from_parsed(working_state, raw_lines, parsed_events)
+            working_state.pop("compaction_in_progress", None)
+            working_state.pop("previous_snapshot_watermark", None)
+
+        if replayed_count > 0 or compaction_pending:
             self.save_state_atomic(working_state)
             state.clear()
             state.update(working_state)
+
+    def _get_next_prev_event_hash(self):
+        if self.events_file.exists() and self.events_file.stat().st_size > 0:
+            raw_lines = [l for l in self.events_file.read_bytes().splitlines() if l.strip()]
+            if not raw_lines:
+                return "0" * 64
+            if len(raw_lines) == 1:
+                try:
+                    only_evt = json.loads(raw_lines[0].decode("utf-8"))
+                    if only_evt.get("event_type") == "LEDGER_ANCHOR":
+                        return only_evt.get("payload", {}).get("watermark_event_hash", "0" * 64)
+                except Exception:
+                    pass
+            return hashlib.sha256(raw_lines[-1]).hexdigest()
+        return "0" * 64
+
+    def _bound_snapshot_events(self, state_dict):
+        ret_cfg = self._get_retention_config()
+        max_snap = max(1, int(ret_cfg.max_snapshot_events))
+
+        event_log = state_dict.get("event_log")
+        if isinstance(event_log, list):
+            if any(isinstance(e, dict) and e.get("event_type") == "SCHEDULER_SESSION_STARTED" for e in event_log):
+                state_dict["session_started"] = True
+            if len(event_log) > max_snap:
+                t_states = state_dict.get("task_states", {})
+                active_task_ids = set()
+                protected_completion_ids = set()
+                for tid, t_info in t_states.items():
+                    if not isinstance(t_info, dict):
+                        continue
+                    if (
+                        t_info.get("internal_state") not in TERMINAL_STATES
+                        or t_info.get("integration_status") == "INTEGRATION_IN_PROGRESS"
+                        or t_info.get("post_integration_verification_status") == "VERIFICATION_IN_PROGRESS"
+                        or t_info.get("cleanup_status") == "CLEANUP_IN_PROGRESS"
+                    ):
+                        active_task_ids.add(tid)
+                        if t_info.get("last_completion_event_id"):
+                            protected_completion_ids.add(t_info["last_completion_event_id"])
+
+                priority_indices = []
+                other_indices = []
+                for idx, evt in enumerate(event_log):
+                    if not isinstance(evt, dict):
+                        continue
+                    if evt.get("task_id") in active_task_ids or evt.get("event_id") in protected_completion_ids:
+                        priority_indices.append(idx)
+                    else:
+                        other_indices.append(idx)
+
+                if len(priority_indices) > max_snap:
+                    latest_per_task = []
+                    seen_active_tids = set()
+                    for p_idx in reversed(priority_indices):
+                        p_tid = event_log[p_idx].get("task_id")
+                        if p_tid and p_tid not in seen_active_tids:
+                            seen_active_tids.add(p_tid)
+                            latest_per_task.append(p_idx)
+                    latest_set = set(latest_per_task)
+                    extra_priority = [p_idx for p_idx in priority_indices if p_idx not in latest_set]
+                    rem_p = max_snap - len(latest_per_task)
+                    if rem_p >= 0:
+                        kept_priority = sorted(latest_per_task + (extra_priority[-rem_p:] if rem_p > 0 else []))
+                    else:
+                        kept_priority = sorted(latest_per_task[:max_snap])
+                else:
+                    kept_priority = priority_indices
+                rem_budget = max_snap - len(kept_priority)
+                kept_other = other_indices[-rem_budget:] if rem_budget > 0 else []
+                selected_indices = sorted(kept_priority + kept_other)
+                state_dict["event_log"] = [event_log[i] for i in selected_indices]
+
+        processed_ids = state_dict.get("processed_event_ids")
+        if isinstance(processed_ids, list) and len(processed_ids) > max_snap:
+            retained_log_ids = [
+                e.get("event_id")
+                for e in (state_dict.get("event_log") or [])
+                if isinstance(e, dict) and e.get("event_id")
+            ]
+            retained_set = set(retained_log_ids)
+            dedup_tail = []
+            seen = set(retained_set)
+            for eid in reversed(processed_ids):
+                if eid and eid not in seen:
+                    seen.add(eid)
+                    dedup_tail.append(eid)
+            rem_slots = max_snap - len(retained_log_ids)
+            extra_ids = list(reversed(dedup_tail[:rem_slots])) if rem_slots > 0 else []
+            bounded_ids = extra_ids + retained_log_ids
+            state_dict["processed_event_ids"] = bounded_ids[:max_snap]
+
+    @staticmethod
+    def _build_ledger_anchor_event(run_id, watermark_seq, watermark_id, watermark_hash, compacted_count):
+        anchor_payload = {
+            "watermark_event_seq": watermark_seq,
+            "watermark_event_id": watermark_id,
+            "watermark_event_hash": watermark_hash,
+            "compacted_event_count": compacted_count,
+        }
+        anchor_evt = {
+            "domain": "ENGINEERING_PLATFORM_V2",
+            "protocol_version": "v2.0.0",
+            "event_type": "LEDGER_ANCHOR",
+            "run_id": run_id,
+            "task_id": "__LEDGER_ANCHOR__",
+            "event_seq": watermark_seq,
+            "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "prev_event_hash": watermark_hash,
+            "payload_hash": compute_payload_hash(anchor_payload),
+            "payload": anchor_payload,
+        }
+        anchor_evt["event_id"] = f"anchor_{watermark_seq}_{str(watermark_hash)[:16]}"
+        return anchor_evt
+
+    def _write_events_lines_atomic(self, lines_bytes):
+        self.events_file.parent.mkdir(parents=True, exist_ok=True)
+        tmp_ledger = Path(str(self.events_file) + ".compact.tmp")
+        try:
+            with open(str(tmp_ledger), "wb") as lf:
+                for line in lines_bytes:
+                    lf.write(line.rstrip(b"\r\n") + b"\n")
+                lf.flush()
+                os.fsync(lf.fileno())
+            os.replace(str(tmp_ledger), str(self.events_file))
+        except Exception:
+            if tmp_ledger.exists():
+                try:
+                    tmp_ledger.unlink()
+                except Exception:
+                    pass
+            raise
+
+    def _finalize_compaction_from_parsed(self, state_dict, raw_lines, parsed_events):
+        snap_wm = state_dict.get("snapshot_watermark")
+        if not isinstance(snap_wm, dict) or not snap_wm.get("last_event_seq"):
+            return
+        wm_seq = int(snap_wm["last_event_seq"])
+        if parsed_events and parsed_events[0].get("event_type") == "LEDGER_ANCHOR":
+            anchor_wm = parsed_events[0].get("payload", {}).get("watermark_event_seq")
+            if anchor_wm == wm_seq:
+                return
+        anchor_evt = self._build_ledger_anchor_event(
+            run_id=state_dict.get("run_id") or self.run_id,
+            watermark_seq=wm_seq,
+            watermark_id=snap_wm["last_event_id"],
+            watermark_hash=snap_wm["last_event_hash"],
+            compacted_count=wm_seq,
+        )
+        anchor_line = (json.dumps(anchor_evt, sort_keys=True, ensure_ascii=False)).encode("utf-8")
+        trailing_lines = [
+            raw_lines[i]
+            for i, evt in enumerate(parsed_events)
+            if evt.get("event_type") != "LEDGER_ANCHOR" and int(evt.get("event_seq", 0)) > wm_seq
+        ]
+        self._write_events_lines_atomic([anchor_line] + trailing_lines)
+
+    def compact_ledger(self, state_dict=None, force=True):
+        """
+        Atomically compacts .scheduler_events.jsonl to a LEDGER_ANCHOR aligned with snapshot_watermark.
+        Uses 2-phase crash-safe persistence so recovery succeeds before, during, or after ledger swap.
+        """
+        if self._compacting:
+            return False
+        if not self.events_file.exists() or self.events_file.stat().st_size == 0:
+            return False
+
+        raw_bytes = self.events_file.read_bytes()
+        raw_lines = [l for l in raw_bytes.splitlines() if l.strip()]
+        if not raw_lines:
+            return False
+
+        parsed_events = []
+        for raw_line in raw_lines:
+            try:
+                parsed_events.append(json.loads(raw_line.decode("utf-8")))
+            except Exception:
+                return False
+
+        non_anchor_indices = [
+            i for i, e in enumerate(parsed_events) if e.get("event_type") != "LEDGER_ANCHOR"
+        ]
+        if not non_anchor_indices:
+            return False
+
+        threshold = max(1, int(self._get_retention_config().ledger_compaction_threshold_events))
+        if not force and len(non_anchor_indices) < threshold:
+            return False
+
+        own_state = state_dict is None
+        if own_state:
+            state_dict = self.load_state()
+
+        wm_seq = int(state_dict.get("last_processed_event_seq", 0) or 0)
+        if wm_seq <= 0:
+            return False
+
+        wm_idx = None
+        wm_evt = None
+        for i in non_anchor_indices:
+            if parsed_events[i].get("event_seq") == wm_seq:
+                wm_idx = i
+                wm_evt = parsed_events[i]
+                break
+
+        if wm_idx is None or wm_evt is None or not wm_evt.get("event_id"):
+            return False
+
+        wm_hash = hashlib.sha256(raw_lines[wm_idx]).hexdigest()
+        new_wm = {
+            "last_event_seq": wm_seq,
+            "last_event_id": wm_evt["event_id"],
+            "last_event_hash": wm_hash,
+        }
+
+        self._compacting = True
+        try:
+            self._bound_snapshot_events(state_dict)
+            if state_dict.get("snapshot_watermark"):
+                state_dict["previous_snapshot_watermark"] = dict(state_dict["snapshot_watermark"])
+            state_dict["snapshot_watermark"] = new_wm
+            state_dict["compaction_in_progress"] = True
+            state_dict["state_version"] = state_dict.get("state_version", 0) + 1
+            state_dict["last_updated_utc"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+            state_dict["state_checksum_sha256"] = self.compute_checksum(state_dict)
+            self._write_state_snapshot_atomic(state_dict)
+
+            anchor_evt = self._build_ledger_anchor_event(
+                run_id=state_dict.get("run_id") or self.run_id,
+                watermark_seq=wm_seq,
+                watermark_id=new_wm["last_event_id"],
+                watermark_hash=new_wm["last_event_hash"],
+                compacted_count=wm_seq,
+            )
+            anchor_line = json.dumps(anchor_evt, sort_keys=True, ensure_ascii=False).encode("utf-8")
+            trailing_lines = [
+                raw_lines[i]
+                for i in non_anchor_indices
+                if int(parsed_events[i].get("event_seq", 0)) > wm_seq
+            ]
+            self._write_events_lines_atomic([anchor_line] + trailing_lines)
+
+            state_dict.pop("compaction_in_progress", None)
+            state_dict.pop("previous_snapshot_watermark", None)
+            state_dict["state_version"] = state_dict.get("state_version", 0) + 1
+            state_dict["last_updated_utc"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+            state_dict["state_checksum_sha256"] = self.compute_checksum(state_dict)
+            self._write_state_snapshot_atomic(state_dict)
+            return True
+        finally:
+            self._compacting = False
+
+    def compact_ledger_if_needed(self, state_dict=None):
+        return self.compact_ledger(state_dict=state_dict, force=False)
 
     def _append_event_to_ledger_sync(self, state, event_dict):
         """Appends event envelope line with \n terminator and os.fsync to .scheduler_events.jsonl."""
@@ -3606,11 +3990,7 @@ class TaskScheduler:
         if "run_id" not in event_dict or not event_dict["run_id"]:
             event_dict["run_id"] = state.get("run_id", f"run_{uuid.uuid4().hex[:16]}")
 
-        if self.events_file.exists() and self.events_file.stat().st_size > 0:
-            raw_lines = [l for l in self.events_file.read_bytes().splitlines() if l.strip()]
-            prev_event_hash = hashlib.sha256(raw_lines[-1]).hexdigest() if raw_lines else "0" * 64
-        else:
-            prev_event_hash = "0" * 64
+        prev_event_hash = self._get_next_prev_event_hash()
 
         payload = event_dict.get("payload", {})
         if not isinstance(payload, dict):
@@ -3635,11 +4015,24 @@ class TaskScheduler:
 
     def save_state_atomic(self, state_dict):
         """Saves state atomically using temporary file + fsync + os.replace."""
+        self._bound_snapshot_events(state_dict)
         state_dict["state_version"] = state_dict.get("state_version", 0) + 1
         state_dict["last_updated_utc"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
         state_dict["state_checksum_sha256"] = self.compute_checksum(state_dict)
 
         self._write_state_snapshot_atomic(state_dict)
+        if not self._compacting and self.events_file.exists():
+            self.compact_ledger_if_needed(state_dict=state_dict)
+        if (
+            not self._compacting
+            and not self._pruning_runs
+            and self._is_run_scoped()
+            and state_dict.get("scheduler_status") == "COMPLETED"
+        ):
+            try:
+                self.prune_terminal_run_state_files()
+            except Exception:
+                pass
 
     def _write_state_snapshot_atomic(self, state_dict):
         payload = {k: v for k, v in state_dict.items() if k != "state_checksum_sha256"}
@@ -3734,11 +4127,7 @@ class TaskScheduler:
                     return True, "ACK_ACCEPTED"
 
             # If new event, compute canonical hashes and event_id
-            if self.events_file.exists() and self.events_file.stat().st_size > 0:
-                raw_lines = [l for l in self.events_file.read_bytes().splitlines() if l.strip()]
-                prev_event_hash = hashlib.sha256(raw_lines[-1]).hexdigest() if raw_lines else "0" * 64
-            else:
-                prev_event_hash = "0" * 64
+            prev_event_hash = self._get_next_prev_event_hash()
 
             event_dict["domain"] = "ENGINEERING_PLATFORM_V2"
             event_dict["protocol_version"] = "v2.0.0"
@@ -3811,8 +4200,7 @@ class TaskScheduler:
                     "payload": ver_payload
                 }
                 ver_event["payload_hash"] = compute_payload_hash(ver_payload)
-                raw_lines = [l for l in self.events_file.read_bytes().splitlines() if l.strip()]
-                ver_event["prev_event_hash"] = hashlib.sha256(raw_lines[-1]).hexdigest() if raw_lines else "0" * 64
+                ver_event["prev_event_hash"] = self._get_next_prev_event_hash()
                 ver_event["event_id"] = compute_event_id(ver_event)
                 ver_seq = state.get("last_processed_event_seq", 0) + 1
                 ver_event["event_seq"] = ver_seq
@@ -3961,8 +4349,13 @@ class TaskScheduler:
             self._transition_task_state(state, "CANCELLED", task_id)
             self._block_downstream_dependents(state, task_id)
 
-        processed_ids.add(event_id)
-        state["processed_event_ids"] = list(processed_ids)
+        elif event_type == "SCHEDULER_SESSION_STARTED":
+            state["session_started"] = True
+
+        processed_list = list(state.get("processed_event_ids", []))
+        if event_id not in processed_list:
+            processed_list.append(event_id)
+        state["processed_event_ids"] = processed_list
         state.setdefault("event_log", []).append(event)
 
     # --- 4-Gate Verification Engine ---
@@ -4975,6 +5368,212 @@ class TaskScheduler:
         except Exception as e:
             return False, f"NEEDS_REVIEW: Exception during worktree removal for '{task_id}': {e}"
 
+    def retire_worktree_branch(
+        self,
+        task_id,
+        branch_slug=None,
+        require_post_integration_verification=True,
+    ):
+        """
+        Conservatively retires the subtask branch using `git branch -d` ONLY after:
+        1. Worktree cleanup has completed and the worktree is absent on disk and unregistered.
+        2. Subtask integration and verification (when required) succeeded.
+        3. Both task_commit_sha and the branch tip are verified ancestors of current coordinator HEAD.
+        Never uses `git branch -D`. Preserves the branch on any failure or ambiguity.
+        """
+        self.acquire_lock()
+        try:
+            state = self.load_state()
+            t_info = state.get("task_states", {}).get(task_id)
+            if not t_info:
+                return False, f"ERR_TASK_NOT_FOUND: Subtask '{task_id}' not found in scheduler state"
+
+            if t_info.get("cleanup_status") != "CLEANUP_COMPLETED":
+                return (
+                    False,
+                    f"ERR_BRANCH_RETIREMENT_BLOCKED: Worktree cleanup status for '{task_id}' is '{t_info.get('cleanup_status')}', expected 'CLEANUP_COMPLETED'",
+                )
+
+            slug = branch_slug or self.branch_slug
+            try:
+                expected_branch = self._get_expected_branch_name(task_id, branch_slug=slug)
+                wt_dir = (
+                    Path(t_info["worktree_path"]).resolve()
+                    if t_info.get("worktree_path")
+                    else self._resolve_worktree_path(task_id)
+                )
+            except Exception as e:
+                return False, f"ERR_BRANCH_RETIREMENT_BLOCKED: Failed to resolve branch or worktree for '{task_id}': {e}"
+
+            recorded_branch = t_info.get("worktree_branch")
+            if recorded_branch and str(recorded_branch).replace("refs/heads/", "") != expected_branch:
+                return (
+                    False,
+                    f"ERR_BRANCH_RETIREMENT_BLOCKED: Branch mismatch for '{task_id}' (expected '{expected_branch}', recorded '{recorded_branch}')",
+                )
+
+            if wt_dir.exists():
+                return (
+                    False,
+                    f"ERR_BRANCH_RETIREMENT_BLOCKED: Worktree directory '{wt_dir}' still exists on disk",
+                )
+
+            try:
+                worktrees = self.parse_git_worktrees(self.repo_root)
+            except Exception as e:
+                return False, f"ERR_BRANCH_RETIREMENT_BLOCKED: Git worktree inspection failed: {e}"
+
+            if worktrees is None:
+                return False, "ERR_BRANCH_RETIREMENT_BLOCKED: Git worktree registration map is None"
+
+            wt_path_norm = os.path.normpath(str(wt_dir)).replace("\\", "/")
+            expected_refs = {expected_branch, f"refs/heads/{expected_branch}"}
+            for k, wt_meta in worktrees.items():
+                if os.path.normpath(k).replace("\\", "/") == wt_path_norm:
+                    return (
+                        False,
+                        f"ERR_BRANCH_RETIREMENT_BLOCKED: Worktree '{wt_path_norm}' is still registered in Git",
+                    )
+                if wt_meta.get("branch", "") in expected_refs:
+                    return (
+                        False,
+                        f"ERR_BRANCH_RETIREMENT_BLOCKED: Branch '{expected_branch}' is still checked out in a registered worktree",
+                    )
+
+            if t_info.get("integration_status") != "INTEGRATED":
+                return (
+                    False,
+                    f"ERR_BRANCH_RETIREMENT_BLOCKED: Subtask '{task_id}' integration_status is '{t_info.get('integration_status')}', expected 'INTEGRATED'",
+                )
+
+            if require_post_integration_verification:
+                if (
+                    t_info.get("post_integration_verification_status") != "VERIFIED_INTEGRATED"
+                    or t_info.get("internal_state") != "VERIFIED_INTEGRATED"
+                ):
+                    return (
+                        False,
+                        f"ERR_BRANCH_RETIREMENT_BLOCKED: Subtask '{task_id}' has not passed post-integration verification",
+                    )
+            else:
+                if t_info.get("internal_state") not in ("SUCCEEDED", "VERIFIED_INTEGRATED"):
+                    return (
+                        False,
+                        f"ERR_BRANCH_RETIREMENT_BLOCKED: Subtask '{task_id}' internal_state '{t_info.get('internal_state')}' is not integrated/succeeded",
+                    )
+
+            task_commit_sha = t_info.get("task_commit_sha")
+            if not task_commit_sha or not isinstance(task_commit_sha, str) or len(task_commit_sha.strip()) < 7:
+                return False, f"ERR_BRANCH_RETIREMENT_BLOCKED: Missing or invalid task_commit_sha for '{task_id}'"
+
+            try:
+                coord_head = self.get_coordinator_head().strip()
+            except Exception as e:
+                return False, f"ERR_BRANCH_RETIREMENT_BLOCKED: Failed to resolve coordinator HEAD: {e}"
+
+            if not coord_head:
+                return False, "ERR_BRANCH_RETIREMENT_BLOCKED: Coordinator HEAD is empty"
+
+            if require_post_integration_verification:
+                coord_ver_head = state.get("coordinator_verified_head")
+                if not coord_ver_head or coord_ver_head != coord_head:
+                    return (
+                        False,
+                        f"ERR_BRANCH_RETIREMENT_BLOCKED: Coordinator HEAD '{coord_head}' does not match coordinator_verified_head '{coord_ver_head}'",
+                    )
+
+            res_sha_anc = run_governed_git_cmd(
+                ["git", "merge-base", "--is-ancestor", task_commit_sha.strip(), coord_head],
+                cwd=self.repo_root,
+                capture_output=True,
+                text=True,
+            )
+            if res_sha_anc.returncode != 0:
+                return (
+                    False,
+                    f"ERR_BRANCH_RETIREMENT_UNMERGED: Task commit '{task_commit_sha}' is not an ancestor of coordinator HEAD '{coord_head}'",
+                )
+
+            res_ref = run_governed_git_cmd(
+                ["git", "rev-parse", "--verify", "--quiet", f"refs/heads/{expected_branch}"],
+                cwd=self.repo_root,
+                capture_output=True,
+                text=True,
+            )
+            if res_ref.returncode == 1:
+                t_info["branch_retirement_status"] = "BRANCH_RETIRED"
+                if not t_info.get("branch_retired_utc"):
+                    t_info["branch_retired_utc"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                t_info.pop("branch_retirement_error_summary", None)
+                self.save_state_atomic(state)
+                return True, f"Branch '{expected_branch}' already retired"
+            if res_ref.returncode != 0:
+                stderr_ref = (res_ref.stderr or "").strip()
+                return False, f"ERR_BRANCH_RETIREMENT_INSPECTION_FAILED: Failed verifying branch ref '{expected_branch}': {stderr_ref}"
+
+            res_br_anc = run_governed_git_cmd(
+                ["git", "merge-base", "--is-ancestor", f"refs/heads/{expected_branch}", coord_head],
+                cwd=self.repo_root,
+                capture_output=True,
+                text=True,
+            )
+            if res_br_anc.returncode != 0:
+                err_msg = (
+                    f"ERR_BRANCH_RETIREMENT_UNMERGED: Branch '{expected_branch}' contains commits not integrated into coordinator HEAD '{coord_head}'"
+                )
+                t_info["branch_retirement_status"] = "RETAINED_NEEDS_REVIEW"
+                t_info["branch_retirement_error_summary"] = err_msg
+                self.save_state_atomic(state)
+                return False, err_msg
+
+            res_del = run_governed_git_cmd(
+                ["git", "branch", "-d", expected_branch],
+                cwd=self.repo_root,
+                capture_output=True,
+                text=True,
+            )
+            if res_del.returncode != 0:
+                err_msg = (
+                    f"ERR_BRANCH_RETIREMENT_FAILED: Non-forced git branch -d failed for '{expected_branch}': "
+                    f"{(res_del.stderr or res_del.stdout or '').strip()}"
+                )
+                t_info["branch_retirement_status"] = "RETAINED_NEEDS_REVIEW"
+                t_info["branch_retirement_error_summary"] = err_msg
+                fail_evt = {
+                    "domain": "ENGINEERING_PLATFORM_V2",
+                    "protocol_version": "v2.0.0",
+                    "event_type": "WORKTREE_BRANCH_RETIREMENT_FAILED",
+                    "run_id": state.get("run_id"),
+                    "task_id": task_id,
+                    "attempt_id": t_info.get("active_attempt_id", f"{task_id}-att-1"),
+                    "payload": {"branch_name": expected_branch, "error": err_msg},
+                }
+                self._append_event_to_ledger_sync(state, fail_evt)
+                self.save_state_atomic(state)
+                return False, err_msg
+
+            t_info["branch_retirement_status"] = "BRANCH_RETIRED"
+            t_info["branch_retired_utc"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+            t_info.pop("branch_retirement_error_summary", None)
+            ret_evt = {
+                "domain": "ENGINEERING_PLATFORM_V2",
+                "protocol_version": "v2.0.0",
+                "event_type": "WORKTREE_BRANCH_RETIRED",
+                "run_id": state.get("run_id"),
+                "task_id": task_id,
+                "attempt_id": t_info.get("active_attempt_id", f"{task_id}-att-1"),
+                "payload": {
+                    "branch_name": expected_branch,
+                    "task_commit_sha": task_commit_sha,
+                    "coordinator_head": coord_head,
+                },
+            }
+            self._append_event_to_ledger_sync(state, ret_evt)
+            self.save_state_atomic(state)
+            return True, f"Branch '{expected_branch}' retired safely via git branch -d"
+        finally:
+            self.release_lock()
+
     def _is_safe_repo_relative_path(self, p):
         """
         Validates that p is a safe, unambiguous repository-relative path.
@@ -5708,93 +6307,6 @@ class TaskScheduler:
             state=state,
             require_operator_auth=require_operator_auth,
         )
-        if len(output_hashes) == 0:
-            return False, "Condition 5 Violation: Task commit output hashes is empty"
-
-        committed_files = task_info.get("task_commit_files")
-        if committed_files is None or not isinstance(committed_files, list):
-            return False, "Condition 5 Violation: Missing or invalid task commit files list for subtask"
-        if len(committed_files) == 0:
-            return False, "Condition 5 Violation: Task commit files list is empty"
-
-        norm_committed_set = set()
-        for cf in committed_files:
-            if not cf or not isinstance(cf, str) or not cf.strip():
-                return False, "Condition 5 Violation: Invalid entry in task commit files list"
-            norm_cf = cf.strip().replace("\\", "/")
-            if norm_cf not in output_hashes:
-                return False, f"Condition 5 Violation: Committed file '{cf}' missing from output hashes"
-            norm_committed_set.add(norm_cf)
-
-        # Build set of all paths supported by authoritative committed files (including rename targets)
-        supported_paths = set(norm_committed_set)
-        for p, m in output_hashes.items():
-            if isinstance(m, dict) and m.get("status") == "RENAMED" and p in norm_committed_set:
-                target_new = m.get("new_path")
-                if isinstance(target_new, str) and target_new.strip():
-                    supported_paths.add(target_new.strip().replace("\\", "/"))
-
-        # Verify no unexpected extra paths exist in output_hashes
-        for rel_p in output_hashes:
-            clean_check_p = rel_p.strip().replace("\\", "/") if isinstance(rel_p, str) else rel_p
-            if clean_check_p not in supported_paths:
-                return False, f"Condition 5 Violation: Output hash metadata contains unexpected path '{rel_p}' not in task commit files"
-
-        for rel_p, meta in output_hashes.items():
-            if not rel_p or not isinstance(rel_p, str) or not rel_p.strip():
-                return False, "Condition 5 Violation: Invalid empty or non-string file path in output hashes"
-            clean_rel_p = rel_p.strip().replace("\\", "/")
-            if clean_rel_p.startswith("/") or ".." in clean_rel_p.split("/"):
-                return False, f"Condition 5 Violation: Insecure or absolute path in output hashes: '{rel_p}'"
-            coord_file = (self.repo_root / clean_rel_p).resolve()
-            try:
-                coord_file.relative_to(self.repo_root.resolve())
-            except ValueError:
-                return False, f"Condition 5 Violation: Path traversal outside repository root: '{rel_p}'"
-
-            if isinstance(meta, dict):
-                status = meta.get("status")
-                if status == "DELETED":
-                    if meta.get("sha256") is not None:
-                        return False, f"Condition 5 Violation: Deleted output file '{clean_rel_p}' has invalid non-None sha256 in metadata"
-                    if coord_file.exists():
-                        return False, f"Condition 5 Violation: Deleted output file '{clean_rel_p}' still exists in coordinator workspace"
-                elif status == "RENAMED":
-                    if meta.get("sha256") is not None:
-                        return False, f"Condition 5 Violation: Renamed output '{clean_rel_p}' has invalid non-None sha256 in metadata"
-                    new_path = meta.get("new_path")
-                    if not new_path or not isinstance(new_path, str) or not new_path.strip():
-                        return False, f"Condition 5 Violation: Renamed output '{clean_rel_p}' has missing or invalid new_path"
-                    clean_new = new_path.strip().replace("\\", "/")
-                    if clean_new == clean_rel_p:
-                        return False, f"Condition 5 Violation: Renamed output '{clean_rel_p}' cannot have identical new_path"
-                    if clean_new not in output_hashes:
-                        return False, f"Condition 5 Violation: Renamed destination file '{clean_new}' missing from output hashes"
-                    if not isinstance(output_hashes[clean_new], str):
-                        return False, f"Condition 5 Violation: Renamed destination file '{clean_new}' in output hashes must be a content hash string"
-                    if coord_file.exists():
-                        return False, f"Condition 5 Violation: Renamed original output file '{clean_rel_p}' still exists in coordinator workspace"
-                else:
-                    return False, f"Condition 5 Violation: Malformed metadata dictionary for output file '{clean_rel_p}': {meta}"
-            elif isinstance(meta, str):
-                clean_hash = meta.strip()
-                if len(clean_hash) != 64 or not all(c in "0123456789abcdefABCDEF" for c in clean_hash):
-                    return False, f"Condition 5 Violation: Malformed SHA-256 hash for output file '{clean_rel_p}': '{meta}'"
-                if not coord_file.exists():
-                    return False, f"Condition 5 Violation: Output file '{clean_rel_p}' is missing from coordinator workspace"
-                if not coord_file.is_file():
-                    return False, f"Condition 5 Violation: Output file '{clean_rel_p}' in coordinator workspace is not a regular file"
-                try:
-                    coord_bytes = coord_file.read_bytes()
-                    actual_sha = hashlib.sha256(coord_bytes).hexdigest()
-                except Exception as e:
-                    return False, f"Condition 5 Violation: Failed to read coordinator file '{clean_rel_p}': {e}"
-                if actual_sha.lower() != clean_hash.lower():
-                    return False, f"Condition 5 Violation: Output file '{clean_rel_p}' content hash mismatch (expected '{clean_hash}', got '{actual_sha}')"
-            else:
-                return False, f"Condition 5 Violation: Malformed metadata type for output file '{clean_rel_p}': {type(meta)}"
-
-        return True, "All 5 cleanup predicate conditions satisfied"
 
     # --- Pre-Dispatch Candidate Ownership Audit (5 Conditions) ---
 
@@ -5927,7 +6439,9 @@ class TaskScheduler:
         self.acquire_lock()
         try:
             state = self.load_state()
-            has_session_start = any(e.get("event_type") == "SCHEDULER_SESSION_STARTED" for e in state.get("event_log", []))
+            has_session_start = bool(state.get("session_started")) or any(
+                e.get("event_type") == "SCHEDULER_SESSION_STARTED" for e in state.get("event_log", [])
+            )
             if not has_session_start:
                 if not state.get("run_id"):
                     state["run_id"] = f"run_{uuid.uuid4().hex[:16]}"
@@ -5939,9 +6453,201 @@ class TaskScheduler:
                 }
                 self._append_event_to_ledger_sync(state, session_event)
                 self.save_state_atomic(state)
+            if self._is_run_scoped():
+                try:
+                    self.prune_terminal_run_state_files()
+                except Exception:
+                    pass
             return state
         finally:
             self.release_lock()
+
+    @staticmethod
+    def _probe_lock_file_unheld(lock_path):
+        if not lock_path.exists():
+            return True
+        fd = None
+        try:
+            fd = os.open(str(lock_path), os.O_RDWR)
+            if HAS_FCNTL:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            elif HAS_MSVCRT:
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            return True
+        except (IOError, OSError, PermissionError):
+            return False
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except Exception:
+                    pass
+
+    @staticmethod
+    def _classify_run_state_for_pruning(run_data):
+        if not isinstance(run_data, dict):
+            return False, "invalid_state_root", None
+        if run_data.get("compaction_in_progress") is True:
+            return False, "compaction_in_progress", None
+        if run_data.get("scheduler_status") != "COMPLETED":
+            return False, f"non_terminal_scheduler_status:{run_data.get('scheduler_status')}", None
+
+        t_states = run_data.get("task_states")
+        if not isinstance(t_states, dict):
+            return False, "invalid_task_states", None
+
+        safe_terminal_states = {"SUCCEEDED", "VERIFIED_INTEGRATED", "CANCELLED", "FAILED"}
+        protected_integration_states = {"INTEGRATION_IN_PROGRESS", "NEEDS_REVIEW"}
+        protected_verif_states = {
+            "VERIFICATION_IN_PROGRESS",
+            "VERIFICATION_FAILED",
+            "VERIFICATION_TIMEOUT",
+            "VERIFICATION_ERROR",
+        }
+        protected_cleanup_states = {"CLEANUP_IN_PROGRESS", "CLEANUP_PENDING", "CLEANUP_NEEDS_REVIEW"}
+
+        candidate_timestamps = []
+        last_updated = _parse_iso_utc(run_data.get("last_updated_utc"))
+        if last_updated is not None:
+            candidate_timestamps.append(last_updated)
+
+        for tid, t_info in t_states.items():
+            if not isinstance(t_info, dict):
+                return False, f"invalid_task_entry:{tid}", None
+            internal_st = t_info.get("internal_state")
+            if internal_st not in safe_terminal_states:
+                return False, f"protected_internal_state:{tid}:{internal_st}", None
+            if t_info.get("integration_status") in protected_integration_states:
+                return False, f"protected_integration_status:{tid}", None
+            if t_info.get("post_integration_verification_status") in protected_verif_states:
+                return False, f"protected_verification_status:{tid}", None
+            c_st = t_info.get("cleanup_status")
+            if c_st in protected_cleanup_states:
+                return False, f"protected_cleanup_status:{tid}:{c_st}", None
+            if t_info.get("branch_retirement_status") == "RETAINED_NEEDS_REVIEW":
+                return False, f"protected_branch_retirement:{tid}", None
+            if internal_st == "FAILED" and c_st not in ("CLEANUP_COMPLETED", "NOT_REQUIRED"):
+                return False, f"uncleaned_failed_task:{tid}", None
+            if t_info.get("worktree_path") and c_st not in ("CLEANUP_COMPLETED", "NOT_REQUIRED"):
+                return False, f"worktree_not_cleaned:{tid}", None
+
+            for ts_key in (
+                "cleanup_completed_utc",
+                "post_integration_verification_completed_utc",
+                "integration_completed_utc",
+                "end_timestamp_utc",
+            ):
+                parsed = _parse_iso_utc(t_info.get(ts_key))
+                if parsed is not None:
+                    candidate_timestamps.append(parsed)
+
+        if not candidate_timestamps:
+            return False, "uncertain_completion_timestamp", None
+
+        return True, "eligible_terminal", max(candidate_timestamps)
+
+    def prune_terminal_run_state_files(self, retention_config=None):
+        """
+        Enforces bounded retention for terminal scheduler_run_*.json files and their
+        sidecars (.bak, .tmp, unheld .lock) according to RetentionConfig.
+        Strictly preserves current run state, active/locked/corrupt/blocked/uncertain
+        runs, and recovery-relevant states.
+        """
+        summary = {"pruned_runs": [], "preserved_runs": [], "errors": []}
+        if self._pruning_runs or not self.work_dir.exists():
+            return summary
+
+        self._pruning_runs = True
+        try:
+            ret_cfg = retention_config or self._get_retention_config()
+            max_runs = max(1, int(ret_cfg.max_run_state_files))
+            max_age_days = max(1, int(ret_cfg.retention_max_age_days))
+            cutoff_dt = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=max_age_days)
+
+            run_file_pattern = re.compile(r"^scheduler_run_([a-zA-Z0-9_-]{1,64})\.json$")
+            current_state_resolved = self.state_file.resolve()
+            nested_dir_rel = self.project_config.worktree.nested_dir if self.project_config else ".worktrees"
+
+            eligible_runs = []
+            for entry in sorted(self.work_dir.iterdir(), key=lambda p: p.name):
+                if not entry.is_file():
+                    continue
+                m = run_file_pattern.match(entry.name)
+                if not m:
+                    continue
+                cand_run_id = m.group(1)
+                if entry.resolve() == current_state_resolved or cand_run_id == self.run_id:
+                    summary["preserved_runs"].append({"file": entry.name, "reason": "current_active_run"})
+                    continue
+
+                lock_path = Path(str(entry) + ".lock")
+                if not self._probe_lock_file_unheld(lock_path):
+                    summary["preserved_runs"].append({"file": entry.name, "reason": "lock_held_or_uncertain"})
+                    continue
+
+                nested_run_wt = self.repo_root / nested_dir_rel / cand_run_id
+                if nested_run_wt.exists():
+                    summary["preserved_runs"].append({"file": entry.name, "reason": "run_worktree_dir_present"})
+                    continue
+
+                run_data, read_err = self._read_and_validate_state_file(entry)
+                if run_data is None:
+                    summary["preserved_runs"].append({"file": entry.name, "reason": f"uncertain_or_corrupt:{read_err}"})
+                    continue
+
+                eligible, reason, ref_dt = self._classify_run_state_for_pruning(run_data)
+                if not eligible or ref_dt is None:
+                    summary["preserved_runs"].append({"file": entry.name, "reason": reason})
+                    continue
+
+                eligible_runs.append((ref_dt, entry))
+
+            to_prune = []
+            remaining = []
+            for ref_dt, entry in eligible_runs:
+                if ref_dt < cutoff_dt:
+                    to_prune.append(entry)
+                else:
+                    remaining.append((ref_dt, entry))
+
+            if len(remaining) > max_runs:
+                remaining.sort(key=lambda item: (item[0], item[1].name))
+                excess = len(remaining) - max_runs
+                for _, entry in remaining[:excess]:
+                    to_prune.append(entry)
+                for _, entry in remaining[excess:]:
+                    summary["preserved_runs"].append({"file": entry.name, "reason": "within_retention_limit"})
+            else:
+                for _, entry in remaining:
+                    summary["preserved_runs"].append({"file": entry.name, "reason": "within_retention_limit"})
+
+            for run_path in to_prune:
+                lock_path = Path(str(run_path) + ".lock")
+                if not self._probe_lock_file_unheld(lock_path):
+                    summary["preserved_runs"].append({"file": run_path.name, "reason": "lock_held_before_unlink"})
+                    continue
+                deleted_files = []
+                for sidecar in (
+                    run_path,
+                    Path(str(run_path) + ".bak"),
+                    Path(str(run_path) + ".tmp"),
+                    lock_path,
+                ):
+                    if sidecar.exists() and sidecar.is_file():
+                        try:
+                            sidecar.unlink()
+                            deleted_files.append(sidecar.name)
+                        except Exception as del_err:
+                            summary["errors"].append(f"Failed deleting {sidecar.name}: {del_err}")
+                if deleted_files:
+                    summary["pruned_runs"].append({"file": run_path.name, "deleted_files": deleted_files})
+
+            return summary
+        finally:
+            self._pruning_runs = False
 
     # --- Schedule Queue Generation ---
 
@@ -6296,7 +7002,12 @@ if __name__ == "__main__":
             if scheduler.project_config
             else "default_build_lock"
         )
-        lock_mgr = BuildLockManager(git_common_dir, lock_name=lock_name, repo_root=scheduler.repo_root)
+        lock_mgr = BuildLockManager(
+            git_common_dir,
+            lock_name=lock_name,
+            repo_root=scheduler.repo_root,
+            retention_config=scheduler._get_retention_config(),
+        )
         try:
             cmd_args = split_command_args(args.run_serialized_task)
             exit_code, stdout, stderr = lock_mgr.execute_build_command(cmd_args)

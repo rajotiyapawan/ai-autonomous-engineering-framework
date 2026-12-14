@@ -5068,5 +5068,132 @@ class TestPhase2Integration(unittest.TestCase):
         self.assertIn("UTF-8 reconfigured output", reconfigured_output)
 
 
+class TestPhase3WorkDirectoryRetentionAdvisories(unittest.TestCase):
+    """Phase 3 tests verifying validate_work_directory_structure() surfaces evaluate_artifact_retention_age() advisories."""
+
+    def test_validate_work_directory_structure_surfaces_retention_advisories_and_protects_active_and_archive(self):
+        import datetime
+
+        now = datetime.datetime.now(datetime.timezone.utc)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo_path = Path(tmpdir)
+            subprocess.run(["git", "init", "-b", "main"], cwd=repo_path, capture_output=True, check=True)
+            subprocess.run(["git", "config", "user.name", "TestUser"], cwd=repo_path, capture_output=True, check=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo_path, capture_output=True, check=True)
+            (repo_path / "README.md").write_text("# Sample\n", encoding="utf-8")
+            subprocess.run(["git", "add", "README.md"], cwd=repo_path, capture_output=True, check=True)
+            subprocess.run(["git", "commit", "-m", "Init"], cwd=repo_path, capture_output=True, check=True)
+
+            work_base = repo_path / "ai" / "work"
+
+            def _seed_ws(slug, days_ago, internal_state="SUCCEEDED", cleanup_status="CLEANUP_COMPLETED", sched_status="COMPLETED", corrupt=False):
+                ws = work_base / slug
+                ws.mkdir(parents=True, exist_ok=True)
+                state_p = ws / "scheduler_run_run_1.json"
+                if corrupt:
+                    state_p.write_text("{corrupt", encoding="utf-8")
+                    return
+                ts = (now - datetime.timedelta(days=days_ago)).isoformat()
+                payload = {
+                    "schema_version": "1.0.0",
+                    "run_id": "run_1",
+                    "scheduler_status": sched_status,
+                    "last_updated_utc": ts,
+                    "task_states": {
+                        "st-01": {
+                            "internal_state": internal_state,
+                            "cleanup_status": cleanup_status,
+                            "cleanup_completed_utc": ts,
+                        }
+                    },
+                }
+                state_p.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+            # Completed workspaces at 190d (CLEANUP_REVIEW_ELIGIBLE) and 100d (ARCHIVAL_REVIEW_ELIGIBLE)
+            _seed_ws("ws-old-190d", 190)
+            _seed_ws("ws-arch-100d", 100)
+
+            # Protected old workspaces (must NOT trigger retention advisories)
+            _seed_ws("ws-protected-pending", 200, cleanup_status="CLEANUP_PENDING")
+            _seed_ws("ws-protected-executing", 200, sched_status="EXECUTING", internal_state="RUNNING")
+            _seed_ws("ws-protected-corrupt", 200, corrupt=True)
+
+            # Archive directory: must NOT be flagged as branch folder CLEANUP CANDIDATE; old archive emits Retention advisory
+            arch_dir = work_base / "archive"
+            arch_dir.mkdir(parents=True, exist_ok=True)
+            old_ts = (now - datetime.timedelta(days=190)).isoformat()
+            (arch_dir / "old-arch.json").write_text(
+                json.dumps({"branch_slug": "old-arch", "archived_at": old_ts, "final_commit": "abc"}),
+                encoding="utf-8",
+            )
+            (arch_dir / "pinned-arch.json").write_text(
+                json.dumps({"branch_slug": "pinned-arch", "archived_at": old_ts, "final_commit": "abc", "pinned": True}),
+                encoding="utf-8",
+            )
+            (arch_dir / "index.json").write_text(
+                json.dumps({
+                    "schema_version": "1.0.0",
+                    "archived_branches": {
+                        "old-arch": {"archived_at": old_ts, "final_commit": "abc"},
+                        "pinned-arch": {"archived_at": old_ts, "final_commit": "abc"},
+                    },
+                }),
+                encoding="utf-8",
+            )
+
+            errors, advisories = validate_work_directory_structure(repo_path)
+            self.assertEqual(errors, [])
+
+            self.assertTrue(any("ws-old-190d Retention (CLEANUP_REVIEW_ELIGIBLE)" in a for a in advisories), advisories)
+            self.assertTrue(any("ws-arch-100d Retention (ARCHIVAL_REVIEW_ELIGIBLE)" in a for a in advisories), advisories)
+            self.assertFalse(any("ws-protected-pending Retention" in a for a in advisories), advisories)
+            self.assertFalse(any("ws-protected-executing Retention" in a for a in advisories), advisories)
+            self.assertFalse(any("ws-protected-corrupt Retention" in a for a in advisories), advisories)
+            self.assertFalse(any("ai/work/archive: CLEANUP CANDIDATE" in a for a in advisories), advisories)
+            self.assertTrue(any("Archive ai/work/archive/old-arch Retention (CLEANUP_REVIEW_ELIGIBLE)" in a for a in advisories), advisories)
+            self.assertFalse(any("Archive ai/work/archive/pinned-arch" in a for a in advisories), advisories)
+
+    def test_validate_work_directory_structure_uses_configured_retention_max_age_days(self):
+        import datetime
+
+        now = datetime.datetime.now(datetime.timezone.utc)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_dict = _build_test_project_config_dict()
+            cfg_dict["cleanup"]["retention"] = {
+                "ledger_compaction_threshold_events": 500,
+                "max_snapshot_events": 100,
+                "max_build_tombstones": 200,
+                "max_run_state_files": 20,
+                "max_archived_bundles": 20,
+                "retention_max_age_days": 30,
+            }
+            repo_path = TestPhase2Integration()._init_git_repo_with_schemas_and_config(
+                tmpdir, write_config=True, config_dict=cfg_dict
+            )
+            ws = repo_path / "ai" / "work" / "ws-35d"
+            ws.mkdir(parents=True, exist_ok=True)
+            ts = (now - datetime.timedelta(days=35)).isoformat()
+            (ws / "scheduler_run_r1.json").write_text(
+                json.dumps({
+                    "schema_version": "1.0.0",
+                    "run_id": "r1",
+                    "scheduler_status": "COMPLETED",
+                    "last_updated_utc": ts,
+                    "task_states": {
+                        "st-01": {
+                            "internal_state": "SUCCEEDED",
+                            "cleanup_status": "CLEANUP_COMPLETED",
+                            "cleanup_completed_utc": ts,
+                        }
+                    },
+                }),
+                encoding="utf-8",
+            )
+
+            errors, advisories = validate_work_directory_structure(repo_path)
+            self.assertEqual(errors, [])
+            self.assertTrue(any("ws-35d Retention (CLEANUP_REVIEW_ELIGIBLE)" in a for a in advisories), advisories)
+
+
 if __name__ == "__main__":
     unittest.main()

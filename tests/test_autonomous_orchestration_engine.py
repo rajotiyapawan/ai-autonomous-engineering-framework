@@ -1302,3 +1302,770 @@ Git worktree
                     "--state-file", str(state_file),
                 ])
             self.assertEqual(cm.exception.code, 1)
+
+    def _update_worktree_config(self, repo_dir, updates):
+        import subprocess
+        cfg_path = Path(repo_dir) / "ai" / "project" / "config.json"
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        cfg["worktree"].update(updates)
+        cfg_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+        st = subprocess.run(["git", "status", "--porcelain"], cwd=repo_dir, check=True, capture_output=True, text=True)
+        if st.stdout.strip():
+            subprocess.run(["git", "add", "ai/project/config.json"], cwd=repo_dir, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "Update worktree policy"], cwd=repo_dir, check=True, capture_output=True)
+
+    def test_75_auto_cleanup_and_branch_retirement_when_auth_not_required(self):
+        """75. Automatic cleanup and conservative git branch -d retirement run on completion when auth is not required."""
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmpdir:
+            self._init_git_repo(tmpdir)
+            self._update_worktree_config(tmpdir, {"cleanup_require_operator_auth": False})
+            scheduler = self._setup_subtask(tmpdir, "st-01", "outline.md")
+            exp_branch = scheduler._get_expected_branch_name("st-01")
+
+            def fake_worker(ctx, timeout):
+                wt_path = Path(ctx["working_directory"])
+                wt_path.parent.mkdir(parents=True, exist_ok=True)
+                (wt_path / "outline.md").write_text("# Outline Content\n", encoding="utf-8")
+                return WorkerExecutionResult(exit_code=0, completion_claimed=True)
+
+            adapter = FakeWorkerExecutionAdapter(behavior_map={"st-01": fake_worker})
+            verifier = CoordinatorVerifier(repo_root=Path(tmpdir), override_commands=[[sys.executable, "-c", "import sys; sys.exit(0)"]])
+            engine = AutonomousOrchestrationEngine(scheduler=scheduler, worker_adapter=adapter, verifier=verifier)
+
+            res = engine.run_orchestration_cycle(max_waves=5)
+            self.assertTrue(res["success"])
+            t_state = res["task_states"]["st-01"]
+            self.assertEqual(t_state["internal_state"], "VERIFIED_INTEGRATED")
+            self.assertEqual(t_state["cleanup_status"], "CLEANUP_COMPLETED")
+            self.assertEqual(t_state["branch_retirement_status"], "BRANCH_RETIRED")
+            self.assertFalse(Path(t_state["worktree_path"]).exists())
+
+            ref_proc = subprocess.run(
+                ["git", "show-ref", "--verify", f"refs/heads/{exp_branch}"],
+                cwd=tmpdir,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(ref_proc.returncode, 0, f"Verified integrated branch {exp_branch} should be retired!")
+
+            report = json.loads((scheduler.work_dir / "execution_report.json").read_text(encoding="utf-8"))
+            self.assertEqual(report["tasks_summary"][0]["cleanup_status"], "CLEANUP_COMPLETED")
+            self.assertEqual(report["tasks_summary"][0]["branch_retirement_status"], "BRANCH_RETIRED")
+
+    def test_76_auto_cleanup_disabled_preserves_worktree_and_branch(self):
+        """76. Setting worktree.auto_cleanup_on_completion=false skips automatic cleanup and preserves worktree & branch."""
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmpdir:
+            self._init_git_repo(tmpdir)
+            self._update_worktree_config(
+                tmpdir,
+                {"cleanup_require_operator_auth": False, "auto_cleanup_on_completion": False},
+            )
+            scheduler = self._setup_subtask(tmpdir, "st-01", "outline.md")
+            exp_branch = scheduler._get_expected_branch_name("st-01")
+
+            def fake_worker(ctx, timeout):
+                wt_path = Path(ctx["working_directory"])
+                wt_path.parent.mkdir(parents=True, exist_ok=True)
+                (wt_path / "outline.md").write_text("# Outline Content\n", encoding="utf-8")
+                return WorkerExecutionResult(exit_code=0, completion_claimed=True)
+
+            adapter = FakeWorkerExecutionAdapter(behavior_map={"st-01": fake_worker})
+            verifier = CoordinatorVerifier(repo_root=Path(tmpdir), override_commands=[[sys.executable, "-c", "import sys; sys.exit(0)"]])
+            engine = AutonomousOrchestrationEngine(scheduler=scheduler, worker_adapter=adapter, verifier=verifier)
+
+            res = engine.run_orchestration_cycle(max_waves=5)
+            self.assertTrue(res["success"])
+            t_state = res["task_states"]["st-01"]
+            self.assertEqual(t_state["cleanup_status"], "CLEANUP_PENDING")
+            self.assertTrue(Path(t_state["worktree_path"]).exists())
+
+            ref_proc = subprocess.run(
+                ["git", "show-ref", "--verify", f"refs/heads/{exp_branch}"],
+                cwd=tmpdir,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(ref_proc.returncode, 0)
+
+    def test_77_interactive_and_noninteractive_respect_cleanup_require_operator_auth(self):
+        """77. Both interactive and non-interactive approval flows respect configured cleanup_require_operator_auth."""
+        for require_auth in (False, True):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                self._init_git_repo(tmpdir)
+                self._update_worktree_config(tmpdir, {"cleanup_require_operator_auth": require_auth})
+                scheduler = self._setup_subtask(tmpdir, "st-01", "outline.md")
+                scheduler.load_state()
+                approval_manifest = scheduler.work_dir / ".approval_manifest.json"
+                if approval_manifest.exists():
+                    approval_manifest.unlink()
+
+                p_hash = compute_plan_hash(scheduler.work_dir / "plan.md")
+                challenge = f"APPROVE {p_hash[:8]}"
+                inp = io.StringIO(f"{DEFAULT_TEST_SECRET}\n{challenge}\n")
+                out = io.StringIO()
+
+                def fake_worker(ctx, timeout):
+                    wt_path = Path(ctx["working_directory"])
+                    wt_path.parent.mkdir(parents=True, exist_ok=True)
+                    (wt_path / "outline.md").write_text("# Outline Content\n", encoding="utf-8")
+                    return WorkerExecutionResult(exit_code=0, completion_claimed=True)
+
+                adapter = FakeWorkerExecutionAdapter(behavior_map={"st-01": fake_worker})
+                verifier = CoordinatorVerifier(repo_root=Path(tmpdir), override_commands=[[sys.executable, "-c", "import sys; sys.exit(0)"]])
+                engine = AutonomousOrchestrationEngine(scheduler=scheduler, worker_adapter=adapter, verifier=verifier)
+
+                res = engine.run_orchestration_cycle_with_interactive_approval(
+                    max_waves=5, input_stream=inp, output_stream=out
+                )
+                self.assertTrue(res["success"])
+                t_state = res["task_states"]["st-01"]
+                if require_auth:
+                    self.assertEqual(t_state["cleanup_status"], "CLEANUP_PENDING")
+                    self.assertTrue(Path(t_state["worktree_path"]).exists())
+                else:
+                    self.assertEqual(t_state["cleanup_status"], "CLEANUP_COMPLETED")
+                    self.assertEqual(t_state["branch_retirement_status"], "BRANCH_RETIRED")
+                    self.assertFalse(Path(t_state["worktree_path"]).exists())
+
+    def test_78_crashed_worker_recovery_quarantines_dirty_worktree_and_blocks_dependents(self):
+        """78. Crashed IN_PROGRESS task with dead host PID recovers to UNKNOWN_TERMINATION, blocks dependents, and quarantines dirty worktree."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            self._init_git_repo(tmpdir)
+            self._update_worktree_config(tmpdir, {"cleanup_require_operator_auth": False})
+            scheduler = self._setup_subtask(tmpdir, "st-01", "outline1.md")
+
+            st_dir2 = scheduler.subtasks_dir / "st-02"
+            st_dir2.mkdir(parents=True, exist_ok=True)
+            (st_dir2 / "plan.md").write_text("""# Subtask Plan - st-02
+## Goal
+Create outline2.md
+## Category
+Category B (Dependent)
+## Depends On
+- st-01
+## Allowed Files
+- outline2.md
+## Forbidden Files
+- None
+## Workspace Isolation Strategy
+Git worktree
+## Verification Commands
+- `python3 -c "import pathlib; assert pathlib.Path('outline2.md').exists()"`
+""", encoding="utf-8")
+
+            generate_iad_document(scheduler.work_dir)
+            iad_hash = compute_iad_document_hash(scheduler.work_dir)
+            coord_head, _ = _get_repo_head(Path(tmpdir))
+            p_hash = compute_plan_hash(scheduler.work_dir / "plan.md")
+            st_manifests = {
+                "st-01": compute_subtask_manifest_signature(scheduler.subtasks_dir / "st-01" / "plan.md", "st-01"),
+                "st-02": compute_subtask_manifest_signature(st_dir2 / "plan.md", "st-02"),
+            }
+            now = datetime.datetime.now(datetime.timezone.utc)
+            app_utc = now.isoformat()
+            exp_utc = (now + datetime.timedelta(seconds=86400)).isoformat()
+            n = uuid.uuid4().hex
+            can_man = {
+                "approver": "User", "approved_utc": app_utc, "expires_utc": exp_utc,
+                "nonce": n, "parent_plan_hash": p_hash, "schema_version": "2.1.0",
+                "iad_document_hash": iad_hash, "branch_slug": "test-slug",
+                "coordinator_head": coord_head or "", "max_workers": scheduler.max_workers,
+                "run_id": scheduler.run_id, "subtask_manifests": st_manifests,
+            }
+            can_bytes = json.dumps(can_man, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode("utf-8")
+            m_hash = hashlib.sha256(can_bytes).hexdigest()
+            secret_bytes = validate_and_decode_approval_secret(DEFAULT_TEST_SECRET)
+            sig = hmac.new(secret_bytes, m_hash.encode("utf-8"), hashlib.sha256).hexdigest()
+            manifest = {
+                "schema_version": "2.1.0", "parent_plan_hash": p_hash, "branch_slug": "test-slug",
+                "coordinator_head": coord_head or "", "iad_document_hash": iad_hash,
+                "max_workers": scheduler.max_workers, "run_id": scheduler.run_id,
+                "subtask_manifests": st_manifests,
+                "approval_record": {
+                    "status": "APPROVED", "approver": "User", "user_approval_signature": sig,
+                    "approved_utc": app_utc, "expires_utc": exp_utc, "nonce": n,
+                },
+            }
+            (scheduler.work_dir / ".approval_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+            # Provision st-01 worktree and simulate mid-execution crash with dirty evidence and dead host PID
+            scheduler.schedule_next_wave()
+            state = scheduler.load_state()
+            wt1 = Path(state["task_states"]["st-01"]["worktree_path"]).resolve()
+            (wt1 / "crashed_partial.txt").write_text("partial crash output\n", encoding="utf-8")
+            state["task_states"]["st-01"]["internal_state"] = "IN_PROGRESS"
+            state["task_states"]["st-01"]["coordinator_host_pid"] = 999999999
+            scheduler.save_state_atomic(state)
+
+            adapter = FakeWorkerExecutionAdapter()
+            verifier = CoordinatorVerifier(repo_root=Path(tmpdir), override_commands=[[sys.executable, "-c", "import sys; sys.exit(0)"]])
+            engine = AutonomousOrchestrationEngine(scheduler=scheduler, worker_adapter=adapter, verifier=verifier)
+
+            res = engine.run_orchestration_cycle(max_waves=5)
+            self.assertTrue(res["success"])
+            t1 = res["task_states"]["st-01"]
+            t2 = res["task_states"]["st-02"]
+            self.assertEqual(t1["internal_state"], "UNKNOWN_TERMINATION")
+            self.assertEqual(t2["internal_state"], "BLOCKED")
+            self.assertEqual(t1["cleanup_status"], "CLEANUP_NEEDS_REVIEW")
+            self.assertTrue((wt1 / "crashed_partial.txt").exists())
+
+    def test_79_post_integration_verification_failure_quarantines_worktree_and_preserves_branch(self):
+        """79. Verification failure with auto-cleanup enabled quarantines NEEDS_REVIEW worktree and retains its branch."""
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmpdir:
+            self._init_git_repo(tmpdir)
+            self._update_worktree_config(tmpdir, {"cleanup_require_operator_auth": False})
+            scheduler = self._setup_subtask(tmpdir, "st-01", "outline.md")
+            exp_branch = scheduler._get_expected_branch_name("st-01")
+
+            def fake_worker(ctx, timeout):
+                wt_path = Path(ctx["working_directory"])
+                wt_path.parent.mkdir(parents=True, exist_ok=True)
+                (wt_path / "outline.md").write_text("# Outline Content\n", encoding="utf-8")
+                return WorkerExecutionResult(exit_code=0, completion_claimed=True)
+
+            adapter = FakeWorkerExecutionAdapter(behavior_map={"st-01": fake_worker})
+            verifier = CoordinatorVerifier(repo_root=Path(tmpdir), override_commands=[[sys.executable, "-c", "import sys; sys.exit(1)"]])
+            engine = AutonomousOrchestrationEngine(scheduler=scheduler, worker_adapter=adapter, verifier=verifier)
+
+            res = engine.run_orchestration_cycle(max_waves=5)
+            self.assertFalse(res["success"])
+            self.assertEqual(res["terminal_status"], "NEEDS_REVIEW")
+            t1 = res["task_states"]["st-01"]
+            self.assertEqual(t1["internal_state"], "NEEDS_REVIEW")
+            self.assertEqual(t1["cleanup_status"], "CLEANUP_NEEDS_REVIEW")
+            self.assertTrue(Path(t1["worktree_path"]).exists())
+
+            ref_proc = subprocess.run(
+                ["git", "show-ref", "--verify", f"refs/heads/{exp_branch}"],
+                cwd=tmpdir,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(ref_proc.returncode, 0, "Quarantined NEEDS_REVIEW branch must remain intact!")
+
+    def test_80_mid_wave_exception_recovers_cleans_verified_quarantines_uncertain_and_persists_reports(self):
+        """80. Unexpected mid-wave exception runs recovery, cleanup/quarantine, and report persistence without masking the error."""
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmpdir:
+            self._init_git_repo(tmpdir)
+            self._update_worktree_config(tmpdir, {"cleanup_require_operator_auth": False})
+            scheduler = self._setup_subtask(tmpdir, "st-01", "outline1.md")
+
+            st_dir2 = scheduler.subtasks_dir / "st-02"
+            st_dir2.mkdir(parents=True, exist_ok=True)
+            (st_dir2 / "plan.md").write_text("""# Subtask Plan - st-02
+## Goal
+Create outline2.md
+## Category
+Category B (Dependent)
+## Depends On
+- st-01
+## Allowed Files
+- outline2.md
+## Forbidden Files
+- None
+## Workspace Isolation Strategy
+Git worktree
+## Verification Commands
+- `python3 -c "import pathlib; assert pathlib.Path('outline2.md').exists()"`
+""", encoding="utf-8")
+
+            generate_iad_document(scheduler.work_dir)
+            iad_hash = compute_iad_document_hash(scheduler.work_dir)
+            coord_head, _ = _get_repo_head(Path(tmpdir))
+            p_hash = compute_plan_hash(scheduler.work_dir / "plan.md")
+            st_manifests = {
+                "st-01": compute_subtask_manifest_signature(scheduler.subtasks_dir / "st-01" / "plan.md", "st-01"),
+                "st-02": compute_subtask_manifest_signature(st_dir2 / "plan.md", "st-02"),
+            }
+            now = datetime.datetime.now(datetime.timezone.utc)
+            app_utc = now.isoformat()
+            exp_utc = (now + datetime.timedelta(seconds=86400)).isoformat()
+            n = uuid.uuid4().hex
+            can_man = {
+                "approver": "User", "approved_utc": app_utc, "expires_utc": exp_utc,
+                "nonce": n, "parent_plan_hash": p_hash, "schema_version": "2.1.0",
+                "iad_document_hash": iad_hash, "branch_slug": "test-slug",
+                "coordinator_head": coord_head or "", "max_workers": scheduler.max_workers,
+                "run_id": scheduler.run_id, "subtask_manifests": st_manifests,
+            }
+            can_bytes = json.dumps(can_man, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode("utf-8")
+            m_hash = hashlib.sha256(can_bytes).hexdigest()
+            secret_bytes = validate_and_decode_approval_secret(DEFAULT_TEST_SECRET)
+            sig = hmac.new(secret_bytes, m_hash.encode("utf-8"), hashlib.sha256).hexdigest()
+            manifest = {
+                "schema_version": "2.1.0", "parent_plan_hash": p_hash, "branch_slug": "test-slug",
+                "coordinator_head": coord_head or "", "iad_document_hash": iad_hash,
+                "max_workers": scheduler.max_workers, "run_id": scheduler.run_id,
+                "subtask_manifests": st_manifests,
+                "approval_record": {
+                    "status": "APPROVED", "approver": "User", "user_approval_signature": sig,
+                    "approved_utc": app_utc, "expires_utc": exp_utc, "nonce": n,
+                },
+            }
+            (scheduler.work_dir / ".approval_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+            def fake_worker(ctx, timeout):
+                wt_path = Path(ctx["working_directory"])
+                wt_path.parent.mkdir(parents=True, exist_ok=True)
+                if ctx["task_id"] == "st-01":
+                    (wt_path / "outline1.md").write_text("# Outline 1\n", encoding="utf-8")
+                    return WorkerExecutionResult(exit_code=0, completion_claimed=True)
+                (wt_path / "outline2.md").write_text("# Partial Outline 2\n", encoding="utf-8")
+                raise RuntimeError("Unexpected mid-wave worker explosion")
+
+            adapter = FakeWorkerExecutionAdapter(behavior_map={"st-01": fake_worker, "st-02": fake_worker})
+            verifier = CoordinatorVerifier(repo_root=Path(tmpdir), override_commands=[[sys.executable, "-c", "import sys; sys.exit(0)"]])
+            engine = AutonomousOrchestrationEngine(scheduler=scheduler, worker_adapter=adapter, verifier=verifier)
+
+            with self.assertRaises(RuntimeError) as ctx_err:
+                engine.run_orchestration_cycle(max_waves=5)
+            self.assertIn("Unexpected mid-wave worker explosion", str(ctx_err.exception))
+
+            post_state = scheduler.load_state()["task_states"]
+            t1, t2 = post_state["st-01"], post_state["st-02"]
+            self.assertEqual(t1["internal_state"], "VERIFIED_INTEGRATED")
+            self.assertEqual(t1["cleanup_status"], "CLEANUP_COMPLETED")
+            self.assertEqual(t1["branch_retirement_status"], "BRANCH_RETIRED")
+            self.assertFalse(Path(t1["worktree_path"]).exists())
+
+            self.assertEqual(t2["internal_state"], "UNKNOWN_TERMINATION")
+            self.assertEqual(t2["cleanup_status"], "CLEANUP_NEEDS_REVIEW")
+            self.assertTrue((Path(t2["worktree_path"]) / "outline2.md").exists())
+
+            branch2 = scheduler._get_expected_branch_name("st-02")
+            ref2 = subprocess.run(
+                ["git", "show-ref", "--verify", f"refs/heads/{branch2}"],
+                cwd=tmpdir, capture_output=True, text=True,
+            )
+            self.assertEqual(ref2.returncode, 0, "Uncertain quarantined branch must remain intact")
+
+            report_json = json.loads((scheduler.work_dir / "execution_report.json").read_text(encoding="utf-8"))
+            by_id = {item["task_id"]: item for item in report_json["tasks_summary"]}
+            self.assertEqual(by_id["st-01"]["cleanup_status"], "CLEANUP_COMPLETED")
+            self.assertEqual(by_id["st-01"]["branch_retirement_status"], "BRANCH_RETIRED")
+            self.assertEqual(by_id["st-02"]["cleanup_status"], "CLEANUP_NEEDS_REVIEW")
+
+    def test_81_cleanup_and_report_failures_stay_visible_and_fail_closed(self):
+        """81. Secondary cleanup and report errors fail closed into CLEANUP_NEEDS_REVIEW and remain visible without masking original error."""
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmpdir:
+            self._init_git_repo(tmpdir)
+            self._update_worktree_config(tmpdir, {"cleanup_require_operator_auth": False})
+            scheduler = self._setup_subtask(tmpdir, "st-01", "outline.md")
+            exp_branch = scheduler._get_expected_branch_name("st-01")
+
+            # Authorize and provision st-01; simulate st-01 entering IN_PROGRESS during wave 1 before crash
+            scheduler.schedule_next_wave()
+            state_pre = scheduler.load_state()
+            wt1 = Path(state_pre["task_states"]["st-01"]["worktree_path"]).resolve()
+            (wt1 / "outline.md").write_text("# Unsaved work\n", encoding="utf-8")
+
+            adapter = FakeWorkerExecutionAdapter()
+            verifier = CoordinatorVerifier(repo_root=Path(tmpdir), override_commands=[[sys.executable, "-c", "import sys; sys.exit(0)"]])
+            engine = AutonomousOrchestrationEngine(scheduler=scheduler, worker_adapter=adapter, verifier=verifier)
+
+            def crash_mid_run_cycle():
+                st_doc = scheduler.load_state()
+                st_doc["task_states"]["st-01"]["internal_state"] = "IN_PROGRESS"
+                st_doc["task_states"]["st-01"]["coordinator_host_pid"] = os.getpid()
+                scheduler.save_state_atomic(st_doc)
+                raise RuntimeError("Original wave boom")
+
+            with unittest.mock.patch.object(
+                engine.worker_runner, "run_cycle", side_effect=crash_mid_run_cycle
+            ), unittest.mock.patch.object(
+                engine.cleaner, "cleanup_or_quarantine_terminal_worktree", side_effect=RuntimeError("Cleanup adapter crash")
+            ), unittest.mock.patch.object(
+                engine.reporter, "generate_and_persist_reports", side_effect=OSError("Report disk full")
+            ), self.assertLogs("scripts.autonomous_orchestration_engine", level="ERROR") as log_ctx:
+                with self.assertRaises(RuntimeError) as err_ctx:
+                    engine.run_orchestration_cycle(max_waves=5)
+
+            self.assertIn("Original wave boom", str(err_ctx.exception))
+            joined_logs = "\n".join(log_ctx.output)
+            self.assertIn("Cleanup adapter crash", joined_logs)
+            self.assertIn("Report disk full", joined_logs)
+
+            t1 = scheduler.load_state()["task_states"]["st-01"]
+            self.assertEqual(t1["internal_state"], "UNKNOWN_TERMINATION")
+            self.assertEqual(t1["cleanup_status"], "CLEANUP_NEEDS_REVIEW")
+            self.assertIn("ERR_WORKTREE_CLEANUP_EXCEPTION", t1.get("cleanup_error_summary", ""))
+            self.assertTrue((wt1 / "outline.md").exists(), "Worktree evidence must never be removed on cleanup exception")
+
+            ref_proc = subprocess.run(
+                ["git", "show-ref", "--verify", f"refs/heads/{exp_branch}"],
+                cwd=tmpdir, capture_output=True, text=True,
+            )
+            self.assertEqual(ref_proc.returncode, 0, "Branch must never be retired on cleanup exception")
+
+    def _sign_multi_subtask_manifest(self, scheduler, task_ids):
+        generate_iad_document(scheduler.work_dir)
+        iad_hash = compute_iad_document_hash(scheduler.work_dir)
+        coord_head, _ = _get_repo_head(scheduler.repo_root)
+        p_hash = compute_plan_hash(scheduler.work_dir / "plan.md")
+        st_manifests = {
+            tid: compute_subtask_manifest_signature(scheduler.subtasks_dir / tid / "plan.md", tid)
+            for tid in task_ids
+        }
+        now = datetime.datetime.now(datetime.timezone.utc)
+        app_utc = now.isoformat()
+        exp_utc = (now + datetime.timedelta(seconds=86400)).isoformat()
+        n = uuid.uuid4().hex
+        can_man = {
+            "approver": "User",
+            "approved_utc": app_utc,
+            "expires_utc": exp_utc,
+            "nonce": n,
+            "parent_plan_hash": p_hash,
+            "schema_version": "2.1.0",
+            "iad_document_hash": iad_hash,
+            "branch_slug": scheduler.branch_slug,
+            "coordinator_head": coord_head or "",
+            "max_workers": scheduler.max_workers,
+            "run_id": scheduler.run_id,
+            "subtask_manifests": st_manifests,
+        }
+        can_bytes = json.dumps(can_man, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        m_hash = hashlib.sha256(can_bytes).hexdigest()
+        secret_bytes = validate_and_decode_approval_secret(DEFAULT_TEST_SECRET)
+        sig = hmac.new(secret_bytes, m_hash.encode("utf-8"), hashlib.sha256).hexdigest()
+        manifest = {
+            "schema_version": "2.1.0",
+            "parent_plan_hash": p_hash,
+            "branch_slug": scheduler.branch_slug,
+            "coordinator_head": coord_head or "",
+            "iad_document_hash": iad_hash,
+            "max_workers": scheduler.max_workers,
+            "run_id": scheduler.run_id,
+            "subtask_manifests": st_manifests,
+            "approval_record": {
+                "status": "APPROVED",
+                "approver": "User",
+                "user_approval_signature": sig,
+                "approved_utc": app_utc,
+                "expires_utc": exp_utc,
+                "nonce": n,
+            },
+        }
+        (scheduler.work_dir / ".approval_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+    def test_82_cancelled_subtask_reclaims_clean_and_quarantines_dirty_worktree(self):
+        """82. Engine cycle reclaims clean CANCELLED worktrees (retaining branch) and quarantines dirty CANCELLED worktrees."""
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmpdir:
+            self._init_git_repo(tmpdir)
+            self._update_worktree_config(tmpdir, {"cleanup_require_operator_auth": False})
+            scheduler = self._setup_subtask(tmpdir, "st-01", "outline1.md")
+
+            st_dir2 = scheduler.subtasks_dir / "st-02"
+            st_dir2.mkdir(parents=True, exist_ok=True)
+            (st_dir2 / "plan.md").write_text("""# Subtask Plan - st-02
+## Goal
+Create outline2.md
+## Category
+Category A (Independent)
+## Depends On
+- None
+## Allowed Files
+- outline2.md
+## Forbidden Files
+- None
+## Workspace Isolation Strategy
+Git worktree
+## Verification Commands
+- `python3 -c "import pathlib; assert pathlib.Path('outline2.md').exists()"`
+""", encoding="utf-8")
+            self._sign_multi_subtask_manifest(scheduler, ["st-01", "st-02"])
+
+            scheduler.schedule_next_wave()
+            state = scheduler.load_state()
+            wt1 = Path(state["task_states"]["st-01"]["worktree_path"]).resolve()
+            wt2 = Path(state["task_states"]["st-02"]["worktree_path"]).resolve()
+            (wt2 / "cancelled_wip.txt").write_text("WIP before cancel\n", encoding="utf-8")
+
+            for tid in ("st-01", "st-02"):
+                state["task_states"][tid]["internal_state"] = "CANCELLED"
+                state["task_states"][tid]["worker_process_termination"] = {
+                    "containment_status": "CONTAINED",
+                    "exit_code": -15,
+                    "process_tree_reaped": True,
+                }
+            state["ready_queue"] = []
+            scheduler.save_state_atomic(state)
+
+            adapter = FakeWorkerExecutionAdapter()
+            verifier = CoordinatorVerifier(repo_root=Path(tmpdir), override_commands=[[sys.executable, "-c", "import sys; sys.exit(0)"]])
+            engine = AutonomousOrchestrationEngine(scheduler=scheduler, worker_adapter=adapter, verifier=verifier)
+
+            res = engine.run_orchestration_cycle(max_waves=5)
+            self.assertTrue(res["success"])
+            t1 = res["task_states"]["st-01"]
+            t2 = res["task_states"]["st-02"]
+
+            self.assertEqual(t1["cleanup_status"], "CLEANUP_COMPLETED")
+            self.assertEqual(t1["branch_retirement_status"], "RETAINED_NOT_INTEGRATED")
+            self.assertFalse(wt1.exists())
+
+            self.assertEqual(t2["cleanup_status"], "CLEANUP_NEEDS_REVIEW")
+            self.assertTrue((wt2 / "cancelled_wip.txt").exists())
+
+            for tid in ("st-01", "st-02"):
+                br = scheduler._get_expected_branch_name(tid)
+                ref_proc = subprocess.run(["git", "show-ref", "--verify", f"refs/heads/{br}"], cwd=tmpdir, capture_output=True)
+                self.assertEqual(ref_proc.returncode, 0, f"Cancelled non-integrated branch {br} must remain intact")
+
+            report = json.loads((scheduler.work_dir / "execution_report.json").read_text(encoding="utf-8"))
+            by_id = {item["task_id"]: item for item in report["tasks_summary"]}
+            self.assertEqual(by_id["st-01"]["cleanup_status"], "CLEANUP_COMPLETED")
+            self.assertEqual(by_id["st-02"]["cleanup_status"], "CLEANUP_NEEDS_REVIEW")
+
+    def test_83_timed_out_worker_quarantines_dirty_and_uncertain_reclaims_clean(self):
+        """83. Timed-out workers preserve dirty or uncertain worktrees, block dependents, and reclaim clean contained timeouts."""
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmpdir:
+            self._init_git_repo(tmpdir)
+            self._update_worktree_config(tmpdir, {"cleanup_require_operator_auth": False, "max_workers": 3})
+            scheduler = self._setup_subtask(tmpdir, "st-01", "outline1.md")
+
+            for tid, deps, af in (
+                ("st-02", "st-01", "outline2.md"),
+                ("st-03", "None", "outline3.md"),
+                ("st-04", "None", "outline4.md"),
+            ):
+                st_dir = scheduler.subtasks_dir / tid
+                st_dir.mkdir(parents=True, exist_ok=True)
+                (st_dir / "plan.md").write_text(f"""# Subtask Plan - {tid}
+## Goal
+Create {af}
+## Category
+Category A (Independent)
+## Depends On
+- {deps}
+## Allowed Files
+- {af}
+## Forbidden Files
+- None
+## Workspace Isolation Strategy
+Git worktree
+## Verification Commands
+- `python3 -c "import pathlib; assert pathlib.Path('{af}').exists()"`
+""", encoding="utf-8")
+
+            self._sign_multi_subtask_manifest(scheduler, ["st-01", "st-02", "st-03", "st-04"])
+
+            def timeout_dirty(ctx, timeout):
+                wt = Path(ctx["working_directory"])
+                (wt / "partial_timeout.txt").write_text("partial work before timeout\n", encoding="utf-8")
+                return WorkerExecutionResult(
+                    exit_code=124,
+                    timed_out=True,
+                    terminated_confirmed=True,
+                    terminated_uncertain=False,
+                    error_message="Timed out with partial output",
+                )
+
+            def timeout_clean_contained(ctx, timeout):
+                return WorkerExecutionResult(
+                    exit_code=124,
+                    timed_out=True,
+                    terminated_confirmed=True,
+                    terminated_uncertain=False,
+                    error_message="Clean contained timeout",
+                )
+
+            def timeout_clean_uncertain(ctx, timeout):
+                return WorkerExecutionResult(
+                    exit_code=124,
+                    timed_out=True,
+                    terminated_confirmed=False,
+                    terminated_uncertain=True,
+                    error_message="Uncertain process termination on timeout",
+                )
+
+            adapter = FakeWorkerExecutionAdapter(behavior_map={
+                "st-01": timeout_dirty,
+                "st-03": timeout_clean_contained,
+                "st-04": timeout_clean_uncertain,
+            })
+            verifier = CoordinatorVerifier(repo_root=Path(tmpdir), override_commands=[[sys.executable, "-c", "import sys; sys.exit(0)"]])
+            engine = AutonomousOrchestrationEngine(scheduler=scheduler, worker_adapter=adapter, verifier=verifier)
+
+            res = engine.run_orchestration_cycle(max_waves=5)
+            self.assertTrue(res["success"])
+            t1 = res["task_states"]["st-01"]
+            t2 = res["task_states"]["st-02"]
+            t3 = res["task_states"]["st-03"]
+            t4 = res["task_states"]["st-04"]
+
+            # Dirty timed-out worktree quarantined; dependent blocked
+            self.assertEqual(t1["internal_state"], "UNKNOWN_TERMINATION")
+            self.assertEqual(t1["cleanup_status"], "CLEANUP_NEEDS_REVIEW")
+            self.assertTrue((Path(t1["worktree_path"]) / "partial_timeout.txt").exists())
+            self.assertEqual(t2["internal_state"], "BLOCKED")
+
+            # Clean contained timeout reclaimed, branch retained
+            self.assertEqual(t3["internal_state"], "UNKNOWN_TERMINATION")
+            self.assertEqual(t3["cleanup_status"], "CLEANUP_COMPLETED")
+            self.assertEqual(t3["branch_retirement_status"], "RETAINED_NOT_INTEGRATED")
+            self.assertFalse(Path(t3["worktree_path"]).exists())
+
+            # Clean uncertain-termination timeout quarantined, worktree preserved
+            self.assertEqual(t4["internal_state"], "UNKNOWN_TERMINATION")
+            self.assertEqual(t4["cleanup_status"], "CLEANUP_NEEDS_REVIEW")
+            self.assertTrue(Path(t4["worktree_path"]).exists())
+
+            for tid in ("st-01", "st-03", "st-04"):
+                br = scheduler._get_expected_branch_name(tid)
+                ref_proc = subprocess.run(["git", "show-ref", "--verify", f"refs/heads/{br}"], cwd=tmpdir, capture_output=True)
+                self.assertEqual(ref_proc.returncode, 0, f"Timed-out non-integrated branch {br} must be retained")
+
+    def test_84_concurrent_multi_worker_auto_cleanup_and_atomic_reporting(self):
+        """84. Concurrent multi-worker subtasks integrate, auto-clean, retire branches via -d, and write atomic execution_report."""
+        import subprocess
+        import threading
+        with tempfile.TemporaryDirectory() as tmpdir:
+            self._init_git_repo(tmpdir)
+            self._update_worktree_config(tmpdir, {"cleanup_require_operator_auth": False, "max_workers": 2})
+            scheduler = self._setup_subtask(tmpdir, "st-01", "outline1.md")
+
+            st_dir2 = scheduler.subtasks_dir / "st-02"
+            st_dir2.mkdir(parents=True, exist_ok=True)
+            (st_dir2 / "plan.md").write_text("""# Subtask Plan - st-02
+## Goal
+Create outline2.md
+## Category
+Category A (Independent)
+## Depends On
+- None
+## Allowed Files
+- outline2.md
+## Forbidden Files
+- None
+## Workspace Isolation Strategy
+Git worktree
+## Verification Commands
+- `python3 -c "import pathlib; assert pathlib.Path('outline2.md').exists()"`
+""", encoding="utf-8")
+            self._sign_multi_subtask_manifest(scheduler, ["st-01", "st-02"])
+
+            seen_threads = set()
+            def parallel_worker(ctx, timeout):
+                seen_threads.add(threading.get_ident())
+                wt = Path(ctx["working_directory"])
+                target_name = "outline1.md" if ctx["task_id"] == "st-01" else "outline2.md"
+                (wt / target_name).write_text(f"# {ctx['task_id']}\n", encoding="utf-8")
+                return WorkerExecutionResult(exit_code=0, completion_claimed=True)
+
+            adapter = FakeWorkerExecutionAdapter(behavior_map={"st-01": parallel_worker, "st-02": parallel_worker})
+            verifier = CoordinatorVerifier(repo_root=Path(tmpdir), override_commands=[[sys.executable, "-c", "import sys; sys.exit(0)"]])
+            engine = AutonomousOrchestrationEngine(scheduler=scheduler, worker_adapter=adapter, verifier=verifier)
+
+            res = engine.run_orchestration_cycle(max_waves=5)
+            self.assertTrue(res["success"])
+            self.assertEqual(len(seen_threads), 2)
+
+            for tid, fname in (("st-01", "outline1.md"), ("st-02", "outline2.md")):
+                t_state = res["task_states"][tid]
+                self.assertEqual(t_state["internal_state"], "VERIFIED_INTEGRATED")
+                self.assertEqual(t_state["cleanup_status"], "CLEANUP_COMPLETED")
+                self.assertEqual(t_state["branch_retirement_status"], "BRANCH_RETIRED")
+                self.assertFalse(Path(t_state["worktree_path"]).exists())
+                self.assertTrue((Path(tmpdir) / fname).exists())
+                br = scheduler._get_expected_branch_name(tid)
+                ref_proc = subprocess.run(["git", "show-ref", "--verify", f"refs/heads/{br}"], cwd=tmpdir, capture_output=True)
+                self.assertNotEqual(ref_proc.returncode, 0, f"Verified integrated branch {br} should be retired")
+
+            report = json.loads((scheduler.work_dir / "execution_report.json").read_text(encoding="utf-8"))
+            self.assertEqual(report["final_verdict"], "PASS_OPERATIONAL_WORKFLOW")
+            self.assertEqual([t["cleanup_status"] for t in report["tasks_summary"]], ["CLEANUP_COMPLETED", "CLEANUP_COMPLETED"])
+            self.assertEqual([t["branch_retirement_status"] for t in report["tasks_summary"]], ["BRANCH_RETIRED", "BRANCH_RETIRED"])
+            self.assertEqual(list(scheduler.work_dir.glob(".execution_report.*.tmp")), [])
+
+    def test_85_engine_startup_recovers_interrupted_cleanup_in_progress_and_pending(self):
+        """85. Engine startup reconciles interrupted CLEANUP_IN_PROGRESS and executes eligible CLEANUP_PENDING safely."""
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmpdir:
+            self._init_git_repo(tmpdir)
+            self._update_worktree_config(
+                tmpdir,
+                {"cleanup_require_operator_auth": False, "auto_cleanup_on_completion": True, "max_workers": 3},
+            )
+            scheduler = self._setup_subtask(tmpdir, "st-01", "outline1.md")
+
+            for tid, af in (("st-02", "outline2.md"), ("st-03", "outline3.md")):
+                st_dir = scheduler.subtasks_dir / tid
+                st_dir.mkdir(parents=True, exist_ok=True)
+                (st_dir / "plan.md").write_text(f"""# Subtask Plan - {tid}
+## Goal
+Create {af}
+## Category
+Category A (Independent)
+## Depends On
+- None
+## Allowed Files
+- {af}
+## Forbidden Files
+- None
+## Workspace Isolation Strategy
+Git worktree
+## Verification Commands
+- `python3 -c "import pathlib; assert pathlib.Path('{af}').exists()"`
+""", encoding="utf-8")
+            self._sign_multi_subtask_manifest(scheduler, ["st-01", "st-02", "st-03"])
+
+            def ok_worker(ctx, timeout):
+                wt = Path(ctx["working_directory"])
+                idx = ctx["task_id"].split("-")[-1].lstrip("0") or "1"
+                (wt / f"outline{idx}.md").write_text(f"# {ctx['task_id']}\n", encoding="utf-8")
+                return WorkerExecutionResult(exit_code=0, completion_claimed=True)
+
+            # Run first engine cycle with auto_cleanup disabled in-memory so all 3 tasks verify-integrate cleanly
+            from dataclasses import replace as dc_replace
+            scheduler.project_config = dc_replace(
+                scheduler.project_config,
+                worktree=dc_replace(scheduler.project_config.worktree, auto_cleanup_on_completion=False),
+            )
+            adapter = FakeWorkerExecutionAdapter(behavior_map={"st-01": ok_worker, "st-02": ok_worker, "st-03": ok_worker})
+            verifier = CoordinatorVerifier(repo_root=Path(tmpdir), override_commands=[[sys.executable, "-c", "import sys; sys.exit(0)"]])
+            engine1 = AutonomousOrchestrationEngine(scheduler=scheduler, worker_adapter=adapter, verifier=verifier)
+            res1 = engine1.run_orchestration_cycle(max_waves=5)
+            self.assertTrue(res1["success"])
+
+            # Simulate crash states:
+            # st-01: CLEANUP_IN_PROGRESS where worktree was already removed from disk
+            # st-02: CLEANUP_IN_PROGRESS where worktree is still on disk and has unpreserved dirty file
+            # st-03: CLEANUP_PENDING clean verified worktree
+            st_doc = scheduler.load_state()
+            wt1 = Path(st_doc["task_states"]["st-01"]["worktree_path"]).resolve()
+            wt2 = Path(st_doc["task_states"]["st-02"]["worktree_path"]).resolve()
+            wt3 = Path(st_doc["task_states"]["st-03"]["worktree_path"]).resolve()
+            subprocess.run(["git", "worktree", "remove", str(wt1)], cwd=tmpdir, capture_output=True, check=True)
+            (wt2 / "dirty_evidence.txt").write_text("must not lose\n", encoding="utf-8")
+            st_doc["task_states"]["st-01"]["cleanup_status"] = "CLEANUP_IN_PROGRESS"
+            st_doc["task_states"]["st-02"]["cleanup_status"] = "CLEANUP_IN_PROGRESS"
+            st_doc["task_states"]["st-03"]["cleanup_status"] = "CLEANUP_PENDING"
+            scheduler.save_state_atomic(st_doc)
+
+            # Fresh engine recovery reads committed config (auto_cleanup_on_completion=True) without changing HEAD
+            scheduler2 = TaskScheduler(repo_root=tmpdir, branch_slug="test-slug", run_id=scheduler.run_id)
+            scheduler2._test_user_secret = DEFAULT_TEST_SECRET
+            engine2 = AutonomousOrchestrationEngine(scheduler=scheduler2, worker_adapter=adapter, verifier=verifier)
+            res2 = engine2.run_orchestration_cycle(max_waves=5)
+            self.assertTrue(res2["success"])
+
+            t1 = res2["task_states"]["st-01"]
+            t2 = res2["task_states"]["st-02"]
+            t3 = res2["task_states"]["st-03"]
+            self.assertEqual(t1["cleanup_status"], "CLEANUP_COMPLETED")
+            self.assertFalse(wt1.exists())
+            self.assertEqual(t2["cleanup_status"], "CLEANUP_NEEDS_REVIEW")
+            self.assertTrue((wt2 / "dirty_evidence.txt").exists())
+            self.assertEqual(t3["cleanup_status"], "CLEANUP_COMPLETED")
+            self.assertEqual(t3["branch_retirement_status"], "BRANCH_RETIRED")
+            self.assertFalse(wt3.exists())
+

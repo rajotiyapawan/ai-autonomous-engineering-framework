@@ -25,7 +25,19 @@ REPO_PKG_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_PKG_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_PKG_ROOT))
 
-from scripts.project_contract import ProjectContractError, load_project_config
+try:
+    import fcntl
+    HAS_FCNTL = True
+except ImportError:
+    HAS_FCNTL = False
+
+try:
+    import msvcrt
+    HAS_MSVCRT = True
+except ImportError:
+    HAS_MSVCRT = False
+
+from scripts.project_contract import ProjectContractError, RetentionConfig, load_project_config
 from scripts.subprocess_utils import run_governed_git_cmd as _run_git
 
 try:
@@ -134,6 +146,8 @@ def atomic_write_json(file_path, data):
         with os.fdopen(temp_fd, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2, ensure_ascii=False)
             f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(temp_path, file_path)
     except Exception as e:
         if os.path.exists(temp_path):
@@ -1068,7 +1082,386 @@ def cmd_archive(args, repo_root):
 
     atomic_write_json(index_file, index_data)
     print(f"✅ Successfully created closure metadata and updated archive index for {branch_slug}")
+    prune_res = prune_archived_bundles(repo_root, dry_run=False)
+    if prune_res.get("pruned"):
+        print(f"🧹 Pruned {len(prune_res['pruned'])} expired archived bundle(s) per retention policy.")
     return 0
+
+
+def _parse_iso_utc_safe(ts_str):
+    if not ts_str or not isinstance(ts_str, str):
+        return None
+    cleaned = ts_str.strip()
+    if not cleaned:
+        return None
+    if cleaned.endswith("Z") or cleaned.endswith("z"):
+        cleaned = cleaned[:-1] + "+00:00"
+    try:
+        dt = datetime.datetime.fromisoformat(cleaned)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        else:
+            dt = dt.astimezone(datetime.timezone.utc)
+        return dt
+    except Exception:
+        return None
+
+
+def _probe_lock_unheld_safe(lock_path):
+    if not lock_path.exists():
+        return True
+    fd = None
+    try:
+        fd = os.open(str(lock_path), os.O_RDWR)
+        if HAS_FCNTL:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        elif HAS_MSVCRT:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        return True
+    except (IOError, OSError, PermissionError):
+        return False
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except Exception:
+                pass
+
+
+def _is_commit_ancestor_of_branch(repo_root, commit_sha, target_branch):
+    if not commit_sha or not isinstance(commit_sha, str):
+        return False
+    sha_clean = commit_sha.strip()
+    if not sha_clean or sha_clean.lower() == "unknown":
+        return False
+    try:
+        res_cat = _run_git(
+            ["git", "cat-file", "-t", sha_clean],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+        )
+        if res_cat.returncode != 0 or res_cat.stdout.strip() != "commit":
+            return False
+        res_anc = _run_git(
+            ["git", "merge-base", "--is-ancestor", sha_clean, target_branch],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+        )
+        return res_anc.returncode == 0
+    except Exception:
+        return False
+
+
+def prune_archived_bundles(repo_root, retention_config=None, dry_run=False, target_branch=None):
+    """
+    Enforces bounded retention (max_archived_bundles, retention_max_age_days) on
+    ai/work/archive/ bundles with atomic index.json updates.
+    Fails closed when archive index, git integration, lock state, age, or reference
+    status is uncertain, and preserves active, unmerged, pinned, or referenced archives.
+    When dry_run=True, performs zero filesystem writes.
+    """
+    summary = {"pruned": [], "preserved": [], "errors": [], "dry_run": bool(dry_run)}
+    repo_root = Path(repo_root).resolve()
+    archive_dir = repo_root / ARCHIVE_DIR_REL
+    index_file = repo_root / ARCHIVE_INDEX_REL
+
+    if not archive_dir.exists():
+        return summary
+
+    ret_cfg = retention_config
+    resolved_target = target_branch
+    nested_dir_name = ".worktrees"
+    cfg_path = repo_root / "ai" / "project" / "config.json"
+    if cfg_path.exists():
+        try:
+            cfg = load_project_config(repo_root)
+            if ret_cfg is None:
+                ret_cfg = cfg.cleanup.retention
+            if not resolved_target:
+                resolved_target = cfg.project.default_branch
+            nested_dir_name = cfg.worktree.nested_dir.strip("/") or ".worktrees"
+        except ProjectContractError as e:
+            summary["errors"].append(f"ERR_ARCHIVE_RETENTION_CONFIG_INVALID: {e}")
+            return summary
+
+    if ret_cfg is None:
+        ret_cfg = RetentionConfig()
+    if not resolved_target:
+        resolved_target = "main"
+
+    # Fail closed if git repository or target branch ancestry context cannot be verified
+    try:
+        res_target = _run_git(
+            ["git", "rev-parse", "--verify", resolved_target],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+        )
+        if res_target.returncode != 0:
+            summary["errors"].append(f"ERR_ARCHIVE_RETENTION_TARGET_UNRESOLVED: Target branch '{resolved_target}' unresolved")
+            return summary
+    except Exception as e:
+        summary["errors"].append(f"ERR_ARCHIVE_RETENTION_GIT_UNAVAILABLE: {e}")
+        return summary
+
+    # Fail closed if index.json exists and is corrupt/unreadable
+    index_data = None
+    if index_file.exists():
+        try:
+            parsed_idx = json.loads(index_file.read_text(encoding="utf-8"))
+            if not isinstance(parsed_idx, dict) or not isinstance(parsed_idx.get("archived_branches", {}), dict):
+                summary["errors"].append("ERR_ARCHIVE_INDEX_MALFORMED: index.json lacks valid archived_branches object")
+                return summary
+            index_data = parsed_idx
+        except Exception as e:
+            summary["errors"].append(f"ERR_ARCHIVE_INDEX_CORRUPT: Failed parsing index.json: {e}")
+            return summary
+
+    # Fail closed if git worktrees cannot be inspected
+    try:
+        res_wt = _run_git(
+            ["git", "worktree", "list", "--porcelain"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+        )
+        if res_wt.returncode != 0:
+            summary["errors"].append("ERR_ARCHIVE_RETENTION_WORKTREE_INSPECTION_FAILED")
+            return summary
+    except Exception as e:
+        summary["errors"].append(f"ERR_ARCHIVE_RETENTION_WORKTREE_INSPECTION_FAILED: {e}")
+        return summary
+
+    active_worktrees = parse_git_worktrees(repo_root)
+    local_branches = set()
+    try:
+        res_br = _run_git(
+            ["git", "branch", "--format=%(refname:short)"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+        )
+        if res_br.returncode != 0:
+            summary["errors"].append("ERR_ARCHIVE_RETENTION_BRANCH_INSPECTION_FAILED")
+            return summary
+        local_branches = {b.strip() for b in res_br.stdout.splitlines() if b.strip()}
+    except Exception as e:
+        summary["errors"].append(f"ERR_ARCHIVE_RETENTION_BRANCH_INSPECTION_FAILED: {e}")
+        return summary
+
+    # Inspect active ai/work workspaces and scheduler run states (fail closed on lock/corrupt state)
+    work_base = repo_root / "ai" / "work"
+    active_work_slugs = set()
+    protected_by_state_slugs = set()
+    if work_base.exists():
+        for w_dir in work_base.iterdir():
+            if not w_dir.is_dir() or w_dir.name.startswith(".") or w_dir.name == "archive":
+                continue
+            slug = w_dir.name
+            active_work_slugs.add(slug)
+            for lock_f in list(w_dir.glob("*.lock")):
+                if not _probe_lock_unheld_safe(lock_f):
+                    summary["errors"].append(f"ERR_ARCHIVE_RETENTION_ACTIVE_LOCK: Lock held at {normalize_rel_path(lock_f, repo_root)}")
+                    return summary
+            for st_f in list(w_dir.glob(".scheduler_state.json")) + list(w_dir.glob("scheduler_run_*.json")):
+                try:
+                    st_data = json.loads(st_f.read_text(encoding="utf-8"))
+                    if not isinstance(st_data, dict):
+                        summary["errors"].append(f"ERR_ARCHIVE_RETENTION_UNCERTAIN_STATE: {normalize_rel_path(st_f, repo_root)}")
+                        return summary
+                    if st_data.get("scheduler_status") != "COMPLETED":
+                        protected_by_state_slugs.add(slug)
+                    for t_info in (st_data.get("task_states") or {}).values():
+                        if isinstance(t_info, dict):
+                            if (
+                                t_info.get("internal_state") not in ("SUCCEEDED", "VERIFIED_INTEGRATED", "CANCELLED")
+                                or t_info.get("cleanup_status") in ("CLEANUP_IN_PROGRESS", "CLEANUP_PENDING", "CLEANUP_NEEDS_REVIEW")
+                            ):
+                                protected_by_state_slugs.add(slug)
+                except Exception as e:
+                    summary["errors"].append(f"ERR_ARCHIVE_RETENTION_CORRUPT_STATE: {normalize_rel_path(st_f, repo_root)}: {e}")
+                    return summary
+
+    max_bundles = max(1, int(ret_cfg.max_archived_bundles))
+    max_age_days = max(1, int(ret_cfg.retention_max_age_days))
+    cutoff_dt = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=max_age_days)
+
+    archived_branches_map = (index_data or {}).get("archived_branches", {})
+    bundle_files = sorted(archive_dir.glob("*_bundle.json"), key=lambda p: p.name)
+    eligible = []
+
+    for bundle_path in bundle_files:
+        if not bundle_path.is_file():
+            continue
+        branch_slug = bundle_path.name[:-len("_bundle.json")]
+        closure_path = archive_dir / f"{branch_slug}.json"
+        idx_entry = archived_branches_map.get(branch_slug)
+
+        if branch_slug in active_work_slugs or branch_slug in protected_by_state_slugs:
+            summary["preserved"].append({"branch_slug": branch_slug, "reason": "active_workspace_or_state"})
+            continue
+
+        # Check active worktree references
+        wt_referenced = False
+        for wt in active_worktrees:
+            wt_br = wt.get("branch", "")
+            wt_p = wt.get("path", "").replace("\\", "/")
+            if (
+                wt_br == branch_slug
+                or wt_br.startswith(f"worktree/{branch_slug}/")
+                or f"{nested_dir_name}/{branch_slug}" in wt_p
+            ):
+                wt_referenced = True
+                break
+        if wt_referenced:
+            summary["preserved"].append({"branch_slug": branch_slug, "reason": "active_worktree_reference"})
+            continue
+
+        # Parse bundle metadata
+        try:
+            b_data = json.loads(bundle_path.read_text(encoding="utf-8"))
+        except Exception as e:
+            summary["preserved"].append({"branch_slug": branch_slug, "reason": f"corrupt_bundle_json:{e}"})
+            continue
+        if not isinstance(b_data, dict) or b_data.get("branch_slug") != branch_slug:
+            summary["preserved"].append({"branch_slug": branch_slug, "reason": "bundle_slug_mismatch"})
+            continue
+        if b_data.get("pinned") or b_data.get("protected") or b_data.get("recovery_relevant"):
+            summary["preserved"].append({"branch_slug": branch_slug, "reason": "explicitly_protected"})
+            continue
+
+        # Parse optional closure metadata and validate consistency
+        c_data = None
+        if closure_path.exists():
+            try:
+                c_data = json.loads(closure_path.read_text(encoding="utf-8"))
+                if not isinstance(c_data, dict) or c_data.get("branch_slug") != branch_slug:
+                    summary["preserved"].append({"branch_slug": branch_slug, "reason": "closure_slug_mismatch"})
+                    continue
+                if c_data.get("pinned") or c_data.get("protected") or c_data.get("recovery_relevant"):
+                    summary["preserved"].append({"branch_slug": branch_slug, "reason": "closure_explicitly_protected"})
+                    continue
+            except Exception as e:
+                summary["preserved"].append({"branch_slug": branch_slug, "reason": f"corrupt_closure_json:{e}"})
+                continue
+
+        if isinstance(idx_entry, dict):
+            if idx_entry.get("pinned") or idx_entry.get("protected") or idx_entry.get("recovery_relevant"):
+                summary["preserved"].append({"branch_slug": branch_slug, "reason": "index_explicitly_protected"})
+                continue
+            meta_rel = idx_entry.get("metadata_file")
+            if meta_rel:
+                meta_p = (repo_root / str(meta_rel)).resolve()
+                if not is_safe_path(meta_p, archive_dir):
+                    summary["preserved"].append({"branch_slug": branch_slug, "reason": "unsafe_index_metadata_path"})
+                    continue
+
+        # Verify integration commit ancestry & unmerged branch checks (fail closed)
+        commits_seen = set()
+        for src_obj in (b_data, c_data, idx_entry):
+            if isinstance(src_obj, dict) and src_obj.get("final_commit"):
+                commits_seen.add(str(src_obj["final_commit"]).strip())
+
+        if not commits_seen or len(commits_seen) != 1:
+            summary["preserved"].append({"branch_slug": branch_slug, "reason": "uncertain_or_conflicting_final_commit"})
+            continue
+
+        final_commit = next(iter(commits_seen))
+        if not _is_commit_ancestor_of_branch(repo_root, final_commit, resolved_target):
+            summary["preserved"].append({"branch_slug": branch_slug, "reason": "unmerged_or_unverified_commit"})
+            continue
+
+        if branch_slug in local_branches:
+            if not _is_commit_ancestor_of_branch(repo_root, branch_slug, resolved_target):
+                summary["preserved"].append({"branch_slug": branch_slug, "reason": "unmerged_local_branch"})
+                continue
+
+        # Parse timestamp (fail closed on uncertain age)
+        ts_dt = _parse_iso_utc_safe(b_data.get("created_at"))
+        if ts_dt is None and isinstance(c_data, dict):
+            ts_dt = _parse_iso_utc_safe(c_data.get("archived_at"))
+        if ts_dt is None and isinstance(idx_entry, dict):
+            ts_dt = _parse_iso_utc_safe(idx_entry.get("archived_at"))
+        if ts_dt is None:
+            summary["preserved"].append({"branch_slug": branch_slug, "reason": "uncertain_timestamp"})
+            continue
+
+        eligible.append((ts_dt, branch_slug, bundle_path, closure_path))
+
+    to_prune = []
+    remaining = []
+    for item in eligible:
+        ts_dt, branch_slug, bundle_path, closure_path = item
+        if ts_dt < cutoff_dt:
+            to_prune.append(item)
+        else:
+            remaining.append(item)
+
+    if len(remaining) > max_bundles:
+        remaining.sort(key=lambda x: (x[0], x[1]))
+        excess = len(remaining) - max_bundles
+        to_prune.extend(remaining[:excess])
+        for _, slug, _, _ in remaining[excess:]:
+            summary["preserved"].append({"branch_slug": slug, "reason": "within_retention_limit"})
+    else:
+        for _, slug, _, _ in remaining:
+            summary["preserved"].append({"branch_slug": slug, "reason": "within_retention_limit"})
+
+    if not to_prune:
+        return summary
+
+    if dry_run:
+        for _, branch_slug, bundle_path, closure_path in to_prune:
+            files = [normalize_rel_path(bundle_path, repo_root)]
+            if closure_path.exists():
+                files.append(normalize_rel_path(closure_path, repo_root))
+            summary["pruned"].append({"branch_slug": branch_slug, "files": files, "dry_run": True})
+        return summary
+
+    # Update index.json atomically FIRST to prevent dangling references on crash
+    pruned_slugs = {item[1] for item in to_prune}
+    if index_file.exists() and index_data is not None:
+        branches_dict = dict(index_data.get("archived_branches", {}))
+        changed = False
+        for slug in pruned_slugs:
+            if slug in branches_dict:
+                del branches_dict[slug]
+                changed = True
+        if changed:
+            index_data["archived_branches"] = branches_dict
+            atomic_write_json(index_file, index_data)
+
+    for _, branch_slug, bundle_path, closure_path in to_prune:
+        deleted_files = []
+        for target_p in (bundle_path, closure_path):
+            if target_p.exists() and target_p.is_file():
+                try:
+                    target_p.unlink()
+                    deleted_files.append(normalize_rel_path(target_p, repo_root))
+                except Exception as del_err:
+                    summary["errors"].append(f"Failed deleting {target_p.name}: {del_err}")
+        summary["pruned"].append({"branch_slug": branch_slug, "files": deleted_files})
+
+    return summary
+
+
+def cmd_prune(args, repo_root):
+    repo_root = Path(repo_root).resolve()
+    if getattr(args, "dry_run", False) and getattr(args, "execute", False):
+        print("Error: --dry-run and --execute cannot both be specified.", file=sys.stderr)
+        return 1
+    dry_run = bool(getattr(args, "dry_run", False) or not getattr(args, "execute", False))
+    res = prune_archived_bundles(repo_root, dry_run=dry_run, target_branch=getattr(args, "target_branch", None))
+    print(f"=== Archive Retention Prune ({'DRY-RUN' if dry_run else 'EXECUTE'}) ===")
+    print(f"Pruned: {len(res['pruned'])} | Preserved: {len(res['preserved'])} | Errors: {len(res['errors'])}")
+    for err in res["errors"]:
+        print(f"  ❌ {err}")
+    return 1 if res["errors"] else 0
 
 
 def cmd_restore(args, repo_root):
@@ -1093,11 +1486,15 @@ def cmd_cleanup(args, repo_root):
     branch_slug = args.branch
     work_dir = repo_root / "ai" / "work" / branch_slug
 
+    if getattr(args, "dry_run", False) and getattr(args, "execute", False):
+        print("Error: --dry-run and --execute cannot both be specified.", file=sys.stderr)
+        return 1
+
     if not work_dir.exists():
         print(f"Workspace {branch_slug} does not exist.")
         return 0
 
-    dry_run = not args.execute
+    dry_run = bool(getattr(args, "dry_run", False) or not getattr(args, "execute", False))
 
     print(f"=== Evaluating Workspace Cleanup for: {branch_slug} ===")
     print(f"Execution Mode: {'DRY-RUN (Safe Simulation)' if dry_run else 'EXECUTE (Actual Removal)'}")
@@ -1118,7 +1515,18 @@ def cmd_cleanup(args, repo_root):
         print("\nStatus set to: NEEDS_REVIEW. Workspace PRESERVED.")
         return 1
 
-    # Create & verify recoverable content bundle before unlinking
+    print(f"\n✅ All 9 Safety Invariants & Deletion-Set Validation PASSED! Candidate items: {len(deletion_set)}")
+
+    if dry_run:
+        proposed_bundle = f"{ARCHIVE_DIR_REL}/{branch_slug}_bundle.json"
+        print("\n=== Proposed Deletion Set (Dry-Run Output) ===")
+        for item in deletion_set:
+            print(f"  • [{item['type']}] {item['relative_path']} — Rationale: {item['rationale']}")
+        print(f"\nPlanned Recoverable Content Bundle (Not Written): {proposed_bundle}")
+        print("[DRY-RUN COMPLETE]: Zero filesystem writes performed and no files were deleted. To perform actual removal, rerun command with --execute.")
+        return 0
+
+    # Create & verify recoverable content bundle before unlinking (only in --execute mode)
     bundle_p, bundle_err = create_workspace_content_archive(repo_root, branch_slug, deletion_set)
     if bundle_err or not bundle_p:
         print(f"\n⚠️  Cleanup BLOCKED: Content archive bundle creation failed: {bundle_err}")
@@ -1130,16 +1538,6 @@ def cmd_cleanup(args, repo_root):
         print(f"\n⚠️  Cleanup BLOCKED: Content archive bundle verification failed: {verify_msg}")
         print("\nStatus set to: NEEDS_REVIEW. Workspace PRESERVED.")
         return 1
-
-    print(f"\n✅ All 9 Safety Invariants, Deletion-Set Validation & Content Bundle Integrity PASSED! Candidate items: {len(deletion_set)}")
-
-    if dry_run:
-        print("\n=== Proposed Deletion Set (Dry-Run Output) ===")
-        for item in deletion_set:
-            print(f"  • [{item['type']}] {item['relative_path']} — Rationale: {item['rationale']}")
-        print(f"\nRecoverable Content Bundle: {normalize_rel_path(bundle_p, repo_root)}")
-        print("[DRY-RUN COMPLETE]: No files were deleted. To perform actual removal, rerun command with --execute.")
-        return 0
 
     # Revalidate immediately before actual deletion
     re_passed, re_reasons = check_nine_safety_invariants(repo_root, branch_slug, args.target_branch)
@@ -1170,6 +1568,7 @@ def cmd_cleanup(args, repo_root):
             work_dir.rmdir()
 
         print(f"\n🗑️  Successfully executed bottom-up cleanup of workspace: {normalize_rel_path(work_dir, repo_root)}")
+        prune_archived_bundles(repo_root, dry_run=False, target_branch=args.target_branch)
         return 0
     except Exception as e:
         print(f"\n⚠️  Deletion error encountered during unlinking: {e}")
@@ -1246,7 +1645,14 @@ def main():
     p_clean = subparsers.add_parser("cleanup", help="Safely clean up eligible branch workspace")
     p_clean.add_argument("--branch", required=True, help="Branch slug name")
     p_clean.add_argument("--target-branch", default=None, help="Target merge branch (defaults to project.default_branch)")
+    p_clean.add_argument("--dry-run", action="store_true", help="Simulate cleanup without any filesystem writes (default)")
     p_clean.add_argument("--execute", action="store_true", help="Execute actual removal (default is dry-run)")
+
+    # prune
+    p_prune = subparsers.add_parser("prune", help="Prune expired archive bundles per configured retention bounds")
+    p_prune.add_argument("--target-branch", default=None, help="Target merge branch (defaults to project.default_branch)")
+    p_prune.add_argument("--dry-run", action="store_true", help="Simulate pruning without modifying archive files (default)")
+    p_prune.add_argument("--execute", action="store_true", help="Execute bounded pruning of eligible archives")
 
     # report
     p_rep = subparsers.add_parser("report", help="Print lifecycle summary report")
@@ -1268,6 +1674,8 @@ def main():
         sys.exit(cmd_restore(args, repo_root))
     elif args.command == "cleanup":
         sys.exit(cmd_cleanup(args, repo_root))
+    elif args.command == "prune":
+        sys.exit(cmd_prune(args, repo_root))
     elif args.command == "report":
         sys.exit(cmd_report(args, repo_root))
 

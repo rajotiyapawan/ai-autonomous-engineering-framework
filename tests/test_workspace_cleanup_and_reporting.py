@@ -759,6 +759,332 @@ Subtask goal for {task_id}
         state = self.scheduler.load_state()
         self.assertEqual(state["task_states"]["st-01"]["cleanup_status"], "CLEANUP_NEEDS_REVIEW")
 
+    def test_27_dirty_tracked_file_modification_blocked_by_condition_8(self):
+        """27. Uncommitted modification to an existing tracked file fails Condition 8 and preserves worktree."""
+        self._setup_fully_verified_subtask("st-01", "target1.txt")
+        evaluator = WorkspaceCleanupEvaluator(scheduler=self.scheduler)
+        evaluator.grant_operator_authorization("st-01")
+
+        state = self.scheduler.load_state()
+        wt_dir = Path(state["task_states"]["st-01"]["worktree_path"]).resolve()
+        dirty_content = "Uncommitted edit on file that already exists in coordinator\n"
+        (wt_dir / "target1.txt").write_text(dirty_content, encoding="utf-8")
+
+        can_clean, reason = evaluator.can_cleanup_worktree("st-01", require_operator_auth=True)
+        self.assertFalse(can_clean)
+        self.assertIn("Condition 8 Violation", reason)
+        self.assertIn("target1.txt", reason)
+
+        cleaner = WorkspaceCleaner(scheduler=self.scheduler)
+        res = cleaner.cleanup_workspace("st-01")
+        self.assertFalse(res["success"])
+        self.assertEqual(res["cleanup_status"], "CLEANUP_NEEDS_REVIEW")
+        self.assertTrue(wt_dir.exists())
+        self.assertEqual((wt_dir / "target1.txt").read_text(encoding="utf-8"), dirty_content)
+
+    def test_28_staged_deleted_and_same_named_untracked_files_blocked_by_condition_8(self):
+        """28. Staged changes, tracked deletions, and untracked files sharing names with main files all fail closed."""
+        import subprocess
+        self._setup_fully_verified_subtask("st-01", "target1.txt")
+        evaluator = WorkspaceCleanupEvaluator(scheduler=self.scheduler)
+        evaluator.grant_operator_authorization("st-01")
+
+        state = self.scheduler.load_state()
+        wt_dir = Path(state["task_states"]["st-01"]["worktree_path"]).resolve()
+
+        # Staged modification on tracked README.md (exists in coordinator root)
+        (wt_dir / "README.md").write_text("# Staged edit\n", encoding="utf-8")
+        subprocess.run(["git", "add", "README.md"], cwd=wt_dir, capture_output=True, check=True)
+        can_clean, reason = evaluator.can_cleanup_worktree("st-01", require_operator_auth=True)
+        self.assertFalse(can_clean)
+        self.assertIn("Condition 8 Violation", reason)
+        self.assertIn("README.md", reason)
+
+        # Reset staged change and test tracked deletion of README.md
+        subprocess.run(["git", "checkout", "HEAD", "--", "README.md"], cwd=wt_dir, capture_output=True, check=True)
+        (wt_dir / "README.md").unlink()
+        can_clean, reason = evaluator.can_cleanup_worktree("st-01", require_operator_auth=True)
+        self.assertFalse(can_clean)
+        self.assertIn("Condition 8 Violation", reason)
+        self.assertIn("README.md", reason)
+
+        # Restore README.md, create an untracked file in wt_dir with same relative name as an untracked file in coordinator
+        subprocess.run(["git", "checkout", "HEAD", "--", "README.md"], cwd=wt_dir, capture_output=True, check=True)
+        (self.repo_root / "shared_name.txt").write_text("main untracked\n", encoding="utf-8")
+        (wt_dir / "shared_name.txt").write_text("worktree untracked work\n", encoding="utf-8")
+        can_clean, reason = evaluator.can_cleanup_worktree("st-01", require_operator_auth=True)
+        self.assertFalse(can_clean)
+        self.assertIn("Condition 5 Violation", reason)
+        self.assertIn("shared_name.txt", reason)
+
+    def test_29_pre_cleanup_report_failure_avoids_stranded_in_progress(self):
+        """29. Step 1 report generation failure transitions task to CLEANUP_NEEDS_REVIEW and preserves worktree."""
+        import unittest.mock
+        self._setup_fully_verified_subtask("st-01", "target1.txt")
+        evaluator = WorkspaceCleanupEvaluator(scheduler=self.scheduler)
+        evaluator.grant_operator_authorization("st-01")
+
+        state = self.scheduler.load_state()
+        wt_dir = Path(state["task_states"]["st-01"]["worktree_path"]).resolve()
+        self.assertTrue(wt_dir.exists())
+
+        cleaner = WorkspaceCleaner(scheduler=self.scheduler)
+        with unittest.mock.patch(
+            "scripts.workspace_cleanup.ExecutionReporter.generate_and_persist_reports",
+            side_effect=OSError("Simulated disk full"),
+        ):
+            res = cleaner.cleanup_workspace("st-01")
+
+        self.assertFalse(res["success"])
+        self.assertEqual(res["cleanup_status"], "CLEANUP_NEEDS_REVIEW")
+        self.assertIn("ERR_CLEANUP_REPORT_FAILED", res["error"])
+        self.assertTrue(wt_dir.exists())
+
+        state_after = self.scheduler.load_state()
+        t_after = state_after["task_states"]["st-01"]
+        self.assertEqual(t_after["cleanup_status"], "CLEANUP_NEEDS_REVIEW")
+        self.assertNotEqual(t_after["cleanup_status"], "CLEANUP_IN_PROGRESS")
+        self.assertTrue(
+            any(
+                e.get("event_type") == "WORKSPACE_CLEANUP_FAILED" and e.get("task_id") == "st-01"
+                for e in state_after.get("event_log", [])
+            )
+        )
+
+    def test_30_post_cleanup_report_failure_preserves_completed_status(self):
+        """30. Step 7 post-cleanup report failure keeps CLEANUP_COMPLETED and surfaces warning."""
+        import unittest.mock
+        from scripts.workspace_cleanup import ExecutionReporter
+        self._setup_fully_verified_subtask("st-01", "target1.txt")
+        evaluator = WorkspaceCleanupEvaluator(scheduler=self.scheduler)
+        evaluator.grant_operator_authorization("st-01")
+
+        orig_persist = ExecutionReporter.generate_and_persist_reports
+        call_count = [0]
+
+        def flaky_persist(rep_self):
+            call_count[0] += 1
+            if call_count[0] >= 2:
+                raise OSError("Post-cleanup report write failed")
+            return orig_persist(rep_self)
+
+        cleaner = WorkspaceCleaner(scheduler=self.scheduler)
+        with unittest.mock.patch.object(ExecutionReporter, "generate_and_persist_reports", flaky_persist):
+            res = cleaner.cleanup_workspace("st-01")
+
+        self.assertTrue(res["success"])
+        self.assertEqual(res["cleanup_status"], "CLEANUP_COMPLETED")
+        self.assertIn("ERR_POST_CLEANUP_REPORT_FAILED", res.get("report_update_warning", ""))
+
+        state_after = self.scheduler.load_state()
+        self.assertEqual(state_after["task_states"]["st-01"]["cleanup_status"], "CLEANUP_COMPLETED")
+        self.assertIn(
+            "ERR_POST_CLEANUP_REPORT_FAILED",
+            state_after["task_states"]["st-01"].get("post_cleanup_report_error", ""),
+        )
+
+    def test_31_atomic_lock_safe_report_generation_and_concurrent_cleanup(self):
+        """31. Concurrent report writes and worktree cleanups leave valid atomic reports with no temp-file leaks."""
+        import concurrent.futures
+        self._setup_fully_verified_subtask("st-01", "target1.txt")
+        (self.work_dir / ".baseline_manifest.json").unlink(missing_ok=True)
+        self._setup_fully_verified_subtask("st-02", "target2.txt")
+        evaluator = WorkspaceCleanupEvaluator(scheduler=self.scheduler)
+        evaluator.grant_operator_authorization("st-01")
+        evaluator.grant_operator_authorization("st-02")
+
+        cleaner = WorkspaceCleaner(scheduler=self.scheduler)
+        reporter = ExecutionReporter(self.scheduler)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            futs = [
+                pool.submit(cleaner.cleanup_workspace, "st-01"),
+                pool.submit(cleaner.cleanup_workspace, "st-02"),
+                pool.submit(reporter.generate_and_persist_reports),
+                pool.submit(reporter.generate_and_persist_reports),
+            ]
+            outcomes = [f.result() for f in futs]
+
+        self.assertTrue(outcomes[0]["success"], outcomes[0])
+        self.assertTrue(outcomes[1]["success"], outcomes[1])
+
+        json_report = self.work_dir / "execution_report.json"
+        md_report = self.work_dir / "execution_report.md"
+        self.assertTrue(json_report.exists())
+        self.assertTrue(md_report.exists())
+        parsed = json.loads(json_report.read_text(encoding="utf-8"))
+        summary_map = {item["task_id"]: item for item in parsed["tasks_summary"]}
+        self.assertEqual(summary_map["st-01"]["cleanup_status"], "CLEANUP_COMPLETED")
+        self.assertEqual(summary_map["st-02"]["cleanup_status"], "CLEANUP_COMPLETED")
+        leftover_tmps = [p for p in self.work_dir.glob(".execution_report.*.tmp")]
+        self.assertEqual(leftover_tmps, [])
+
+    def test_32_stale_cleanup_pending_recovery(self):
+        """32. Stale CLEANUP_PENDING tasks reconcile absent dirs and execute pending cleanups when authorized."""
+        import subprocess
+        self._setup_fully_verified_subtask("st-01", "target1.txt")
+        (self.work_dir / ".baseline_manifest.json").unlink(missing_ok=True)
+        self._setup_fully_verified_subtask("st-02", "target2.txt")
+
+        state = self.scheduler.load_state()
+        wt1 = Path(state["task_states"]["st-01"]["worktree_path"]).resolve()
+        wt2 = Path(state["task_states"]["st-02"]["worktree_path"]).resolve()
+
+        # Simulate st-01 already removed before state updated CLEANUP_PENDING -> CLEANUP_COMPLETED
+        subprocess.run(["git", "worktree", "remove", str(wt1)], cwd=self.repo_root, capture_output=True, check=True)
+        state["task_states"]["st-01"]["cleanup_status"] = "CLEANUP_PENDING"
+        state["task_states"]["st-02"]["cleanup_status"] = "CLEANUP_PENDING"
+        self.scheduler.save_state_atomic(state)
+
+        evaluator = WorkspaceCleanupEvaluator(scheduler=self.scheduler)
+        evaluator.grant_operator_authorization("st-02")
+
+        cleaner = WorkspaceCleaner(scheduler=self.scheduler)
+        recovered = cleaner.recover_interrupted_cleanups(execute_pending=True)
+        self.assertIn("st-01", recovered)
+        self.assertIn("st-02", recovered)
+
+        state_after = self.scheduler.load_state()
+        self.assertEqual(state_after["task_states"]["st-01"]["cleanup_status"], "CLEANUP_COMPLETED")
+        self.assertEqual(state_after["task_states"]["st-02"]["cleanup_status"], "CLEANUP_COMPLETED")
+        self.assertFalse(wt2.exists())
+
+    def test_33_retire_worktree_branch_conservative_guards_and_unmerged_preservation(self):
+        """33. retire_worktree_branch retires via git branch -d only when removed+verified+merged and refuses unmerged commits."""
+        import subprocess
+        self._setup_fully_verified_subtask("st-01", "target1.txt")
+        evaluator = WorkspaceCleanupEvaluator(scheduler=self.scheduler)
+        evaluator.grant_operator_authorization("st-01")
+        cleaner = WorkspaceCleaner(scheduler=self.scheduler)
+        exp_branch = self.scheduler._get_expected_branch_name("st-01")
+
+        # Refused while worktree still exists
+        ok_pre, msg_pre = self.scheduler.retire_worktree_branch("st-01")
+        self.assertFalse(ok_pre)
+        self.assertIn("ERR_BRANCH_RETIREMENT_BLOCKED", msg_pre)
+
+        # Clean worktree WITHOUT retiring branch first, then add an unmerged commit on the branch
+        res_clean = cleaner.cleanup_workspace("st-01", retire_branch=False)
+        self.assertTrue(res_clean["success"])
+        orig_head = self.scheduler.get_coordinator_head()
+
+        # Create an extra unmerged commit on exp_branch via temporary detached checkout? Easier: update-ref after commit-tree
+        unmerged_sha = subprocess.run(
+            ["git", "commit-tree", f"{exp_branch}^{{tree}}", "-p", exp_branch, "-m", "Unmerged extra commit"],
+            cwd=self.repo_root,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        subprocess.run(
+            ["git", "update-ref", f"refs/heads/{exp_branch}", unmerged_sha],
+            cwd=self.repo_root,
+            capture_output=True,
+            check=True,
+        )
+
+        ok_unmerged, msg_unmerged = self.scheduler.retire_worktree_branch("st-01")
+        self.assertFalse(ok_unmerged)
+        self.assertIn("ERR_BRANCH_RETIREMENT_UNMERGED", msg_unmerged)
+        state_unmerged = self.scheduler.load_state()
+        self.assertEqual(state_unmerged["task_states"]["st-01"]["branch_retirement_status"], "RETAINED_NEEDS_REVIEW")
+        ref_check = subprocess.run(
+            ["git", "show-ref", "--verify", f"refs/heads/{exp_branch}"],
+            cwd=self.repo_root,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(ref_check.returncode, 0, "Unmerged branch MUST be preserved!")
+
+        # Reset branch ref back to integrated task_commit_sha and retire safely
+        task_sha = state_unmerged["task_states"]["st-01"]["task_commit_sha"]
+        subprocess.run(
+            ["git", "update-ref", f"refs/heads/{exp_branch}", task_sha],
+            cwd=self.repo_root,
+            capture_output=True,
+            check=True,
+        )
+        ok_ret, msg_ret = self.scheduler.retire_worktree_branch("st-01")
+        self.assertTrue(ok_ret, msg_ret)
+        self.assertEqual(self.scheduler.get_coordinator_head(), orig_head)
+
+        state_ret = self.scheduler.load_state()
+        self.assertEqual(state_ret["task_states"]["st-01"]["branch_retirement_status"], "BRANCH_RETIRED")
+        ref_gone = subprocess.run(
+            ["git", "show-ref", "--verify", f"refs/heads/{exp_branch}"],
+            cwd=self.repo_root,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(ref_gone.returncode, 0)
+
+        # Idempotent second call
+        ok_idem, _ = self.scheduler.retire_worktree_branch("st-01")
+        self.assertTrue(ok_idem)
+
+    def test_34_terminal_quarantine_and_clean_reclamation(self):
+        """34. Dirty/unmerged terminal worktrees are quarantined; clean empty cancelled/failed worktrees are reclaimed with branch retained."""
+        import subprocess
+
+        # Setup st-01 as FAILED with untracked/dirty work -> must quarantine
+        self.scheduler.setup_worktree("st-01", branch_slug=self.branch_slug)
+        wt1 = self.scheduler._resolve_worktree_path("st-01")
+        (wt1 / "recoverable_draft.txt").write_text("WIP work\n", encoding="utf-8")
+
+        # Setup st-02 as FAILED with unmerged commit -> must quarantine
+        self.scheduler.setup_worktree("st-02", branch_slug=self.branch_slug)
+        wt2 = self.scheduler._resolve_worktree_path("st-02")
+        (wt2 / "committed_wip.txt").write_text("Committed WIP\n", encoding="utf-8")
+        subprocess.run(["git", "add", "committed_wip.txt"], cwd=wt2, capture_output=True, check=True)
+        subprocess.run(["git", "commit", "-m", "Unmerged WIP"], cwd=wt2, capture_output=True, check=True)
+
+        # Setup st-03 as clean CANCELLED -> must reclaim worktree and retain branch
+        self.scheduler.setup_worktree("st-03", branch_slug=self.branch_slug)
+        wt3 = self.scheduler._resolve_worktree_path("st-03")
+
+        state = self.scheduler.load_state()
+        state["task_states"] = {
+            "st-01": {
+                "internal_state": "FAILED",
+                "worktree_path": str(wt1),
+                "worker_process_termination": {"containment_status": "CONTAINED", "pid": os.getpid()},
+            },
+            "st-02": {
+                "internal_state": "FAILED",
+                "worktree_path": str(wt2),
+                "worker_process_termination": {"containment_status": "CONTAINED", "pid": os.getpid()},
+            },
+            "st-03": {
+                "internal_state": "CANCELLED",
+                "worktree_path": str(wt3),
+                "worker_process_termination": {"containment_status": "CONTAINED", "pid": os.getpid()},
+            },
+        }
+        self.scheduler.save_state_atomic(state)
+
+        cleaner = WorkspaceCleaner(scheduler=self.scheduler)
+        r1 = cleaner.cleanup_or_quarantine_terminal_worktree("st-01", require_operator_auth=False, retire_branch=True)
+        r2 = cleaner.cleanup_or_quarantine_terminal_worktree("st-02", require_operator_auth=False, retire_branch=True)
+        r3 = cleaner.cleanup_or_quarantine_terminal_worktree("st-03", require_operator_auth=False, retire_branch=True)
+
+        self.assertFalse(r1["success"])
+        self.assertTrue(r1.get("quarantined"))
+        self.assertEqual(r1["cleanup_status"], "CLEANUP_NEEDS_REVIEW")
+        self.assertTrue((wt1 / "recoverable_draft.txt").exists())
+
+        self.assertFalse(r2["success"])
+        self.assertTrue(r2.get("quarantined"))
+        self.assertEqual(r2["cleanup_status"], "CLEANUP_NEEDS_REVIEW")
+        self.assertTrue(wt2.exists())
+
+        self.assertTrue(r3["success"], r3)
+        self.assertEqual(r3["cleanup_status"], "CLEANUP_COMPLETED")
+        self.assertEqual(r3["branch_retirement_status"], "RETAINED_NOT_INTEGRATED")
+        self.assertFalse(wt3.exists())
+        br3 = self.scheduler._get_expected_branch_name("st-03")
+        ref3 = subprocess.run(["git", "show-ref", "--verify", f"refs/heads/{br3}"], cwd=self.repo_root, capture_output=True)
+        self.assertEqual(ref3.returncode, 0, "Non-integrated branch MUST NOT be retired!")
+
 
 if __name__ == "__main__":
     unittest.main()

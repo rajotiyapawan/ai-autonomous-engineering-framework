@@ -379,6 +379,140 @@ print(f"Completed {task_id} in {cwd}")
         final_cfg = load_project_config(repo_dir, verify_docs=True)
         self.assertEqual(len(resolve_verification_commands(final_cfg)), 1)
 
+    def test_03_e2e_auto_cleanup_and_branch_retirement_enabled(self):
+        """
+        Full multi-wave generic Python E2E orchestration with automatic cleanup & branch retirement:
+        When cleanup_require_operator_auth=False (default auto_cleanup_on_completion=True,
+        retire_integrated_branches=True), run_orchestrated_plan automatically cleans both worktrees,
+        retires both verified branches via git branch -d, and writes final execution_report.{json,md}.
+        """
+        repo_dir = self.tmpdir / "python_calc_auto_cleanup_repo"
+        branch = "feature-calc-auto"
+        self._init_git_repo(repo_dir, branch=branch)
+        _copy_schemas(repo_dir)
+        _copy_project_templates(repo_dir)
+
+        (repo_dir / "src").mkdir(exist_ok=True)
+        (repo_dir / "tests").mkdir(exist_ok=True)
+        (repo_dir / "src" / "__init__.py").write_text("", encoding="utf-8")
+        (repo_dir / "tests" / "__init__.py").write_text("", encoding="utf-8")
+        (repo_dir / "tests" / "test_smoke.py").write_text(
+            "import unittest\n\nclass SmokeTest(unittest.TestCase):\n    def test_smoke(self):\n        self.assertEqual(1 + 1, 2)\n",
+            encoding="utf-8",
+        )
+
+        cfg_path = repo_dir / "ai" / "project" / "config.json"
+        cfg_data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        cfg_data["project"]["name"] = "generic-python-calc-auto"
+        cfg_data["project"]["default_branch"] = branch
+        cfg_data["project"]["primary_languages"] = ["python"]
+        cfg_data["project"]["build_system"] = "python-unittest"
+        cfg_data["paths"]["default_forbidden_paths"] = ["secrets/"]
+        cfg_data["verification"]["post_integration_commands"] = [
+            {
+                "name": "python-unittest",
+                "command": [sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests", "-v"],
+                "timeout_seconds": 120,
+            }
+        ]
+        cfg_data["verification"]["targeted_test_command_hint"] = f"{sys.executable} -B -m unittest <module>"
+        cfg_data["worktree"]["strategy"] = "sibling"
+        cfg_data["worktree"]["branch_prefix"] = "worktree"
+        cfg_data["worktree"]["max_workers"] = 2
+        cfg_data["worktree"]["cleanup_require_operator_auth"] = False
+        cfg_path.write_text(json.dumps(cfg_data, indent=2), encoding="utf-8")
+
+        _git(repo_dir, "add", ".")
+        _git(repo_dir, "commit", "-m", "Initial auto-cleanup repo baseline")
+
+        helper_dir = self.tmpdir / "worker_bin_auto"
+        helper_dir.mkdir(parents=True, exist_ok=True)
+        worker_script = helper_dir / "worker.py"
+        worker_script.write_text(
+            """import os
+import sys
+from pathlib import Path
+
+task_id = os.environ.get("SUBTASK_ID", "")
+wt_path = Path(os.environ["WORKTREE_PATH"]).resolve()
+cwd = Path.cwd().resolve()
+assert cwd == wt_path
+
+if task_id == "st-01":
+    (wt_path / "src" / "calc.py").write_text("def add(a: int, b: int) -> int:\\n    return a + b\\n", encoding="utf-8")
+elif task_id == "st-02":
+    (wt_path / "tests" / "test_calc.py").write_text(
+        "import unittest\\nfrom src.calc import add\\n\\nclass TestCalc(unittest.TestCase):\\n    def test_add(self):\\n        self.assertEqual(add(2, 3), 5)\\n",
+        encoding="utf-8",
+    )
+else:
+    sys.exit(2)
+""",
+            encoding="utf-8",
+        )
+
+        work_dir = repo_dir / "ai" / "work" / branch
+        work_dir.mkdir(parents=True, exist_ok=True)
+        plan_file = work_dir / "plan.md"
+        plan_file.write_text(
+            f"""# Implementation Plan
+
+## Proposed Changes
+
+### Subtask st-01 (Implement Calculator Core)
+- Category: Category A (Independent)
+- Depends On: None
+- Allowed Files: src/calc.py
+- Verification Commands:
+  - {sys.executable} -B -c "from src.calc import add; assert add(2, 3) == 5"
+
+### Subtask st-02 (Add Calculator Unit Tests)
+- Category: Category B (Dependent)
+- Depends On: st-01
+- Allowed Files: tests/test_calc.py
+- Verification Commands:
+  - {sys.executable} -B -m unittest tests.test_calc -v
+""",
+            encoding="utf-8",
+        )
+
+        token = secrets.token_hex(32)
+        adapter = SubprocessWorkerExecutionAdapter(worker_cmd=[sys.executable, str(worker_script)])
+        res = run_orchestrated_plan(
+            plan_file=plan_file,
+            branch_slug=branch,
+            repo_root=repo_dir,
+            user_secret=token,
+            run_id="run_e2e_auto_01",
+            max_workers=2,
+            max_waves=6,
+            interactive=True,
+            worker_adapter=adapter,
+        )
+
+        self.assertTrue(res.get("success"), res)
+        self.assertEqual(res.get("exit_code"), 0, res)
+        task_states = res["task_states"]
+
+        for st_id in ("st-01", "st-02"):
+            self.assertEqual(task_states[st_id]["internal_state"], "VERIFIED_INTEGRATED")
+            self.assertEqual(task_states[st_id]["cleanup_status"], "CLEANUP_COMPLETED")
+            self.assertEqual(task_states[st_id]["branch_retirement_status"], "BRANCH_RETIRED")
+            self.assertFalse(Path(task_states[st_id]["worktree_path"]).exists())
+
+        branches_out = _git(repo_dir, "branch", "--list").stdout
+        self.assertNotIn(f"worktree/{branch}/run_e2e_auto_01/st-01", branches_out)
+        self.assertNotIn(f"worktree/{branch}/run_e2e_auto_01/st-02", branches_out)
+        self.assertNotIn(f"worktree/{branch}/st-01", branches_out)
+        self.assertNotIn(f"worktree/{branch}/st-02", branches_out)
+
+        report_data = json.loads((work_dir / "execution_report.json").read_text(encoding="utf-8"))
+        self.assertEqual(report_data.get("final_verdict"), "PASS_OPERATIONAL_WORKFLOW")
+        reported_ids = {item["task_id"]: item for item in report_data["tasks_summary"]}
+        for st_id in ("st-01", "st-02"):
+            self.assertEqual(reported_ids[st_id]["cleanup_status"], "CLEANUP_COMPLETED")
+            self.assertEqual(reported_ids[st_id]["branch_retirement_status"], "BRANCH_RETIRED")
+
 
 if __name__ == "__main__":
     unittest.main()

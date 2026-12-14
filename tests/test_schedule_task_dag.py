@@ -43,6 +43,7 @@ from scripts.schedule_task_dag import (
     GradleLockManager,
     GovernanceContextResolver,
     InvalidStateTransitionError,
+    RecoveryError,
     StateLockError,
     RecoveryError,
     canonical_payload_bytes,
@@ -3227,7 +3228,7 @@ Verification Commands: echo st-02
 
             # Remove worktree directory before claiming completion
             wt_path = Path(task_info["worktree_path"])
-            run_governed_git_cmd(["git", "worktree", "remove", "--force", str(wt_path)], cwd=tmpdir, check=True, capture_output=True)
+            run_governed_git_cmd(["git", "worktree", "remove", str(wt_path)], cwd=tmpdir, check=True, capture_output=True)
 
             now = datetime.datetime.now(datetime.timezone.utc).isoformat()
             payload = {
@@ -3529,8 +3530,9 @@ class TestWorktreeCommitSubtask(TestSchedulerWorktreeGate):
             wt_path = Path(task_info["worktree_path"])
             (wt_path / "outline.md").write_text("# Outline\n", encoding="utf-8")
 
-            # Remove worktree registration in Git
-            run_governed_git_cmd(["git", "worktree", "remove", "--force", str(wt_path)], cwd=tmpdir, check=True, capture_output=True)
+            # Remove worktree registration in Git cleanly without --force
+            shutil.rmtree(wt_path)
+            run_governed_git_cmd(["git", "worktree", "prune"], cwd=tmpdir, check=True, capture_output=True)
 
             ok, msg = s.commit_worktree_subtask("st-01")
             self.assertFalse(ok)
@@ -6705,6 +6707,466 @@ File-scoped shared workspace
                     "from src.calc import add, sub; assert add(2, 3) == 5 and sub(5, 2) == 3",
                 ],
             )
+
+    def test_can_cleanup_worktree_has_no_unreachable_code_and_blocks_dirty_tracked_file(self):
+        """Phase 1 regression: TaskScheduler.can_cleanup_worktree has no unreachable statements after return and blocks dirty tracked edits."""
+        import ast
+        import inspect
+        import textwrap
+
+        src = textwrap.dedent(inspect.getsource(TaskScheduler.can_cleanup_worktree))
+        func_node = ast.parse(src).body[0]
+        self.assertIsInstance(func_node, ast.FunctionDef)
+        self.assertIsInstance(func_node.body[-1], ast.Return)
+        for stmt in func_node.body[:-1]:
+            self.assertNotIsInstance(stmt, ast.Return, "Unreachable code exists after return in can_cleanup_worktree")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            s = TaskScheduler(repo_root=tmpdir, branch_slug="test-branch")
+            s.get_coordinator_head = lambda: "coord_head"
+            (Path(tmpdir) / "tracked.txt").write_text("coord content\n", encoding="utf-8")
+            wt_dir = Path(tmpdir) / ".worktrees" / "st-01"
+            wt_dir.mkdir(parents=True, exist_ok=True)
+            state = {
+                "task_states": {
+                    "st-01": {
+                        "integration_status": "INTEGRATED",
+                        "verification_passed": True,
+                        "internal_state": "SUCCEEDED",
+                        "worker_process_termination": {"containment_status": "CONTAINED", "exit_code": 0},
+                        "task_commit_sha": "mock_task_sha",
+                    }
+                }
+            }
+            wt_norm = os.path.normpath(str(wt_dir.resolve())).replace("\\", "/")
+            wt_list_stdout = f"worktree {wt_norm}\nHEAD coord_head\nbranch refs/heads/worktree/test-branch/st-01\n\n"
+
+            def mock_cmd(cmd, **kwargs):
+                cmd_str = " ".join(cmd) if isinstance(cmd, (list, tuple)) else str(cmd)
+                if "worktree" in cmd_str and "list" in cmd_str:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=wt_list_stdout, stderr="")
+                if "merge-base" in cmd_str:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="coord_head\n", stderr="")
+                if "status" in cmd_str:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=" M tracked.txt\n", stderr="")
+                if "ls-files" in cmd_str:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with unittest.mock.patch("scripts.workspace_cleanup.run_governed_git_cmd", side_effect=mock_cmd), \
+                 unittest.mock.patch("scripts.schedule_task_dag.run_governed_git_cmd", side_effect=mock_cmd):
+                can_clean, reason = s.can_cleanup_worktree("st-01", state)
+                self.assertFalse(can_clean)
+                self.assertIn("Condition 8 Violation", reason)
+                self.assertIn("tracked.txt", reason)
+
+
+class TestPhase3RetentionAndCompaction(unittest.TestCase):
+    """Phase 3 regression tests for ledger compaction, tombstone bounds, and terminal run-state pruning."""
+
+    def _init_git_with_retention_config(self, repo_dir, retention_overrides=None):
+        repo_path = Path(repo_dir)
+        run_governed_git_cmd(["git", "init", "-b", "main"], cwd=repo_path, check=True)
+        run_governed_git_cmd(["git", "config", "user.name", "TestUser"], cwd=repo_path, check=True)
+        run_governed_git_cmd(["git", "config", "user.email", "test@example.com"], cwd=repo_path, check=True)
+        (repo_path / "README.md").write_text("# Sample\n", encoding="utf-8")
+        cfg_dir = repo_path / "ai" / "project"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        retention_cfg = {
+            "ledger_compaction_threshold_events": 500,
+            "max_snapshot_events": 100,
+            "max_build_tombstones": 200,
+            "max_run_state_files": 20,
+            "max_archived_bundles": 20,
+            "retention_max_age_days": 180,
+        }
+        if retention_overrides:
+            retention_cfg.update(retention_overrides)
+        cfg = {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "schema_version": "1.0.0",
+            "project": {
+                "name": "phase3-sample",
+                "default_branch": "main",
+                "primary_languages": ["python"],
+                "build_system": "python",
+            },
+            "paths": {
+                "production_paths": ["src/"],
+                "test_paths": ["tests/"],
+                "non_production_paths": ["ai/project/", "ai/work/", "README.md"],
+                "production_config_files": ["ai/project/config.json"],
+                "default_forbidden_paths": ["secrets/"],
+            },
+            "verification": {
+                "post_integration_commands": [
+                    {
+                        "name": "unit-tests",
+                        "command": [sys.executable, "-c", "import sys; sys.exit(0)"],
+                        "timeout_seconds": 60,
+                    }
+                ],
+                "build_serialization": {"enabled": True, "lock_name": "pytest_suite"},
+            },
+            "documentation": {
+                "required_paths": ["README.md"],
+                "optional_paths": [],
+                "testing_guide_path": None,
+            },
+            "cleanup": {
+                "ignored_build_paths": [".pytest_cache/", "build/"],
+                "ignored_file_extensions": [".log"],
+                "path_extension_allowlists": {},
+                "always_ignored_files": [".DS_Store"],
+                "retention": retention_cfg,
+            },
+            "worktree": {
+                "strategy": "nested",
+                "nested_dir": ".worktrees",
+                "branch_prefix": "worktree",
+                "max_workers": 2,
+            },
+        }
+        (cfg_dir / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+        run_governed_git_cmd(["git", "add", "."], cwd=repo_path, check=True)
+        run_governed_git_cmd(["git", "commit", "-m", "Initial commit"], cwd=repo_path, check=True)
+        return cfg
+
+    def test_event_ledger_compaction_and_post_compaction_replay(self):
+        """Compaction writes LEDGER_ANCHOR, bounds snapshot event_log/processed_event_ids, preserves active task events, and chains subsequent events."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            self._init_git_with_retention_config(
+                tmpdir,
+                retention_overrides={
+                    "ledger_compaction_threshold_events": 5,
+                    "max_snapshot_events": 3,
+                },
+            )
+            s = TaskScheduler(repo_root=tmpdir, branch_slug="compact-test", run_id="run_compact")
+            s.bootstrap_new_run()
+
+            # Ingest active event for st-active (seq 2) plus 3 events for st-other (seqs 3..5) to reach threshold 5
+            s.ingest_event({
+                "event_id": "evt_active_1",
+                "event_type": "RESERVE_DISPATCH",
+                "task_id": "st-active",
+                "attempt_id": "st-active-att-1",
+                "payload": {"dispatch_id": "dsp-active-1"},
+            })
+            for idx_e, ev_type in enumerate(("RESERVE_DISPATCH", "DISPATCH_ACK", "WORKER_START"), start=1):
+                s.ingest_event({
+                    "event_id": f"evt_other_{idx_e}",
+                    "event_type": ev_type,
+                    "task_id": "st-other",
+                    "attempt_id": "st-other-att-1",
+                    "payload": {"dispatch_id": "dsp-other-1"},
+                })
+
+            lines = [ln for ln in s.events_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(lines), 1)
+            anchor = json.loads(lines[0])
+            self.assertEqual(anchor["event_type"], "LEDGER_ANCHOR")
+            self.assertEqual(anchor["payload"]["watermark_event_seq"], 5)
+
+            post_state = s.load_state()
+            self.assertTrue(post_state.get("session_started"))
+            self.assertLessEqual(len(post_state["event_log"]), 3)
+            self.assertLessEqual(len(post_state["processed_event_ids"]), 3)
+            self.assertIn("st-active", [ev.get("task_id") for ev in post_state["event_log"]])
+            self.assertFalse(post_state.get("compaction_in_progress", False))
+
+            # Append another event AFTER compaction: must chain to anchor.watermark_event_hash
+            s.ingest_event({
+                "event_id": "evt_active_2",
+                "event_type": "DISPATCH_ACK",
+                "task_id": "st-active",
+                "attempt_id": "st-active-att-1",
+                "payload": {"dispatch_id": "dsp-active-1"},
+            })
+            after_lines = [ln for ln in s.events_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(after_lines), 2)
+            ev_after = json.loads(after_lines[-1])
+            self.assertEqual(ev_after["prev_event_hash"], anchor["payload"]["watermark_event_hash"])
+            replayed = s.load_state()
+            self.assertEqual(replayed["last_processed_event_seq"], 6)
+
+            # Idempotent bootstrap must not re-emit SCHEDULER_SESSION_STARTED even though initial event was trimmed
+            s.bootstrap_new_run()
+            after_boot_lines = [ln for ln in s.events_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(after_boot_lines), 2)
+
+    def test_interrupted_compaction_recovery_and_watermark_tamper_rejection(self):
+        """Recovery resumes interrupted 1st and 2nd+ compactions cleanly while genuine watermark mismatches still fail closed."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            self._init_git_with_retention_config(
+                tmpdir,
+                retention_overrides={
+                    "ledger_compaction_threshold_events": 100,
+                    "max_snapshot_events": 2,
+                },
+            )
+            s = TaskScheduler(repo_root=tmpdir, branch_slug="compact-rec", run_id="run_rec")
+            s.bootstrap_new_run()
+            for i in range(3):
+                s.ingest_event({
+                    "event_id": f"evt_rec1_{i}",
+                    "event_type": "RESERVE_DISPATCH",
+                    "task_id": f"st-{i}",
+                    "attempt_id": f"st-{i}-att-1",
+                    "payload": {"dispatch_id": f"dsp-{i}"},
+                })
+
+            # Simulate 1st compaction crash right after persisting compaction_in_progress=True (before ledger swap)
+            st1 = s.load_state()
+            raw_lines1 = [ln for ln in s.events_file.read_bytes().splitlines() if ln.strip()]
+            last_ev1 = json.loads(raw_lines1[-1].decode("utf-8"))
+            st1["compaction_in_progress"] = True
+            st1["previous_snapshot_watermark"] = dict(st1.get("snapshot_watermark") or {})
+            st1["snapshot_watermark"] = {
+                "last_event_seq": last_ev1["event_seq"],
+                "last_event_hash": hashlib.sha256(raw_lines1[-1]).hexdigest(),
+                "last_event_id": last_ev1["event_id"],
+            }
+            st1["state_checksum_sha256"] = s.compute_checksum(st1)
+            s.state_file.write_text(json.dumps(st1, indent=2), encoding="utf-8")
+
+            # load_state() must recover and finish writing the LEDGER_ANCHOR cleanly
+            recovered1 = s.load_state()
+            self.assertFalse(recovered1.get("compaction_in_progress", False))
+            post_lines1 = [ln for ln in s.events_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(post_lines1), 1)
+            self.assertEqual(json.loads(post_lines1[0])["event_type"], "LEDGER_ANCHOR")
+
+            # Simulate 2nd compaction crash (ledger starts with prior LEDGER_ANCHOR + 3 trailing events)
+            for i in range(3, 6):
+                s.ingest_event({
+                    "event_id": f"evt_rec2_{i}",
+                    "event_type": "RESERVE_DISPATCH",
+                    "task_id": f"st-{i}",
+                    "attempt_id": f"st-{i}-att-1",
+                    "payload": {"dispatch_id": f"dsp-{i}"},
+                })
+            st2 = s.load_state()
+            raw_lines2 = [ln for ln in s.events_file.read_bytes().splitlines() if ln.strip()]
+            last_ev2 = json.loads(raw_lines2[-1].decode("utf-8"))
+            st2["compaction_in_progress"] = True
+            st2["previous_snapshot_watermark"] = dict(st2.get("snapshot_watermark") or {})
+            st2["snapshot_watermark"] = {
+                "last_event_seq": last_ev2["event_seq"],
+                "last_event_hash": hashlib.sha256(raw_lines2[-1]).hexdigest(),
+                "last_event_id": last_ev2["event_id"],
+            }
+            st2["state_checksum_sha256"] = s.compute_checksum(st2)
+            s.state_file.write_text(json.dumps(st2, indent=2), encoding="utf-8")
+
+            recovered2 = s.load_state()
+            self.assertFalse(recovered2.get("compaction_in_progress", False))
+            self.assertEqual(recovered2["last_processed_event_seq"], last_ev2["event_seq"])
+
+            # Now tamper watermark hash WITHOUT compaction_in_progress -> MUST fail closed with ERR_WATERMARK_MISMATCH
+            tampered = s.load_state()
+            tampered["snapshot_watermark"]["last_event_hash"] = "0" * 64
+            tampered["state_checksum_sha256"] = s.compute_checksum(tampered)
+            s.state_file.write_text(json.dumps(tampered, indent=2), encoding="utf-8")
+            with self.assertRaises(RecoveryError) as ctx:
+                s.load_state()
+            self.assertIn("ERR_WATERMARK_MISMATCH", str(ctx.exception))
+
+    def test_build_lock_manager_finalized_tombstones_bounded_by_count_and_age(self):
+        """BuildLockManager bounds finalized_tombstones by max_build_tombstones and retention_max_age_days while preserving active_queue & queue_head_seq."""
+        from scripts.project_contract import RetentionConfig
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            git_dir = Path(tmpdir) / ".git"
+            git_dir.mkdir(parents=True, exist_ok=True)
+            mgr = BuildLockManager(
+                git_common_dir=git_dir,
+                retention_config=RetentionConfig(max_build_tombstones=2, retention_max_age_days=30),
+            )
+            now = datetime.datetime.now(datetime.timezone.utc)
+            q_data = {
+                "schema_version": "1.0.0",
+                "queue_head_seq": 5,
+                "next_sequence_num": 7,
+                "active_queue": [
+                    {"request_id": "req_5", "queue_seq": 5, "status": "EXECUTING", "fencing_token": "fence_5"},
+                    {"request_id": "req_6", "queue_seq": 6, "status": "PENDING", "fencing_token": "fence_6"},
+                ],
+                "finalized_tombstones": {
+                    "req_1_expired": {
+                        "request_id": "req_1_expired",
+                        "queue_seq": 1,
+                        "status": "COMPLETED",
+                        "finalized_timestamp_utc": (now - datetime.timedelta(days=45)).isoformat(),
+                    },
+                    "req_2_recent_oldest": {
+                        "request_id": "req_2_recent_oldest",
+                        "queue_seq": 2,
+                        "status": "COMPLETED",
+                        "finalized_timestamp_utc": (now - datetime.timedelta(days=10)).isoformat(),
+                    },
+                    "req_3_recent_mid": {
+                        "request_id": "req_3_recent_mid",
+                        "queue_seq": 3,
+                        "status": "COMPLETED",
+                        "finalized_timestamp_utc": (now - datetime.timedelta(days=5)).isoformat(),
+                    },
+                    "req_4_recent_newest": {
+                        "request_id": "req_4_recent_newest",
+                        "queue_seq": 4,
+                        "status": "COMPLETED",
+                        "finalized_timestamp_utc": (now - datetime.timedelta(days=1)).isoformat(),
+                    },
+                },
+            }
+
+            tomb = mgr._execute_cas_finalization(q_data, "req_5", 5, "fence_5", "COMPLETED", exit_code=0)
+            self.assertEqual(tomb["status"], "COMPLETED")
+            self.assertEqual(q_data["queue_head_seq"], 6)
+            self.assertEqual(len(q_data["active_queue"]), 1)
+            self.assertEqual(q_data["active_queue"][0]["request_id"], "req_6")
+
+            remaining = set(q_data["finalized_tombstones"].keys())
+            self.assertNotIn("req_1_expired", remaining)
+            self.assertEqual(len(remaining), 2)
+            self.assertEqual(remaining, {"req_4_recent_newest", "req_5"})
+
+    def test_prune_terminal_run_state_files_preserves_protected_and_prunes_old_excess(self):
+        """prune_terminal_run_state_files preserves active/locked/corrupt/blocked/uncleaned runs while pruning expired & excess terminal runs."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            self._init_git_with_retention_config(
+                tmpdir,
+                retention_overrides={
+                    "max_run_state_files": 2,
+                    "retention_max_age_days": 30,
+                },
+            )
+            s = TaskScheduler(repo_root=tmpdir, branch_slug="run-prune", run_id="run_current")
+            s.bootstrap_new_run()
+            now = datetime.datetime.now(datetime.timezone.utc)
+
+            def _write_run(rid, payload, create_sidecars=True):
+                p = s.work_dir / f"scheduler_run_{rid}.json"
+                if isinstance(payload, dict):
+                    payload = dict(payload)
+                    payload["state_checksum_sha256"] = s.compute_checksum(payload)
+                    p.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+                else:
+                    p.write_text(payload, encoding="utf-8")
+                if create_sidecars:
+                    Path(str(p) + ".bak").write_text("{}", encoding="utf-8")
+                    Path(str(p) + ".tmp").write_text("{}", encoding="utf-8")
+                    Path(str(p) + ".lock").write_text("", encoding="utf-8")
+                return p
+
+            def _terminal_payload(rid, days_ago, internal_state="SUCCEEDED", cleanup_status="CLEANUP_COMPLETED", extra_task=None):
+                ts = (now - datetime.timedelta(days=days_ago)).isoformat() if days_ago is not None else "invalid-ts"
+                task_info = {
+                    "internal_state": internal_state,
+                    "cleanup_status": cleanup_status,
+                    "cleanup_completed_utc": ts,
+                }
+                if extra_task:
+                    task_info.update(extra_task)
+                return {
+                    "$schema_version": "1.0.0",
+                    "run_id": rid,
+                    "scheduler_status": "COMPLETED",
+                    "last_updated_utc": ts,
+                    "task_states": {"st-01": task_info},
+                }
+
+            # Protected runs
+            p_locked = _write_run("run_locked", _terminal_payload("run_locked", 60))
+            p_corrupt = _write_run("run_corrupt", "{bad json", create_sidecars=False)
+            p_executing = _write_run(
+                "run_executing",
+                {
+                    "$schema_version": "1.0.0",
+                    "run_id": "run_executing",
+                    "scheduler_status": "EXECUTING",
+                    "last_updated_utc": (now - datetime.timedelta(days=60)).isoformat(),
+                    "task_states": {"st-01": {"internal_state": "RUNNING"}},
+                },
+                create_sidecars=False,
+            )
+            p_uncleaned_fail = _write_run(
+                "run_uncleaned_fail",
+                _terminal_payload("run_uncleaned_fail", 60, internal_state="FAILED", cleanup_status="CLEANUP_PENDING"),
+                create_sidecars=False,
+            )
+            p_review = _write_run(
+                "run_review",
+                _terminal_payload(
+                    "run_review",
+                    60,
+                    internal_state="SUCCEEDED",
+                    cleanup_status="CLEANUP_NEEDS_REVIEW",
+                    extra_task={"branch_retirement_status": "RETAINED_NEEDS_REVIEW"},
+                ),
+                create_sidecars=False,
+            )
+            p_unknown_term = _write_run(
+                "run_unknown_term",
+                _terminal_payload("run_unknown_term", 60, internal_state="UNKNOWN_TERMINATION", cleanup_status="NOT_REQUIRED"),
+                create_sidecars=False,
+            )
+            p_bad_ts = _write_run(
+                "run_bad_ts",
+                _terminal_payload("run_bad_ts", None),
+                create_sidecars=False,
+            )
+
+            # Prunable runs: 1 expired (45d) + 3 recent (10d, 5d, 1d -> keep newest 2, prune 10d)
+            p_old = _write_run("run_old_45d", _terminal_payload("run_old_45d", 45))
+            p_rec_10 = _write_run("run_rec_10d", _terminal_payload("run_rec_10d", 10))
+            p_rec_5 = _write_run("run_rec_5d", _terminal_payload("run_rec_5d", 5))
+            p_rec_1 = _write_run("run_rec_1d", _terminal_payload("run_rec_1d", 1))
+
+            # Hold advisory lock on run_locked if supported
+            lock_fd = None
+            held_lock_path = Path(str(p_locked) + ".lock")
+            try:
+                import fcntl
+                lock_fd = os.open(str(held_lock_path), os.O_RDWR)
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except Exception:
+                lock_fd = None
+
+            try:
+                summary = s.prune_terminal_run_state_files()
+            finally:
+                if lock_fd is not None:
+                    try:
+                        import fcntl
+                        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                    except Exception:
+                        pass
+                    os.close(lock_fd)
+
+            self.assertTrue(s.state_file.exists())
+            if held_lock_path.exists() and os.name != "nt":
+                self.assertTrue(p_locked.exists())
+            self.assertTrue(p_corrupt.exists())
+            self.assertTrue(p_executing.exists())
+            self.assertTrue(p_uncleaned_fail.exists())
+            self.assertTrue(p_review.exists())
+            self.assertTrue(p_unknown_term.exists())
+            self.assertTrue(p_bad_ts.exists())
+
+            # Expired + oldest excess pruned along with their sidecars
+            self.assertFalse(p_old.exists())
+            self.assertFalse(Path(str(p_old) + ".bak").exists())
+            self.assertFalse(Path(str(p_old) + ".tmp").exists())
+            self.assertFalse(Path(str(p_old) + ".lock").exists())
+            self.assertFalse(p_rec_10.exists())
+
+            # Newest 2 recent runs retained
+            self.assertTrue(p_rec_5.exists())
+            self.assertTrue(p_rec_1.exists())
+            pruned_names = {r["file"] for r in summary["pruned_runs"]}
+            self.assertIn(p_old.name, pruned_names)
+            self.assertIn(p_rec_10.name, pruned_names)
 
 
 if __name__ == "__main__":

@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import shutil
+import tempfile
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -219,17 +220,43 @@ class WorkspaceCleanupEvaluator:
             if res_status.returncode != 0:
                 return False, f"Condition 5 Violation: Git status inspection failed: {res_status.stderr}"
             if res_status.stdout.strip():
-                status_lines = [line.strip() for line in res_status.stdout.splitlines() if line.strip()]
+                dirty_tracked = []
                 unpreserved = []
-                for sline in status_lines:
-                    parts = sline.split(maxsplit=1)
-                    if len(parts) == 2:
-                        rel_p = parts[1].strip().replace("\\", "/")
-                        if rel_p == ".gitignore":
-                            continue
-                        main_p = (self.scheduler.repo_root / rel_p).resolve()
-                        if not main_p.exists():
-                            unpreserved.append(rel_p)
+                for raw_line in res_status.stdout.splitlines():
+                    if not raw_line.strip():
+                        continue
+                    if len(raw_line) >= 4 and raw_line[2] == " ":
+                        xy = raw_line[:2]
+                        raw_path = raw_line[3:]
+                    else:
+                        parts = raw_line.strip().split(maxsplit=1)
+                        if len(parts) == 2:
+                            xy = parts[0]
+                            raw_path = parts[1]
+                        else:
+                            xy = "!!"
+                            raw_path = raw_line.strip()
+
+                    rel_p = raw_path.strip().replace("\\", "/")
+                    if rel_p.startswith('"') and rel_p.endswith('"') and len(rel_p) >= 2:
+                        rel_p = rel_p[1:-1]
+
+                    # Existing allowlist tests write an ephemeral untracked .gitignore
+                    # inside wt_dir to verify `git ls-files --ignored` behavior; tracked
+                    # modifications to .gitignore are still caught as dirty tracked changes.
+                    if xy == "??" and rel_p == ".gitignore":
+                        continue
+
+                    if xy == "??":
+                        unpreserved.append(rel_p)
+                    else:
+                        dirty_tracked.append(f"{xy.strip() or 'M'}:{rel_p}")
+
+                if dirty_tracked:
+                    return (
+                        False,
+                        f"Condition 8 Violation: Worktree contains uncommitted tracked or staged changes {dirty_tracked}",
+                    )
                 if unpreserved:
                     return False, f"Condition 5 Violation: Worktree contains unpreserved unique files {unpreserved}"
 
@@ -245,6 +272,8 @@ class WorkspaceCleanupEvaluator:
             if res_ignored.stdout.strip():
                 for line in res_ignored.stdout.splitlines():
                     ignored_p = line.strip().replace("\\", "/")
+                    if ignored_p.startswith('"') and ignored_p.endswith('"') and len(ignored_p) >= 2:
+                        ignored_p = ignored_p[1:-1]
                     if ignored_p and not self._is_path_allowlisted_ignored(ignored_p):
                         return False, f"Condition 8 Violation: Worktree contains non-allowlisted ignored file '{ignored_p}'"
         except Exception as e:
@@ -345,9 +374,43 @@ class WorkspaceCleanupEvaluator:
         return True, "All 9 Cleanup Eligibility Predicate conditions satisfied"
 
 
+def _is_pid_alive(pid: Any) -> Optional[bool]:
+    """
+    Returns True if pid is alive, False if confirmed dead, or None if unknown/invalid.
+    """
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return None
+    if os.name == "nt":
+        try:
+            import ctypes
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            STILL_ACTIVE = 259
+            handle = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+            if not handle:
+                return False
+            try:
+                exit_code = ctypes.c_ulong()
+                if ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return exit_code.value == STILL_ACTIVE
+                return True
+            finally:
+                ctypes.windll.kernel32.CloseHandle(handle)
+        except Exception:
+            return None
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return None
+
+
 class WorkspaceCleaner:
     """
-    Executes safe worktree removal and manages explicit cleanup_status lifecycle.
+    Executes safe worktree removal, terminal quarantine/reclamation, and manages explicit cleanup_status lifecycle.
     """
 
     def __init__(
@@ -358,78 +421,270 @@ class WorkspaceCleaner:
     ):
         self.scheduler = scheduler
         self.evaluator = WorkspaceCleanupEvaluator(scheduler, config=config)
+        self.config = self.evaluator.config
         self.fake_fail_removal = fake_fail_removal
 
-    def recover_interrupted_cleanups(self) -> List[str]:
+    def _effective_require_auth(self, require_operator_auth: Optional[bool]) -> bool:
+        if require_operator_auth is not None:
+            return bool(require_operator_auth)
+        if self.config is not None:
+            return bool(self.config.worktree.cleanup_require_operator_auth)
+        return True
+
+    def _effective_retire_branches(self, retire_branch: Optional[bool]) -> bool:
+        if retire_branch is not None:
+            return bool(retire_branch)
+        if self.config is not None:
+            return bool(self.config.worktree.retire_integrated_branches)
+        return False
+
+    def _resolve_task_worktree_dir(self, task_id: str, t_info: Dict[str, Any]) -> Path:
+        raw_wt = t_info.get("worktree_path")
+        if raw_wt:
+            return Path(raw_wt).resolve()
+        return self.scheduler._resolve_worktree_path(task_id)
+
+    def recover_interrupted_cleanups(self, execute_pending: bool = False) -> List[str]:
         """
-        Reconciles tasks in CLEANUP_IN_PROGRESS state following process restarts.
+        Reconciles tasks in CLEANUP_IN_PROGRESS and stale CLEANUP_PENDING states following process restarts.
+        When execute_pending=True, also attempts safe cleanup/quarantine for remaining eligible CLEANUP_PENDING tasks
+        without overriding missing operator authorization.
         """
+        pending_to_execute: List[str] = []
+        recovered: List[str] = []
+
         self.scheduler.acquire_lock()
         try:
             state = self.scheduler.load_state()
             t_states = state.get("task_states", {})
-            recovered = []
+            state_modified = False
 
-            registered_wts = {}
+            registered_wts: Dict[str, Any] = {}
+            wts_inspected_ok = False
             try:
-                registered_wts = self.scheduler.parse_git_worktrees(self.scheduler.repo_root)
+                parsed = self.scheduler.parse_git_worktrees(self.scheduler.repo_root)
+                if parsed is not None:
+                    registered_wts = {
+                        os.path.normpath(k).replace("\\", "/"): v for k, v in parsed.items()
+                    }
+                    wts_inspected_ok = True
             except Exception:
-                pass
+                wts_inspected_ok = False
 
-            for tid, t_info in t_states.items():
-                if t_info.get("cleanup_status") == "CLEANUP_IN_PROGRESS":
-                    has_completed_event = any(
-                        evt.get("event_type") == "WORKSPACE_CLEANUP_COMPLETED" and evt.get("task_id") == tid
-                        for evt in state.get("event_log", [])
+            for tid, t_info in sorted(t_states.items(), key=lambda x: str(x[0])):
+                c_status = t_info.get("cleanup_status")
+                if c_status not in ("CLEANUP_IN_PROGRESS", "CLEANUP_PENDING"):
+                    continue
+
+                has_completed_event = any(
+                    evt.get("event_type") == "WORKSPACE_CLEANUP_COMPLETED" and evt.get("task_id") == tid
+                    for evt in state.get("event_log", [])
+                )
+
+                try:
+                    wt_dir = self._resolve_task_worktree_dir(tid, t_info)
+                    wt_norm = os.path.normpath(str(wt_dir)).replace("\\", "/")
+                except Exception:
+                    wt_dir = None
+                    wt_norm = ""
+
+                is_registered = False
+                if wts_inspected_ok:
+                    is_registered = (wt_norm in registered_wts) or any(
+                        w_info.get("branch", "").endswith(f"/{tid}")
+                        for w_info in registered_wts.values()
                     )
 
-                    is_registered = any(w_info.get("branch", "").endswith(f"/{tid}") for w_info in registered_wts.values())
-                    wt_dir = self.scheduler._resolve_worktree_path(tid)
-
-                    dir_empty_or_absent = True
-                    if wt_dir.exists():
-                        try:
-                            children = list(wt_dir.iterdir())
-                            if children:
-                                dir_empty_or_absent = False
-                        except Exception:
+                dir_empty_or_absent = True
+                if wt_dir is not None and wt_dir.exists():
+                    try:
+                        if list(wt_dir.iterdir()):
                             dir_empty_or_absent = False
+                    except Exception:
+                        dir_empty_or_absent = False
 
-                    if has_completed_event or (not is_registered and dir_empty_or_absent):
+                if c_status == "CLEANUP_IN_PROGRESS":
+                    if has_completed_event or (wts_inspected_ok and not is_registered and dir_empty_or_absent):
                         t_info["cleanup_status"] = "CLEANUP_COMPLETED"
-                    elif not is_registered and not dir_empty_or_absent:
+                        if not t_info.get("cleanup_completed_utc"):
+                            t_info["cleanup_completed_utc"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                    elif wts_inspected_ok and not is_registered and not dir_empty_or_absent:
                         t_info["cleanup_status"] = "CLEANUP_NEEDS_REVIEW"
-                        t_info["cleanup_error_summary"] = "ERR_CLEANUP_RECOVERY_NON_EMPTY: Unregistered worktree directory contains unexpected non-empty contents"
+                        t_info["cleanup_error_summary"] = (
+                            "ERR_CLEANUP_RECOVERY_NON_EMPTY: Unregistered worktree directory contains unexpected non-empty contents"
+                        )
                     else:
                         t_info["cleanup_status"] = "CLEANUP_PENDING"
                     recovered.append(tid)
+                    state_modified = True
+                elif c_status == "CLEANUP_PENDING":
+                    if has_completed_event or (
+                        wts_inspected_ok
+                        and not is_registered
+                        and dir_empty_or_absent
+                        and t_info.get("internal_state") in ("SUCCEEDED", "VERIFIED_INTEGRATED")
+                    ):
+                        t_info["cleanup_status"] = "CLEANUP_COMPLETED"
+                        if not t_info.get("cleanup_completed_utc"):
+                            t_info["cleanup_completed_utc"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                        recovered.append(tid)
+                        state_modified = True
+                    elif wts_inspected_ok and not is_registered and not dir_empty_or_absent:
+                        t_info["cleanup_status"] = "CLEANUP_NEEDS_REVIEW"
+                        t_info["cleanup_error_summary"] = (
+                            "ERR_CLEANUP_RECOVERY_NON_EMPTY: Unregistered worktree directory contains unexpected non-empty contents"
+                        )
+                        recovered.append(tid)
+                        state_modified = True
+                    elif execute_pending:
+                        pending_to_execute.append(tid)
 
-            if recovered:
+            if state_modified:
                 self.scheduler.save_state_atomic(state)
-            return recovered
         finally:
             self.scheduler.release_lock()
 
-    def cleanup_workspace(self, task_id: str, require_operator_auth: Optional[bool] = None) -> Dict[str, Any]:
+        if execute_pending and pending_to_execute:
+            retire_flag = self._effective_retire_branches(None)
+            for tid in pending_to_execute:
+                res = self.cleanup_or_quarantine_terminal_worktree(
+                    tid,
+                    require_operator_auth=None,
+                    retire_branch=retire_flag,
+                )
+                if not res.get("skipped_auth") and tid not in recovered:
+                    recovered.append(tid)
+
+        return recovered
+
+    def _mark_cleanup_report_failure(
+        self,
+        task_id: str,
+        attempt_id: str,
+        error: Exception,
+        is_post_cleanup: bool = False,
+    ) -> str:
         """
-        Executes safe 7-step crash-safe report generation and worktree removal sequence.
+        Records a pre- or post-cleanup report generation failure safely under scheduler lock
+        so tasks never remain stranded in CLEANUP_IN_PROGRESS.
+        """
+        prefix = "ERR_POST_CLEANUP_REPORT_FAILED" if is_post_cleanup else "ERR_CLEANUP_REPORT_FAILED"
+        err_msg = f"{prefix}: Execution report generation failed: {error}"
+        self.scheduler.acquire_lock()
+        try:
+            state = self.scheduler.load_state()
+            t_info = state.get("task_states", {}).get(task_id, {})
+            if is_post_cleanup:
+                t_info["post_cleanup_report_error"] = err_msg
+            else:
+                t_info["cleanup_status"] = "CLEANUP_NEEDS_REVIEW"
+                t_info["cleanup_error_summary"] = err_msg
+                fail_evt = {
+                    "domain": "ENGINEERING_PLATFORM_V2",
+                    "protocol_version": "v2.0.0",
+                    "event_type": "WORKSPACE_CLEANUP_FAILED",
+                    "run_id": state.get("run_id"),
+                    "task_id": task_id,
+                    "attempt_id": attempt_id,
+                    "payload": {
+                        "worktree_path": t_info.get("worktree_path"),
+                        "attempt_id": attempt_id,
+                        "error": err_msg,
+                    },
+                }
+                self.scheduler._append_event_to_ledger_sync(state, fail_evt)
+            self.scheduler.save_state_atomic(state)
+        finally:
+            self.scheduler.release_lock()
+        return err_msg
+
+    def _quarantine_non_integrated_worktree(
+        self,
+        task_id: str,
+        reason: str,
+        attempt_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Quarantines a terminal/review worktree with CLEANUP_NEEDS_REVIEW while preserving
+        both the worktree directory and branch ref on disk.
+        """
+        att_id = attempt_id or f"cln-att-{uuid.uuid4().hex[:12]}"
+        self.scheduler.acquire_lock()
+        try:
+            state = self.scheduler.load_state()
+            t_info = state.get("task_states", {}).get(task_id, {})
+            t_info["cleanup_status"] = "CLEANUP_NEEDS_REVIEW"
+            t_info["cleanup_error_summary"] = reason
+            if not t_info.get("branch_retirement_status"):
+                t_info["branch_retirement_status"] = "RETAINED_NEEDS_REVIEW"
+            fail_evt = {
+                "domain": "ENGINEERING_PLATFORM_V2",
+                "protocol_version": "v2.0.0",
+                "event_type": "WORKSPACE_CLEANUP_FAILED",
+                "run_id": state.get("run_id"),
+                "task_id": task_id,
+                "attempt_id": att_id,
+                "payload": {
+                    "worktree_path": t_info.get("worktree_path"),
+                    "attempt_id": att_id,
+                    "error": reason,
+                    "quarantined": True,
+                },
+            }
+            self.scheduler._append_event_to_ledger_sync(state, fail_evt)
+            self.scheduler.save_state_atomic(state)
+        finally:
+            self.scheduler.release_lock()
+
+        return {
+            "success": False,
+            "quarantined": True,
+            "task_id": task_id,
+            "cleanup_status": "CLEANUP_NEEDS_REVIEW",
+            "error": reason,
+        }
+
+    def cleanup_workspace(
+        self,
+        task_id: str,
+        require_operator_auth: Optional[bool] = None,
+        retire_branch: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Executes safe 7-step crash-safe report generation, worktree removal, and optional
+        conservative integrated-branch retirement sequence.
         Returns structured cleanup result dict.
         """
+        effective_require_auth = self._effective_require_auth(require_operator_auth)
+
         self.scheduler.acquire_lock()
         try:
             state = self.scheduler.load_state()
             t_info = state.get("task_states", {}).get(task_id, {})
 
             if t_info.get("cleanup_status") == "CLEANUP_COMPLETED":
-                return {
+                result_dict: Dict[str, Any] = {
                     "success": True,
                     "task_id": task_id,
                     "already_cleaned": True,
                     "cleanup_status": "CLEANUP_COMPLETED",
                 }
+                if retire_branch and t_info.get("branch_retirement_status") not in (
+                    "BRANCH_RETIRED",
+                    "RETAINED_NEEDS_REVIEW",
+                ):
+                    b_ok, b_msg = self.scheduler.retire_worktree_branch(
+                        task_id,
+                        require_post_integration_verification=True,
+                    )
+                    refreshed = self.scheduler.load_state().get("task_states", {}).get(task_id, {})
+                    result_dict["branch_retired"] = b_ok
+                    result_dict["branch_retirement_status"] = refreshed.get("branch_retirement_status")
+                    result_dict["branch_retirement_message"] = b_msg
+                return result_dict
 
             can_clean, reason = self.evaluator.can_cleanup_worktree(
-                task_id, state=state, require_operator_auth=require_operator_auth
+                task_id, state=state, require_operator_auth=effective_require_auth
             )
             if not can_clean:
                 t_info["cleanup_status"] = "CLEANUP_NEEDS_REVIEW"
@@ -460,15 +715,29 @@ class WorkspaceCleaner:
         finally:
             self.scheduler.release_lock()
 
-        # Step 1: Generate pre-cleanup execution reports
+        # Step 1: Generate pre-cleanup execution reports (never leave task stuck in CLEANUP_IN_PROGRESS on failure)
         reporter = ExecutionReporter(self.scheduler)
-        reporter.generate_and_persist_reports()
+        try:
+            reporter.generate_and_persist_reports()
+        except Exception as rep_err:
+            err_msg = self._mark_cleanup_report_failure(task_id, att_id, rep_err, is_post_cleanup=False)
+            return {
+                "success": False,
+                "task_id": task_id,
+                "cleanup_status": "CLEANUP_NEEDS_REVIEW",
+                "error": err_msg,
+            }
 
         # Step 4: Execute worktree removal
         if self.fake_fail_removal:
             ok, remove_msg = False, "Fake removal error"
         else:
             ok, remove_msg = self.scheduler.remove_worktree(task_id)
+
+        branch_retired: Optional[bool] = None
+        branch_ret_status: Optional[str] = None
+        branch_ret_msg: Optional[str] = None
+        report_warning: Optional[str] = None
 
         self.scheduler.acquire_lock()
         try:
@@ -478,6 +747,7 @@ class WorkspaceCleaner:
             if ok:
                 t_info["cleanup_status"] = "CLEANUP_COMPLETED"
                 t_info["cleanup_completed_utc"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                t_info.pop("cleanup_error_summary", None)
 
                 comp_evt = {
                     "domain": "ENGINEERING_PLATFORM_V2",
@@ -491,16 +761,15 @@ class WorkspaceCleaner:
                 self.scheduler._append_event_to_ledger_sync(state, comp_evt)
                 self.scheduler.save_state_atomic(state)
 
-                # Step 7: Update execution report with final outcome
-                reporter.generate_and_persist_reports()
-
-                return {
-                    "success": True,
-                    "task_id": task_id,
-                    "already_cleaned": False,
-                    "cleanup_status": "CLEANUP_COMPLETED",
-                    "message": remove_msg,
-                }
+                if retire_branch:
+                    b_ok, b_msg = self.scheduler.retire_worktree_branch(
+                        task_id,
+                        require_post_integration_verification=True,
+                    )
+                    branch_retired = b_ok
+                    branch_ret_msg = b_msg
+                    refreshed = self.scheduler.load_state().get("task_states", {}).get(task_id, {})
+                    branch_ret_status = refreshed.get("branch_retirement_status")
             else:
                 t_info["cleanup_status"] = "CLEANUP_NEEDS_REVIEW"
                 t_info["cleanup_error_summary"] = remove_msg
@@ -516,17 +785,437 @@ class WorkspaceCleaner:
                 }
                 self.scheduler._append_event_to_ledger_sync(state, fail_evt)
                 self.scheduler.save_state_atomic(state)
+        finally:
+            self.scheduler.release_lock()
 
-                reporter.generate_and_persist_reports()
+        # Step 7: Update execution report with final outcome without masking completed removal
+        try:
+            reporter.generate_and_persist_reports()
+        except Exception as post_rep_err:
+            report_warning = self._mark_cleanup_report_failure(
+                task_id, att_id, post_rep_err, is_post_cleanup=True
+            )
 
+        if ok:
+            res_payload: Dict[str, Any] = {
+                "success": True,
+                "task_id": task_id,
+                "already_cleaned": False,
+                "cleanup_status": "CLEANUP_COMPLETED",
+                "message": remove_msg,
+            }
+            if retire_branch:
+                res_payload["branch_retired"] = branch_retired
+                res_payload["branch_retirement_status"] = branch_ret_status
+                res_payload["branch_retirement_message"] = branch_ret_msg
+            if report_warning:
+                res_payload["report_update_warning"] = report_warning
+            return res_payload
+
+        fail_payload: Dict[str, Any] = {
+            "success": False,
+            "task_id": task_id,
+            "cleanup_status": "CLEANUP_NEEDS_REVIEW",
+            "error": remove_msg,
+        }
+        if report_warning:
+            fail_payload["report_update_warning"] = report_warning
+        return fail_payload
+
+    def cleanup_or_quarantine_terminal_worktree(
+        self,
+        task_id: str,
+        require_operator_auth: Optional[bool] = None,
+        retire_branch: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Safely handles terminal or NEEDS_REVIEW subtask worktrees:
+        - VERIFIED_INTEGRATED / SUCCEEDED -> delegates to cleanup_workspace(..., retire_branch=retire_branch)
+          (respecting operator auth without overriding CLEANUP_PENDING when unauthorized).
+        - FAILED / CANCELLED / BLOCKED / UNKNOWN_TERMINATION / NEEDS_REVIEW:
+          - If no worktree exists on disk or in Git registration -> marks NOT_REQUIRED.
+          - If dirty, untracked, non-allowlisted ignored, unmerged commits ahead of coordinator HEAD,
+            uncontained/uncertain process, registration mismatch, or NEEDS_REVIEW -> quarantines as
+            CLEANUP_NEEDS_REVIEW and preserves worktree and branch.
+          - Only if clean, contained, properly registered, and zero unmerged commits -> removes
+            worktree safely and retains branch (RETAINED_NOT_INTEGRATED).
+        """
+        effective_require_auth = self._effective_require_auth(require_operator_auth)
+
+        self.scheduler.acquire_lock()
+        try:
+            state = self.scheduler.load_state()
+            t_info = state.get("task_states", {}).get(task_id)
+            if not t_info:
                 return {
                     "success": False,
                     "task_id": task_id,
                     "cleanup_status": "CLEANUP_NEEDS_REVIEW",
-                    "error": remove_msg,
+                    "error": f"ERR_TASK_NOT_FOUND: Subtask '{task_id}' not found in scheduler state",
                 }
+
+            curr_internal = t_info.get("internal_state")
+            curr_cleanup = t_info.get("cleanup_status")
+
+            if curr_cleanup == "CLEANUP_COMPLETED":
+                res_done: Dict[str, Any] = {
+                    "success": True,
+                    "task_id": task_id,
+                    "already_cleaned": True,
+                    "cleanup_status": "CLEANUP_COMPLETED",
+                }
+                if retire_branch and curr_internal == "VERIFIED_INTEGRATED" and t_info.get("branch_retirement_status") not in (
+                    "BRANCH_RETIRED",
+                    "RETAINED_NEEDS_REVIEW",
+                ):
+                    b_ok, b_msg = self.scheduler.retire_worktree_branch(
+                        task_id,
+                        require_post_integration_verification=True,
+                    )
+                    res_done["branch_retired"] = b_ok
+                    res_done["branch_retirement_message"] = b_msg
+                return res_done
+
+            if effective_require_auth:
+                op_auth = t_info.get("operator_cleanup_authorization")
+                if not isinstance(op_auth, dict) or op_auth.get("status") != "AUTHORIZED":
+                    return {
+                        "success": False,
+                        "skipped_auth": True,
+                        "task_id": task_id,
+                        "cleanup_status": curr_cleanup,
+                        "error": f"ERR_CLEANUP_UNAUTHORIZED: Operator cleanup authorization missing or not granted for '{task_id}'",
+                    }
+
+            is_success_terminal = curr_internal in ("VERIFIED_INTEGRATED", "SUCCEEDED")
         finally:
             self.scheduler.release_lock()
+
+        if is_success_terminal:
+            return self.cleanup_workspace(
+                task_id,
+                require_operator_auth=effective_require_auth,
+                retire_branch=retire_branch,
+            )
+
+        # Non-integrated terminal / review path
+        att_id = f"cln-att-{uuid.uuid4().hex[:12]}"
+        self.scheduler.acquire_lock()
+        try:
+            state = self.scheduler.load_state()
+            t_info = state.get("task_states", {}).get(task_id, {})
+            curr_internal = t_info.get("internal_state")
+            curr_cleanup = t_info.get("cleanup_status")
+
+            if curr_internal not in ("FAILED", "CANCELLED", "BLOCKED", "UNKNOWN_TERMINATION", "NEEDS_REVIEW"):
+                return {
+                    "success": False,
+                    "skipped_non_terminal": True,
+                    "task_id": task_id,
+                    "cleanup_status": curr_cleanup,
+                    "error": f"ERR_WORKTREE_NON_TERMINAL: Subtask '{task_id}' state '{curr_internal}' is not terminal",
+                }
+
+            try:
+                wt_dir = self._resolve_task_worktree_dir(task_id, t_info)
+            except Exception as res_err:
+                return self._quarantine_non_integrated_worktree(
+                    task_id,
+                    f"ERR_WORKTREE_QUARANTINED_RESOLUTION_FAILED: {res_err}",
+                    attempt_id=att_id,
+                )
+
+            try:
+                parent_root = self.scheduler.repo_root.parent.resolve()
+                if os.path.commonpath([str(parent_root), str(wt_dir.resolve())]) != str(parent_root):
+                    return self._quarantine_non_integrated_worktree(
+                        task_id,
+                        "ERR_WORKTREE_PATH_ESCAPES_REPO: Worktree path escapes parent directory",
+                        attempt_id=att_id,
+                    )
+            except Exception:
+                return self._quarantine_non_integrated_worktree(
+                    task_id,
+                    "ERR_WORKTREE_PATH_ESCAPES_REPO: Worktree path validation failed",
+                    attempt_id=att_id,
+                )
+
+            try:
+                worktrees = self.scheduler.parse_git_worktrees(self.scheduler.repo_root)
+            except Exception as wt_err:
+                return self._quarantine_non_integrated_worktree(
+                    task_id,
+                    f"ERR_WORKTREE_QUARANTINED_INSPECTION_FAILED: Git worktree inspection failed: {wt_err}",
+                    attempt_id=att_id,
+                )
+
+            if worktrees is None:
+                return self._quarantine_non_integrated_worktree(
+                    task_id,
+                    "ERR_WORKTREE_QUARANTINED_INSPECTION_FAILED: Git worktree registration map is None",
+                    attempt_id=att_id,
+                )
+
+            wt_path_str = os.path.normpath(str(wt_dir)).replace("\\", "/")
+            norm_wts = {os.path.normpath(k).replace("\\", "/"): v for k, v in worktrees.items()}
+            is_registered = wt_path_str in norm_wts
+            dir_exists = wt_dir.exists()
+
+            if not is_registered and not dir_exists:
+                if curr_cleanup in (None, "", "CLEANUP_PENDING", "NOT_REQUIRED"):
+                    t_info["cleanup_status"] = "NOT_REQUIRED"
+                    t_info["branch_retirement_status"] = (
+                        t_info.get("branch_retirement_status") or "RETAINED_NOT_INTEGRATED"
+                    )
+                    self.scheduler.save_state_atomic(state)
+                return {
+                    "success": True,
+                    "task_id": task_id,
+                    "not_required": True,
+                    "cleanup_status": t_info.get("cleanup_status"),
+                }
+
+            # Quarantine checks for existing/registered non-integrated worktrees
+            if (
+                curr_internal == "NEEDS_REVIEW"
+                or t_info.get("integration_status") == "NEEDS_REVIEW"
+                or t_info.get("post_integration_verification_status")
+                in ("VERIFICATION_FAILED", "VERIFICATION_TIMEOUT", "VERIFICATION_ERROR", "VERIFICATION_IN_PROGRESS")
+            ):
+                return self._quarantine_non_integrated_worktree(
+                    task_id,
+                    "ERR_WORKTREE_QUARANTINED_NEEDS_REVIEW: Subtask requires operator review; worktree and branch preserved",
+                    attempt_id=att_id,
+                )
+
+            if is_registered != dir_exists:
+                return self._quarantine_non_integrated_worktree(
+                    task_id,
+                    f"ERR_WORKTREE_QUARANTINED_REGISTRATION_MISMATCH: registered={is_registered}, exists={dir_exists}",
+                    attempt_id=att_id,
+                )
+
+            try:
+                exp_branch = self.scheduler._get_expected_branch_name(task_id)
+            except Exception as br_err:
+                return self._quarantine_non_integrated_worktree(
+                    task_id,
+                    f"ERR_WORKTREE_QUARANTINED_BRANCH_INVALID: {br_err}",
+                    attempt_id=att_id,
+                )
+
+            act_branch = norm_wts[wt_path_str].get("branch", "")
+            if act_branch not in (exp_branch, f"refs/heads/{exp_branch}"):
+                return self._quarantine_non_integrated_worktree(
+                    task_id,
+                    f"ERR_WORKTREE_QUARANTINED_BRANCH_MISMATCH: expected '{exp_branch}', got '{act_branch}'",
+                    attempt_id=att_id,
+                )
+
+            proc_term = t_info.get("worker_process_termination")
+            if isinstance(proc_term, dict):
+                c_stat = proc_term.get("containment_status")
+                if c_stat in ("UNCONTAINED", "UNCERTAIN"):
+                    return self._quarantine_non_integrated_worktree(
+                        task_id,
+                        f"ERR_WORKTREE_QUARANTINED_UNCONTAINED_PROCESS: containment_status='{c_stat}'",
+                        attempt_id=att_id,
+                    )
+                w_pid = proc_term.get("worker_subprocess_pid")
+                if w_pid is not None and _is_pid_alive(w_pid) is not False:
+                    return self._quarantine_non_integrated_worktree(
+                        task_id,
+                        f"ERR_WORKTREE_QUARANTINED_PROCESS_ALIVE: worker pid {w_pid} still alive or uncertain",
+                        attempt_id=att_id,
+                    )
+            elif curr_internal == "UNKNOWN_TERMINATION":
+                return self._quarantine_non_integrated_worktree(
+                    task_id,
+                    "ERR_WORKTREE_QUARANTINED_UNCERTAIN_PROCESS: Missing worker termination evidence for UNKNOWN_TERMINATION",
+                    attempt_id=att_id,
+                )
+
+            # Strict cleanliness check (ANY tracked/staged/untracked file quarantines worktree)
+            try:
+                res_status = run_governed_git_cmd(
+                    ["git", "status", "--porcelain=v1", "--untracked-files=all"],
+                    cwd=wt_dir,
+                    capture_output=True,
+                    text=True,
+                )
+                if res_status.returncode != 0 or res_status.stdout.strip():
+                    return self._quarantine_non_integrated_worktree(
+                        task_id,
+                        f"ERR_WORKTREE_QUARANTINED_DIRTY: Worktree has uncommitted or untracked files preserved for review",
+                        attempt_id=att_id,
+                    )
+
+                res_ignored = run_governed_git_cmd(
+                    ["git", "ls-files", "--others", "--ignored", "--exclude-standard"],
+                    cwd=wt_dir,
+                    capture_output=True,
+                    text=True,
+                )
+                if res_ignored.returncode != 0:
+                    return self._quarantine_non_integrated_worktree(
+                        task_id,
+                        f"ERR_WORKTREE_QUARANTINED_IGNORED_CHECK_FAILED: {res_ignored.stderr}",
+                        attempt_id=att_id,
+                    )
+                if res_ignored.stdout.strip():
+                    for line in res_ignored.stdout.splitlines():
+                        ignored_p = line.strip().replace("\\", "/")
+                        if ignored_p.startswith('"') and ignored_p.endswith('"') and len(ignored_p) >= 2:
+                            ignored_p = ignored_p[1:-1]
+                        if ignored_p and not self.evaluator._is_path_allowlisted_ignored(ignored_p):
+                            return self._quarantine_non_integrated_worktree(
+                                task_id,
+                                f"ERR_WORKTREE_QUARANTINED_UNALLOWLISTED_IGNORED: Non-allowlisted ignored file '{ignored_p}' preserved",
+                                attempt_id=att_id,
+                            )
+            except Exception as st_err:
+                return self._quarantine_non_integrated_worktree(
+                    task_id,
+                    f"ERR_WORKTREE_QUARANTINED_STATUS_ERROR: {st_err}",
+                    attempt_id=att_id,
+                )
+
+            # Unmerged commits check
+            try:
+                coord_head = self.scheduler.get_coordinator_head().strip()
+                res_br_anc = run_governed_git_cmd(
+                    ["git", "merge-base", "--is-ancestor", f"refs/heads/{exp_branch}", coord_head],
+                    cwd=self.scheduler.repo_root,
+                    capture_output=True,
+                    text=True,
+                )
+                if res_br_anc.returncode != 0:
+                    return self._quarantine_non_integrated_worktree(
+                        task_id,
+                        f"ERR_WORKTREE_QUARANTINED_UNMERGED_COMMITS: Branch '{exp_branch}' contains unmerged commits; preserved",
+                        attempt_id=att_id,
+                    )
+                sha = t_info.get("task_commit_sha")
+                if sha and isinstance(sha, str) and len(sha.strip()) >= 7:
+                    res_sha_anc = run_governed_git_cmd(
+                        ["git", "merge-base", "--is-ancestor", sha.strip(), coord_head],
+                        cwd=self.scheduler.repo_root,
+                        capture_output=True,
+                        text=True,
+                    )
+                    if res_sha_anc.returncode != 0:
+                        return self._quarantine_non_integrated_worktree(
+                            task_id,
+                            f"ERR_WORKTREE_QUARANTINED_UNMERGED_COMMITS: Commit '{sha}' is not integrated into '{coord_head}'; preserved",
+                            attempt_id=att_id,
+                        )
+            except Exception as anc_err:
+                return self._quarantine_non_integrated_worktree(
+                    task_id,
+                    f"ERR_WORKTREE_QUARANTINED_ANCESTRY_ERROR: {anc_err}",
+                    attempt_id=att_id,
+                )
+
+            # Clean, contained, zero unmerged commits -> reclaim empty worktree safely (NEVER retire branch)
+            t_info["cleanup_status"] = "CLEANUP_IN_PROGRESS"
+            t_info["cleanup_attempt_id"] = att_id
+            start_evt = {
+                "domain": "ENGINEERING_PLATFORM_V2",
+                "protocol_version": "v2.0.0",
+                "event_type": "WORKSPACE_CLEANUP_START",
+                "run_id": state.get("run_id"),
+                "task_id": task_id,
+                "attempt_id": att_id,
+                "payload": {"worktree_path": t_info.get("worktree_path"), "attempt_id": att_id},
+            }
+            self.scheduler._append_event_to_ledger_sync(state, start_evt)
+            self.scheduler.save_state_atomic(state)
+        finally:
+            self.scheduler.release_lock()
+
+        reporter = ExecutionReporter(self.scheduler)
+        try:
+            reporter.generate_and_persist_reports()
+        except Exception as rep_err:
+            err_msg = self._mark_cleanup_report_failure(task_id, att_id, rep_err, is_post_cleanup=False)
+            return {
+                "success": False,
+                "task_id": task_id,
+                "cleanup_status": "CLEANUP_NEEDS_REVIEW",
+                "error": err_msg,
+            }
+
+        if self.fake_fail_removal:
+            ok, remove_msg = False, "Fake removal error"
+        else:
+            ok, remove_msg = self.scheduler.remove_worktree(task_id)
+
+        report_warning: Optional[str] = None
+        self.scheduler.acquire_lock()
+        try:
+            state = self.scheduler.load_state()
+            t_info = state.get("task_states", {}).get(task_id, {})
+            if ok:
+                t_info["cleanup_status"] = "CLEANUP_COMPLETED"
+                t_info["cleanup_completed_utc"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                t_info["branch_retirement_status"] = "RETAINED_NOT_INTEGRATED"
+                t_info.pop("cleanup_error_summary", None)
+                comp_evt = {
+                    "domain": "ENGINEERING_PLATFORM_V2",
+                    "protocol_version": "v2.0.0",
+                    "event_type": "WORKSPACE_CLEANUP_COMPLETED",
+                    "run_id": state.get("run_id"),
+                    "task_id": task_id,
+                    "attempt_id": att_id,
+                    "payload": {"worktree_path": t_info.get("worktree_path"), "attempt_id": att_id},
+                }
+                self.scheduler._append_event_to_ledger_sync(state, comp_evt)
+                self.scheduler.save_state_atomic(state)
+            else:
+                t_info["cleanup_status"] = "CLEANUP_NEEDS_REVIEW"
+                t_info["cleanup_error_summary"] = remove_msg
+                fail_evt = {
+                    "domain": "ENGINEERING_PLATFORM_V2",
+                    "protocol_version": "v2.0.0",
+                    "event_type": "WORKSPACE_CLEANUP_FAILED",
+                    "run_id": state.get("run_id"),
+                    "task_id": task_id,
+                    "attempt_id": att_id,
+                    "payload": {"worktree_path": t_info.get("worktree_path"), "attempt_id": att_id, "error": remove_msg},
+                }
+                self.scheduler._append_event_to_ledger_sync(state, fail_evt)
+                self.scheduler.save_state_atomic(state)
+        finally:
+            self.scheduler.release_lock()
+
+        try:
+            reporter.generate_and_persist_reports()
+        except Exception as post_rep_err:
+            report_warning = self._mark_cleanup_report_failure(
+                task_id, att_id, post_rep_err, is_post_cleanup=True
+            )
+
+        if ok:
+            out: Dict[str, Any] = {
+                "success": True,
+                "task_id": task_id,
+                "cleanup_status": "CLEANUP_COMPLETED",
+                "branch_retirement_status": "RETAINED_NOT_INTEGRATED",
+                "message": remove_msg,
+            }
+            if report_warning:
+                out["report_update_warning"] = report_warning
+            return out
+
+        out_fail: Dict[str, Any] = {
+            "success": False,
+            "task_id": task_id,
+            "cleanup_status": "CLEANUP_NEEDS_REVIEW",
+            "error": remove_msg,
+        }
+        if report_warning:
+            out_fail["report_update_warning"] = report_warning
+        return out_fail
 
 
 class ExecutionReporter:
@@ -536,6 +1225,32 @@ class ExecutionReporter:
 
     def __init__(self, scheduler: TaskScheduler):
         self.scheduler = scheduler
+
+    @staticmethod
+    def _atomic_write_text(target_path: Path, content: str) -> None:
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path: Optional[Path] = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=str(target_path.parent),
+                prefix=f".{target_path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp_f:
+                tmp_path = Path(tmp_f.name)
+                tmp_f.write(content)
+                tmp_f.flush()
+                os.fsync(tmp_f.fileno())
+            os.replace(str(tmp_path), str(target_path))
+        except Exception:
+            if tmp_path is not None and tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except Exception:
+                    pass
+            raise
 
     def generate_report_dict(self) -> Dict[str, Any]:
         state = self.scheduler.load_state()
@@ -547,14 +1262,19 @@ class ExecutionReporter:
             st_passed = t_info.get("post_integration_verification_status") == "VERIFIED_INTEGRATED"
             if not st_passed:
                 all_passed = False
-            tasks_summary.append({
+            task_entry: Dict[str, Any] = {
                 "task_id": tid,
                 "internal_state": t_info.get("internal_state"),
                 "task_commit_sha": t_info.get("task_commit_sha"),
                 "integration_status": t_info.get("integration_status"),
                 "post_integration_verification_status": t_info.get("post_integration_verification_status"),
                 "cleanup_status": t_info.get("cleanup_status"),
-            })
+            }
+            if t_info.get("branch_retirement_status") is not None:
+                task_entry["branch_retirement_status"] = t_info.get("branch_retirement_status")
+            if t_info.get("cleanup_error_summary") is not None:
+                task_entry["cleanup_error_summary"] = t_info.get("cleanup_error_summary")
+            tasks_summary.append(task_entry)
 
         verdict = "PASS_OPERATIONAL_WORKFLOW" if all_passed else "FAIL_OPERATIONAL_WORKFLOW"
 
@@ -583,18 +1303,19 @@ class ExecutionReporter:
 
     def generate_and_persist_reports(self) -> Tuple[Path, Path]:
         """
-        Generates and persists execution_report.json and execution_report.md into work_dir.
+        Generates and persists execution_report.json and execution_report.md atomically under lock.
         """
-        report_json_data = self.generate_report_dict()
-        tasks_summary = report_json_data.get("tasks_summary", [])
-        verdict = report_json_data.get("final_verdict")
+        self.scheduler.acquire_lock()
+        try:
+            self.scheduler.work_dir.mkdir(parents=True, exist_ok=True)
+            report_json_data = self.generate_report_dict()
+            tasks_summary = report_json_data.get("tasks_summary", [])
+            verdict = report_json_data.get("final_verdict")
 
-        json_path = self.scheduler.work_dir / "execution_report.json"
-        md_path = self.scheduler.work_dir / "execution_report.md"
+            json_path = self.scheduler.work_dir / "execution_report.json"
+            md_path = self.scheduler.work_dir / "execution_report.md"
 
-        json_path.write_text(json.dumps(report_json_data, indent=2), encoding="utf-8")
-
-        md_content = f"""# Consolidated Execution Report
+            md_content = f"""# Consolidated Execution Report
 
 **Run ID**: `{report_json_data['scheduler_identities']['run_id']}`
 **Execution Mode**: `PARALLEL`
@@ -602,12 +1323,19 @@ class ExecutionReporter:
 **Generated UTC**: `{datetime.datetime.now(datetime.timezone.utc).isoformat()}`
 
 ## Subtask Execution Summary
-| Subtask ID | Internal State | Commit SHA | Integration | Post-Verif | Cleanup |
-| :--- | :--- | :--- | :--- | :--- | :--- |
+| Subtask ID | Internal State | Commit SHA | Integration | Post-Verif | Cleanup | Branch |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 """
-        for t in tasks_summary:
-            md_content += f"| `{t['task_id']}` | `{t['internal_state']}` | `{str(t['task_commit_sha'])[:7]}` | `{t['integration_status']}` | `{t['post_integration_verification_status']}` | `{t['cleanup_status']}` |\n"
+            for t in tasks_summary:
+                branch_status = t.get("branch_retirement_status") or "-"
+                md_content += (
+                    f"| `{t['task_id']}` | `{t['internal_state']}` | `{str(t['task_commit_sha'])[:7]}` | "
+                    f"`{t['integration_status']}` | `{t['post_integration_verification_status']}` | "
+                    f"`{t['cleanup_status']}` | `{branch_status}` |\n"
+                )
 
-        md_path.write_text(md_content, encoding="utf-8")
-
-        return json_path, md_path
+            self._atomic_write_text(json_path, json.dumps(report_json_data, indent=2))
+            self._atomic_write_text(md_path, md_content)
+            return json_path, md_path
+        finally:
+            self.scheduler.release_lock()

@@ -36,13 +36,14 @@ The following limitations represent deliberate design boundaries and accepted ar
 - **Implication:** The approval tool cannot be executed in headless CI/CD environments or non-interactive subshells without a pseudo-terminal.
 - **Rationale:** This is an intentional security guardrail to prevent automated AI models from invoking `approve_plan.py` to self-authorize their own plans.
 
-### 2.4 Retained Task Branch Accumulation (RISK-03)
-- **Constraint:** When a worktree passes all 5 cleanup conditions and is removed, the associated Git branch (`worktree/<branch-slug>/<task-id>`) is retained in `.git/refs/heads/worktree/`.
-- **Implication:** Over long-running feature development with dozens of subtasks, local branch references will accumulate.
-- **Maintenance Procedure:** Once the main feature branch is merged into `main` and deleted, prune stale worktree branches:
-  ```bash
-  git branch --list "worktree/<branch-slug>/*" | xargs git branch -D
-  ```
+### 2.4 Retained Branch & Quarantined Worktree Review (RISK-03)
+- **Constraint:** Verified-integrated subtask branches (`<branch_prefix>/<branch-slug>/<task-id>`) are automatically retired via non-forced `git branch -d` after worktree removal when `worktree.retire_integrated_branches` is `true` (default). However, non-integrated terminal branches (`RETAINED_NOT_INTEGRATED`), branches with unmerged commits (`RETAINED_NEEDS_REVIEW`), and dirty/uncertain worktrees (`CLEANUP_NEEDS_REVIEW`) are intentionally preserved on disk for human triage.
+- **Implication:** Failed, cancelled, timed-out, or `NEEDS_REVIEW` subtasks preserve their worktrees and branches until an operator reviews or cleans them up.
+- **Maintenance Procedure:** Inspect preserved worktrees via `git worktree list` and `execution_report.md`; remove reviewed clean worktrees using non-forced `git worktree remove <worktree-path>` and retire fully merged branches via `git branch -d <branch>`. Never force-delete unreviewed work (`git worktree remove --force` or `git branch -D`) without first inspecting uncommitted/unmerged changes.
+
+### 2.5 Cross-Platform Runtime & Lock Nuances (RISK-05)
+- **Constraint:** File locking (`fcntl` on POSIX vs `msvcrt` on Windows) and kernel process-containment supervision (Linux cgroups v2 vs Windows Job Objects) depend on host OS interfaces.
+- **Implication:** Local execution on macOS validates POSIX locking and core logic while skipping Linux cgroup v2 and Windows Job Object containment tests; native Linux and Windows CI verification is required to validate OS-specific kernel containment and Windows `msvcrt`/path behavior.
 
 ---
 
@@ -61,9 +62,9 @@ The following limitations represent deliberate design boundaries and accepted ar
 ### 3.2 Coordinator Merge Conflict (`NEEDS_REVIEW`)
 - **Symptom:** `orchestrate_coordinator_integration()` returns `False` with `NEEDS_REVIEW`.
 - **Cause:** Changes committed on the task branch conflict textually with other changes committed to the coordinator branch in the interim.
-- **Safety Guarantee:** The framework aborts the merge (`git merge --abort`) and leaves the worktree directory `.worktrees/<task-id>` intact on disk.
+- **Safety Guarantee:** The framework aborts the merge (`git merge --abort`) and leaves the worktree directory intact on disk (`CLEANUP_NEEDS_REVIEW`).
 - **Recovery:**
-  1. Inspect the worktree directory: `cd .worktrees/<task-id>`.
+  1. Inspect the preserved worktree path from `git worktree list` or `execution_report.json`.
   2. Rebase or pull changes from the coordinator branch:
      ```bash
      git merge <feature-branch>
@@ -78,14 +79,18 @@ The following limitations represent deliberate design boundaries and accepted ar
   2. Enter token and type the confirmation challenge.
   3. Re-run the scheduler with the updated token.
 
-### 3.4 Worktree Collision (`ERR_WORKTREE_PATH_EXISTS`)
-- **Symptom:** Worktree provisioning fails because `.worktrees/<task-id>` already exists.
-- **Cause:** An earlier subtask failed or was terminated before cleanup.
-- **Recovery:**
-  1. Inspect `git worktree list`.
-  2. If the worktree is no longer needed:
-     ```bash
-     git worktree remove --force .worktrees/<task-id>
-     git branch -D worktree/<slug>/<task-id>
-     ```
-  3. Re-schedule the wave.
+### 3.4 Worktree Collision & Quarantined Cleanup (`ERR_WORKTREE_PATH_EXISTS` / `CLEANUP_NEEDS_REVIEW`)
+- **Symptom:** Worktree provisioning fails because the configured worktree path already exists, or a task finishes with `cleanup_status = "CLEANUP_NEEDS_REVIEW"`.
+- **Cause:** An earlier subtask failed, timed out, crashed, left untracked/dirty files, or failed cleanup reporting.
+- **Automatic Recovery:** Re-running `AutonomousOrchestrationEngine.run_orchestration_cycle()` automatically reconciles interrupted `CLEANUP_IN_PROGRESS` and eligible `CLEANUP_PENDING` tasks via `WorkspaceCleaner.recover_interrupted_cleanups()`, and cleans up or quarantines terminal worktrees according to `worktree.*` config.
+- **Manual Review Recovery:**
+  1. Inspect `git worktree list` and `git --no-pager status` inside the quarantined worktree directory.
+  2. Save or commit any recoverable changes if needed, then remove a clean worktree safely via non-forced `git worktree remove <worktree-path>`.
+  3. Re-schedule or re-run the plan.
+
+### 3.5 Interrupted Ledger Compaction & Artifact Retention
+- **Ledger Compaction (`LEDGER_ANCHOR`):** When `.scheduler_events.jsonl` reaches `cleanup.retention.ledger_compaction_threshold_events` (default `500`), compaction records `compaction_in_progress=True`, writes the `LEDGER_ANCHOR` + `snapshot_watermark`, and swaps the ledger atomically. On crash mid-compaction, `TaskScheduler.load_state()` automatically completes or reconciles recovery while preserving strict `ERR_WATERMARK_MISMATCH` tamper detection.
+- **Dry-Run Cleanup & Bounded Pruning:**
+  - `python3 -B scripts/manage_ai_artifacts.py cleanup --branch <slug> --dry-run` performs **strictly zero filesystem writes** (no archive bundles, `index.json` edits, or temporary files).
+  - `python3 -B scripts/manage_ai_artifacts.py prune --dry-run` (or `--execute`) bounds `ai/work/archive/` bundles per `max_archived_bundles` / `retention_max_age_days` while protecting active, unmerged, pinned, corrupt, or uncertain archives.
+  - `python3 -B scripts/validate_platform_state.py` surfaces `evaluate_artifact_retention_age()` retention advisories (`ARCHIVAL_REVIEW_ELIGIBLE`, `CLEANUP_REVIEW_ELIGIBLE`) without modifying any files.

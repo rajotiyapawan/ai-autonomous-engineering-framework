@@ -44,7 +44,159 @@ class AutonomousOrchestrationEngine:
         self.integration_runner = CoordinatorIntegrationRunner(scheduler=scheduler)
         self.verifier = verifier
         self.reporter = ExecutionReporter(scheduler=scheduler)
-        self.cleaner = WorkspaceCleaner(scheduler=scheduler)
+        self.cleaner = WorkspaceCleaner(
+            scheduler=scheduler,
+            config=getattr(scheduler, "project_config", None),
+        )
+
+    def _get_worktree_lifecycle_policy(self) -> Tuple[bool, bool, bool]:
+        """
+        Returns (auto_cleanup_on_completion, cleanup_require_operator_auth, retire_integrated_branches).
+        """
+        cfg = getattr(self.cleaner, "config", None) or getattr(self.scheduler, "project_config", None)
+        if cfg is None:
+            try:
+                cfg = load_project_config(self.scheduler.repo_root)
+            except ProjectContractError:
+                return False, True, False
+        return (
+            bool(cfg.worktree.auto_cleanup_on_completion),
+            bool(cfg.worktree.cleanup_require_operator_auth),
+            bool(cfg.worktree.retire_integrated_branches),
+        )
+
+    def _finalize_terminal_cleanup(self) -> Dict[str, Any]:
+        """
+        Deterministically cleans up or quarantines terminal/review subtask worktrees
+        and conservatively retires verified-integrated branches according to project config.
+        """
+        auto_cleanup, require_auth, retire_branches = self._get_worktree_lifecycle_policy()
+        summary: Dict[str, Any] = {
+            "auto_cleanup_enabled": auto_cleanup,
+            "require_operator_auth": require_auth,
+            "retire_integrated_branches": retire_branches,
+            "results": {},
+        }
+        if not auto_cleanup:
+            try:
+                summary["run_state_retention"] = self.scheduler.prune_terminal_run_state_files()
+            except Exception as ret_err:
+                logger.warning(f"Failed pruning terminal run-state files: {ret_err}")
+                summary["run_state_retention"] = {"errors": [str(ret_err)]}
+            return summary
+
+        self.scheduler.acquire_lock()
+        try:
+            state = self.scheduler.load_state()
+            task_entries = sorted(state.get("task_states", {}).items(), key=lambda x: str(x[0]))
+        finally:
+            self.scheduler.release_lock()
+
+        terminal_or_review_states = {
+            "VERIFIED_INTEGRATED",
+            "SUCCEEDED",
+            "FAILED",
+            "CANCELLED",
+            "BLOCKED",
+            "UNKNOWN_TERMINATION",
+            "NEEDS_REVIEW",
+        }
+
+        for tid, t_info in task_entries:
+            internal_st = t_info.get("internal_state")
+            if internal_st not in terminal_or_review_states:
+                continue
+
+            c_status = t_info.get("cleanup_status")
+            b_status = t_info.get("branch_retirement_status")
+            needs_branch_retirement_only = (
+                c_status == "CLEANUP_COMPLETED"
+                and retire_branches
+                and internal_st == "VERIFIED_INTEGRATED"
+                and b_status not in ("BRANCH_RETIRED", "RETAINED_NEEDS_REVIEW")
+            )
+            if c_status == "CLEANUP_COMPLETED" and not needs_branch_retirement_only:
+                continue
+
+            try:
+                res = self.cleaner.cleanup_or_quarantine_terminal_worktree(
+                    tid,
+                    require_operator_auth=require_auth,
+                    retire_branch=retire_branches,
+                )
+                summary["results"][tid] = res
+            except Exception as ce:
+                err_msg = f"ERR_WORKTREE_CLEANUP_EXCEPTION: {ce}"
+                logger.error(f"Exception during terminal cleanup for '{tid}': {ce}")
+                persisted_status = "CLEANUP_NEEDS_REVIEW"
+                try:
+                    self.scheduler.acquire_lock()
+                    try:
+                        st_doc = self.scheduler.load_state()
+                        t_entry = st_doc.get("task_states", {}).get(tid)
+                        if isinstance(t_entry, dict):
+                            if t_entry.get("cleanup_status") != "CLEANUP_COMPLETED":
+                                t_entry["cleanup_status"] = "CLEANUP_NEEDS_REVIEW"
+                            else:
+                                persisted_status = "CLEANUP_COMPLETED"
+                            t_entry["cleanup_error_summary"] = err_msg
+                            self.scheduler.save_state_atomic(st_doc)
+                    finally:
+                        self.scheduler.release_lock()
+                except Exception as state_err:
+                    logger.error(f"Failed persisting cleanup exception state for '{tid}': {state_err}")
+                summary["results"][tid] = {
+                    "success": False,
+                    "task_id": tid,
+                    "cleanup_status": persisted_status,
+                    "error": err_msg,
+                }
+
+        try:
+            summary["run_state_retention"] = self.scheduler.prune_terminal_run_state_files()
+        except Exception as ret_err:
+            logger.warning(f"Failed pruning terminal run-state files: {ret_err}")
+            summary["run_state_retention"] = {"errors": [str(ret_err)]}
+
+        return summary
+
+    def _recover_and_finalize_after_exception(self, auto_cleanup: bool) -> None:
+        """
+        Best-effort recovery, terminal worktree cleanup/quarantine, and final report
+        persistence after an unexpected mid-wave exception. Logs secondary cleanup or
+        reporting failures explicitly without masking the original orchestration exception.
+        """
+        try:
+            self.scheduler.acquire_lock()
+            try:
+                for step_name, step_fn in (
+                    ("recover_interrupted_subtasks", self.worker_runner.recover_interrupted_subtasks),
+                    ("recover_interrupted_integrations", self.integration_runner.recover_interrupted_integrations),
+                    ("recover_interrupted_verifications", self.integration_runner.recover_interrupted_verifications),
+                    ("recover_interrupted_cleanups", lambda: self.cleaner.recover_interrupted_cleanups(execute_pending=auto_cleanup)),
+                ):
+                    try:
+                        step_fn()
+                    except Exception as step_err:
+                        logger.error(f"Best-effort {step_name} failed after orchestration exception: {step_err}")
+            finally:
+                self.scheduler.release_lock()
+        except Exception as lock_err:
+            logger.error(f"Failed acquiring lock during exception recovery: {lock_err}")
+
+        try:
+            self._finalize_terminal_cleanup()
+        except Exception as cln_err:
+            logger.error(f"Best-effort terminal cleanup failed after orchestration exception: {cln_err}")
+
+        try:
+            self.scheduler.acquire_lock()
+            try:
+                self.reporter.generate_and_persist_reports()
+            finally:
+                self.scheduler.release_lock()
+        except Exception as rep_err:
+            logger.error(f"Best-effort report persistence failed after orchestration exception: {rep_err}")
 
     def run_orchestration_cycle_with_interactive_approval(
         self,
@@ -106,27 +258,15 @@ class AutonomousOrchestrationEngine:
             except Exception as e:
                 raise RuntimeError(f"ERR_APPROVAL_REJECTED: {e}")
 
-        res = self.run_orchestration_cycle(max_waves=max_waves)
-        self.scheduler.acquire_lock()
-        try:
-            state = self.scheduler.load_state()
-            t_states = state.get("task_states", {})
-            for tid, t_info in t_states.items():
-                if t_info.get("internal_state") == "VERIFIED_INTEGRATED" and t_info.get("cleanup_status") not in ["CLEANUP_COMPLETED", "CLEANUP_IN_PROGRESS"]:
-                    can_clean, _ = self.cleaner.evaluator.can_cleanup_worktree(tid, state=state, require_operator_auth=True)
-                    if can_clean:
-                        self.cleaner.cleanup_workspace(tid)
-        except Exception as ce:
-            logger.warning(f"Exception during autonomous cleanup check: {ce}")
-        finally:
-            self.scheduler.release_lock()
-        return res
+        return self.run_orchestration_cycle(max_waves=max_waves)
 
     def run_orchestration_cycle(self, max_waves: int = 10) -> Dict[str, Any]:
         """
         Executes autonomous orchestration cycles up to max_waves or until termination.
         Returns execution outcome dictionary.
         """
+        auto_cleanup, _, _ = self._get_worktree_lifecycle_policy()
+
         # 0. Execute recovery for interrupted subtasks, integrations, verifications, and cleanups
         self.scheduler.acquire_lock()
         try:
@@ -134,7 +274,7 @@ class AutonomousOrchestrationEngine:
                 self.worker_runner.recover_interrupted_subtasks()
                 self.integration_runner.recover_interrupted_integrations()
                 self.integration_runner.recover_interrupted_verifications()
-                self.cleaner.recover_interrupted_cleanups()
+                self.cleaner.recover_interrupted_cleanups(execute_pending=auto_cleanup)
             except Exception as re:
                 logger.warning(f"Exception during orchestration recovery: {re}")
         finally:
@@ -142,76 +282,112 @@ class AutonomousOrchestrationEngine:
 
         waves_executed = 0
         all_processed_tasks = []
+        finalized_before_exit = False
 
-        for wave in range(max_waves):
-            waves_executed += 1
+        try:
+            for wave in range(max_waves):
+                waves_executed += 1
+                pipeline_terminal = False
 
-            self.scheduler.acquire_lock()
-            try:
-                # 1. Schedule next wave / poll ready queue
-                wave_state = self.scheduler.schedule_next_wave()
-                ready_queue = wave_state.get("ready_queue", [])
-                blocked_queue = wave_state.get("blocked_queue", [])
-                internal_states = wave_state.get("task_states", {})
+                self.scheduler.acquire_lock()
+                try:
+                    # 1. Schedule next wave / poll ready queue
+                    wave_state = self.scheduler.schedule_next_wave()
+                    ready_queue = wave_state.get("ready_queue", [])
+                    internal_states = wave_state.get("task_states", {})
 
-                # Check if pipeline is terminal (no ready tasks and no running/in-progress tasks)
-                active_tasks = [
-                    t_id for t_id, info in internal_states.items()
-                    if info.get("internal_state") in ["READY", "DISPATCHED", "IN_PROGRESS", "COMMITTED", "INTEGRATING", "INTEGRATED"]
-                ]
+                    # Check if pipeline is terminal (no ready tasks and no running/in-progress tasks)
+                    active_tasks = [
+                        t_id for t_id, info in internal_states.items()
+                        if info.get("internal_state") in ["READY", "DISPATCHED", "IN_PROGRESS", "COMMITTED", "INTEGRATING", "INTEGRATED"]
+                    ]
 
-                if not ready_queue and not active_tasks:
-                    self.reporter.generate_and_persist_reports()
+                    if not ready_queue and not active_tasks:
+                        pipeline_terminal = True
+                finally:
+                    self.scheduler.release_lock()
+
+                if pipeline_terminal:
+                    finalized_before_exit = True
+                    cleanup_summary = self._finalize_terminal_cleanup()
+                    self.scheduler.acquire_lock()
+                    try:
+                        self.reporter.generate_and_persist_reports()
+                        final_states = self.scheduler.load_state().get("task_states", {})
+                    finally:
+                        self.scheduler.release_lock()
                     return {
                         "success": True,
                         "waves_executed": waves_executed,
                         "terminal_status": "COMPLETED_OR_BLOCKED",
-                        "task_states": internal_states,
+                        "cleanup_summary": cleanup_summary,
+                        "task_states": final_states,
                     }
-            finally:
-                self.scheduler.release_lock()
 
-            # 2. Run worker execution cycle for ready queue (outside coarse main-thread lock)
-            worker_results = self.worker_runner.run_cycle()
-            for wr in worker_results:
-                if wr.get("task_id") not in all_processed_tasks:
-                    all_processed_tasks.append(wr.get("task_id"))
+                # 2. Run worker execution cycle for ready queue (outside coarse main-thread lock)
+                worker_results = self.worker_runner.run_cycle()
+                for wr in worker_results:
+                    if wr.get("task_id") not in all_processed_tasks:
+                        all_processed_tasks.append(wr.get("task_id"))
 
-            self.scheduler.acquire_lock()
-            try:
-                # 3. Run coordinator integration cycle
-                int_report = self.integration_runner.run_integration_cycle(verifier=self.verifier)
+                has_needs_review = False
+                int_report = None
+                self.scheduler.acquire_lock()
+                try:
+                    # 3. Run coordinator integration cycle
+                    int_report = self.integration_runner.run_integration_cycle(verifier=self.verifier)
 
-                # 4. Generate interim execution report
-                self.reporter.generate_and_persist_reports()
+                    # 4. Generate interim execution report
+                    self.reporter.generate_and_persist_reports()
 
-                # Check if coordinator HEAD drifted or verification failed / rejected
-                has_needs_review = len(int_report.candidates_rejected) > 0 or any(
-                    res.get("integration_status") == "NEEDS_REVIEW" or res.get("post_integration_verification_status") in ["VERIFICATION_FAILED", "VERIFICATION_TIMEOUT", "VERIFICATION_ERROR"] or res.get("success") is False
-                    for res in int_report.results.values()
-                )
-                if has_needs_review:
+                    # Check if coordinator HEAD drifted or verification failed / rejected
+                    has_needs_review = len(int_report.candidates_rejected) > 0 or any(
+                        res.get("integration_status") == "NEEDS_REVIEW" or res.get("post_integration_verification_status") in ["VERIFICATION_FAILED", "VERIFICATION_TIMEOUT", "VERIFICATION_ERROR"] or res.get("success") is False
+                        for res in int_report.results.values()
+                    )
+                finally:
+                    self.scheduler.release_lock()
+
+                if has_needs_review and int_report is not None:
+                    finalized_before_exit = True
+                    cleanup_summary = self._finalize_terminal_cleanup()
+                    self.scheduler.acquire_lock()
+                    try:
+                        self.reporter.generate_and_persist_reports()
+                        final_states = self.scheduler.load_state().get("task_states", {})
+                    finally:
+                        self.scheduler.release_lock()
                     return {
                         "success": False,
                         "waves_executed": waves_executed,
                         "terminal_status": "NEEDS_REVIEW",
                         "integration_report": int_report.to_dict(),
-                        "task_states": self.scheduler.load_state().get("task_states", {}),
+                        "cleanup_summary": cleanup_summary,
+                        "task_states": final_states,
                     }
-            finally:
-                self.scheduler.release_lock()
+        except Exception as exc:
+            if not finalized_before_exit:
+                logger.error(
+                    f"Unexpected exception during orchestration wave {waves_executed}; "
+                    f"running best-effort recovery, terminal cleanup, and report persistence: {exc}"
+                )
+                self._recover_and_finalize_after_exception(auto_cleanup=auto_cleanup)
+            raise
 
+        cleanup_summary = self._finalize_terminal_cleanup()
         self.scheduler.acquire_lock()
         try:
             self.reporter.generate_and_persist_reports()
-            return {
-                "success": True,
-                "waves_executed": waves_executed,
-                "terminal_status": "MAX_WAVES_REACHED",
-                "task_states": self.scheduler.load_state().get("task_states", {}),
-            }
+            final_states = self.scheduler.load_state().get("task_states", {})
         finally:
             self.scheduler.release_lock()
+        return {
+            "success": True,
+            "waves_executed": waves_executed,
+            "terminal_status": "MAX_WAVES_REACHED",
+            "cleanup_summary": cleanup_summary,
+            "task_states": final_states,
+        }
 
 
 def main(argv=None):

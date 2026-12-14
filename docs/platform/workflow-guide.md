@@ -220,16 +220,20 @@ The scheduler captures pre-merge HEAD, runs `git merge --no-ff`, verifies post-m
 
 ---
 
-### Step 10: Verify Integration & Cleanup Eligibility
+### Step 10: Verify Integration, Automatic Cleanup & Quarantine
 
-The scheduler evaluates the 5-Condition Cleanup Predicate:
-1. Integration status is `INTEGRATED` and commit is an ancestor of coordinator HEAD.
-2. Gates 1–4 passed.
-3. Zero `NEEDS_REVIEW` states.
-4. Worktree identity matches expected slug.
-5. All deliverables exist in the coordinator root with matching SHA-256 hashes.
+[`WorkspaceCleanupEvaluator`](../../scripts/workspace_cleanup.py) evaluates the **9-Condition Cleanup Predicate** before any integrated worktree is removed:
+1. Operator cleanup authorization (`cleanup_require_operator_auth`) and conclusive terminal state (`SUCCEEDED` / `VERIFIED_INTEGRATED`).
+2. Conclusive worker process termination containment (`CONTAINED`).
+3. `integration_status == "INTEGRATED"` with authoritative `task_commit_sha`.
+4. `post_integration_verification_status == "VERIFIED_INTEGRATED"` (when enforced).
+5. Gates 1–4 passed (`verification_passed == True`).
+6. Coordinator HEAD matches `coordinator_verified_head` and `task_commit_sha` ancestry holds.
+7. Worktree path and branch identity match `<branch_prefix>/<branch-slug>/<task-id>`.
+8. Cleanliness, allowlisted ignored-file check (`cleanup.*`), and raw-byte SHA-256 content preservation in coordinator root.
+9. Zero unresolved `NEEDS_REVIEW` or stale Git registration error state.
 
-Eligible worktrees are pruned (`git worktree remove --force`), while task branches are retained in `.git/refs/heads/worktree/`.
+When `worktree.auto_cleanup_on_completion` is `true` (default), `AutonomousOrchestrationEngine` automatically cleans up eligible terminal worktrees via non-forced `git worktree remove` (never `--force`) and conservatively retires verified integrated branches via `git branch -d` (never `-D`) when `worktree.retire_integrated_branches` is `true`. Dirty, unmerged, or uncertain terminal worktrees are quarantined (`CLEANUP_NEEDS_REVIEW`) with both the worktree and branch preserved.
 
 ---
 
