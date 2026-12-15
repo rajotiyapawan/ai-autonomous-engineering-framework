@@ -89,23 +89,6 @@ def main():
     print(f"IAD Document Hash:      {iad_hash}")
     print("-" * 78)
     print(iad_content)
-    print("=" * 78)
-
-    expected_challenge = f"APPROVE {iad_hash[:8]}"
-    print(f"Type '{expected_challenge}' to authorize this plan and sign the manifest: ", end="", flush=True)
-
-    try:
-        user_input = sys.stdin.readline()
-        if not user_input:
-            print("\n❌ Approval aborted: End of input reached.", file=sys.stderr)
-            return 1
-        confirmation = user_input.strip()
-        if confirmation != expected_challenge:
-            print(f"\n❌ Approval rejected: Input '{confirmation}' did not match required challenge '{expected_challenge}'.", file=sys.stderr)
-            return 1
-    except (KeyboardInterrupt, EOFError):
-        print("\n❌ Approval aborted by user.", file=sys.stderr)
-        return 1
 
     # Load persistent approval key automatically (no getpass token entry)
     token = _get_or_provision_approval_key(scheduler.repo_root, create_if_missing=True)

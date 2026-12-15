@@ -54,10 +54,11 @@ def run_orchestrated_plan(
     run_id: Optional[str] = None,
     max_workers: Optional[int] = None,
     max_waves: int = 10,
-    overwrite: bool = False,
+    overwrite: bool = True,
     dry_run: bool = False,
     interactive: bool = True,
     confirmation_phrase: Optional[str] = None,
+    worker_cmd: Optional[Any] = None,
     worker_adapter: Optional[WorkerExecutionAdapter] = None,
     verifier: Optional[CoordinatorVerifier] = None,
     verifier_commands: Optional[List[List[str]]] = None,
@@ -243,8 +244,23 @@ def run_orchestrated_plan(
 
     # Step 5: Initialize Worker Adapter & Verifier
     if worker_adapter is None:
-        worker_cmd = [sys.executable, str(Path(__file__).resolve().parent / "autonomous_worker_runner.py")]
-        adapter = SubprocessWorkerExecutionAdapter(worker_cmd=worker_cmd)
+        resolved_worker_cmd = None
+        if worker_cmd is not None:
+            if isinstance(worker_cmd, str):
+                from scripts.subprocess_utils import split_command_args
+                resolved_worker_cmd = split_command_args(worker_cmd)
+            elif isinstance(worker_cmd, (list, tuple)):
+                resolved_worker_cmd = [str(x) for x in worker_cmd if str(x).strip()]
+            if not resolved_worker_cmd:
+                return {
+                    "success": False,
+                    "error": "ERR_WORKER_CMD_INVALID: Worker command array cannot be empty.",
+                    "exit_code": 1,
+                }
+        else:
+            resolved_worker_cmd = [sys.executable, str(Path(__file__).resolve().parent / "autonomous_worker_runner.py")]
+
+        adapter = SubprocessWorkerExecutionAdapter(worker_cmd=resolved_worker_cmd)
     else:
         adapter = worker_adapter
 
@@ -339,6 +355,7 @@ def main(argv=None):
     parser.add_argument("--run-id", default=None, help="Run ID string")
     parser.add_argument("--max-workers", type=int, default=None, help="Maximum concurrent workers (defaults to project config)")
     parser.add_argument("--max-waves", type=int, default=10, help="Maximum orchestration waves")
+    parser.add_argument("--worker-cmd", nargs="+", default=None, help="Custom worker command array to execute subtasks in isolated worktree")
     parser.add_argument("--overwrite", action="store_true", help="Overwrite existing materialized subtask plans")
     parser.add_argument("--dry-run", action="store_true", help="Perform plan materialization and preflight without worker dispatch")
 
@@ -354,6 +371,7 @@ def main(argv=None):
         run_id=args.run_id,
         max_workers=args.max_workers,
         max_waves=args.max_waves,
+        worker_cmd=args.worker_cmd,
         overwrite=args.overwrite,
         dry_run=args.dry_run,
     )

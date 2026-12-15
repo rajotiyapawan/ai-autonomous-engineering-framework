@@ -278,6 +278,15 @@ class SubprocessWorkerExecutionAdapter(WorkerExecutionAdapter):
     def execute_subtask(
         self, subtask_context: Dict[str, Any], timeout_seconds: float = 300.0
     ) -> WorkerExecutionResult:
+        if not self.worker_cmd or not isinstance(self.worker_cmd, (list, tuple)):
+            return WorkerExecutionResult(
+                exit_code=1,
+                completion_claimed=False,
+                summary="Invalid worker command array",
+                error_message="ERR_WORKER_CMD_INVALID: Worker command array must be a non-empty list.",
+                terminated_confirmed=True,
+            )
+
         working_dir = subtask_context.get("working_directory")
         if not working_dir or not Path(working_dir).exists():
             return WorkerExecutionResult(
@@ -307,12 +316,14 @@ class SubprocessWorkerExecutionAdapter(WorkerExecutionAdapter):
                     terminated_confirmed=True,
                 )
 
-        cmd = list(self.worker_cmd)
+        cmd = [str(x) for x in self.worker_cmd]
         safe_env = get_safe_subprocess_env()
         safe_env["SUBTASK_ID"] = subtask_context.get("task_id", "")
         safe_env["ATTEMPT_ID"] = subtask_context.get("attempt_id", "")
         safe_env["DISPATCH_ID"] = subtask_context.get("dispatch_id", "")
         safe_env["WORKTREE_PATH"] = subtask_context.get("working_directory", "")
+        safe_env["ALLOWED_FILES"] = json.dumps(subtask_context.get("allowed_files", []))
+        safe_env["FORBIDDEN_FILES"] = json.dumps(subtask_context.get("forbidden_files", []))
 
         proc = None
         try:
@@ -323,6 +334,7 @@ class SubprocessWorkerExecutionAdapter(WorkerExecutionAdapter):
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                shell=False,
             )
             stdout, stderr = proc.communicate(timeout=timeout_seconds)
             exit_code = proc.returncode

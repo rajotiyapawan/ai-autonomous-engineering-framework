@@ -1621,14 +1621,14 @@ def sign_manifest_with_user_confirmation(
     else:
         branch_slug_val = work_dir.name
 
-    if max_workers is not DEFAULT_SENTINEL:
-        if max_workers is None:
-            raise ValueError("ERR_APPROVAL_WORKERS_MISSING: Authoritative max_workers is required for manifest signing.")
+    if max_workers is None:
+        raise ValueError("ERR_APPROVAL_WORKERS_MISSING: Authoritative max_workers is required for manifest signing.")
+    elif max_workers is not DEFAULT_SENTINEL:
         if isinstance(max_workers, bool) or not isinstance(max_workers, int) or max_workers <= 0:
             raise ValueError(f"ERR_APPROVAL_WORKERS_INVALID: Worker count '{max_workers}' must be a positive integer for manifest signing.")
         max_workers_val = max_workers
     else:
-        max_workers_val = 2
+        max_workers_val = None
 
     if run_id is not None:
         if not isinstance(run_id, str) or not run_id or not RUN_ID_REGEX.match(run_id):
@@ -1759,7 +1759,9 @@ def sign_manifest_with_user_confirmation(
     else:
         branch_slug_val = work_dir.name
 
-    if max_workers is not None:
+    if max_workers is None:
+        raise ValueError("ERR_APPROVAL_WORKERS_MISSING: Authoritative max_workers is required for manifest signing.")
+    elif max_workers is not DEFAULT_SENTINEL:
         if isinstance(max_workers, bool) or not isinstance(max_workers, int) or max_workers <= 0:
             raise ValueError(f"ERR_APPROVAL_WORKERS_INVALID: Worker count '{max_workers}' must be a positive integer for manifest signing.")
         max_workers_val = max_workers
@@ -2875,13 +2877,24 @@ class TaskScheduler:
         else:
             self.events_file = self.work_dir / ".scheduler_events.jsonl"
 
-        if not self._explicit_run_id and self.state_file.exists():
-            try:
-                st_data, _ = self._read_and_validate_state_file(self.state_file)
-                if st_data and st_data.get("run_id"):
-                    self.run_id = st_data.get("run_id")
-            except Exception:
-                pass
+        if not self._explicit_run_id:
+            if self.state_file.exists():
+                try:
+                    st_data, _ = self._read_and_validate_state_file(self.state_file)
+                    if st_data and st_data.get("run_id"):
+                        self.run_id = st_data.get("run_id")
+                except Exception:
+                    pass
+            else:
+                app_manifest_path = self.work_dir / ".approval_manifest.json"
+                if app_manifest_path.exists():
+                    try:
+                        with open(app_manifest_path, "r", encoding="utf-8") as mf:
+                            m_data = json.load(mf)
+                        if isinstance(m_data, dict) and m_data.get("run_id"):
+                            self.run_id = m_data.get("run_id")
+                    except Exception:
+                        pass
 
         # Configuration Precedence Resolver
         self.config_source = config_source or ("CLI" if max_workers is not None else "DEFAULT")
@@ -3156,8 +3169,14 @@ class TaskScheduler:
                 pass
 
         manifest_run_id = data.get("run_id")
-        if manifest_run_id is not None and manifest_run_id != self.run_id:
-            return None, f"ERR_APPROVAL_RUN_ID_MISMATCH: Manifest run_id '{manifest_run_id}' does not match active run_id '{self.run_id}'"
+        if manifest_run_id is not None:
+            if not self._explicit_run_id:
+                if not self.state_file.exists():
+                    self.run_id = manifest_run_id
+                elif manifest_run_id != self.run_id:
+                    return None, f"ERR_APPROVAL_RUN_ID_MISMATCH: Manifest run_id '{manifest_run_id}' does not match active run_id '{self.run_id}'"
+            elif manifest_run_id != self.run_id:
+                return None, f"ERR_APPROVAL_RUN_ID_MISMATCH: Manifest run_id '{manifest_run_id}' does not match active run_id '{self.run_id}'"
 
         # Verify HMAC signature over canonical manifest fields (Schema v2.1.0)
         manifest_gov_hash = data.get("governance_sources_hash", "")

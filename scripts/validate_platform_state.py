@@ -1831,13 +1831,27 @@ def validate_handoff_file(handoff_path, repo_root=None):
 
 def validate_proof_of_failure(plan_content, handoff_content="", config=None):
     errors = []
-    content_lower = (plan_content + "\n" + handoff_content).lower()
+    combined = plan_content + "\n" + handoff_content
 
-    # Check if task is explicitly a test creation, test fix, or bugfix workflow
+    # Strip out level 1/2/3 section header lines before checking body content
+    # so mandatory section header "## Testing Plan & Proof-of-Failure Log" doesn't falsely classify feature plans as bugfixes
+    stripped_lines = []
+    for line in combined.splitlines():
+        line_s = line.strip()
+        if line_s.startswith("#"):
+            header_title = line_s.lstrip("#").strip().lower()
+            if header_title in ("testing plan & proof-of-failure log", "test status & proof-of-failure evidence"):
+                continue
+        stripped_lines.append(line_s)
+    body_lower = "\n".join(stripped_lines).lower()
+
+    # Determine if task is explicitly a bugfix, test creation, or test fix task
     is_test_task = False
-    if "proof-of-failure" in content_lower:
+    if "proof-of-failure" in body_lower or "failure trace" in body_lower:
         is_test_task = True
-    elif re.search(r"\b(bugfix|unit-test|test-suite|test-creation|fix-test)\b", content_lower):
+    elif re.search(r"\b(bugfix|bug|defect|regression|unit-test|unit test|test-suite|test suite|test-creation|fix-test|fix bug|fix test)\b", body_lower):
+        is_test_task = True
+    elif re.search(r"category:\s*(bugfix|fix|test)", body_lower) or re.search(r"flow:\s*(bugfix|test)", body_lower):
         is_test_task = True
 
     if not is_test_task:
@@ -2711,7 +2725,7 @@ def validate_work_directory_structure(root_dir):
     return errors, advisories
 
 
-def validate_approval_manifest_file(work_dir, repo_root):
+def validate_approval_manifest_file(work_dir, repo_root, phase="post-approval"):
     errors = []
     manifest_path = Path(work_dir) / ".approval_manifest.json"
     subtasks_dir = Path(work_dir) / "subtasks"
@@ -2724,6 +2738,8 @@ def validate_approval_manifest_file(work_dir, repo_root):
         return errors
 
     if not manifest_path.exists():
+        if phase == "pre-approval":
+            return errors
         errors.append(f"Approval Manifest missing: {manifest_path.relative_to(repo_root)} required when subtasks are present")
         return errors
 
@@ -2774,7 +2790,7 @@ def _safe_print(*args, **kwargs):
         print(safe_rendered, end=end, file=stream, flush=flush)
 
 
-def run_validation(repo_root=None, require_plan=False):
+def run_validation(repo_root=None, require_plan=False, phase="post-approval"):
     root = get_git_root(repo_root)
     _safe_print("=== Autonomous Engineering Framework State Validator ===")
     _safe_print(f"Repository Root: {root}")
@@ -2969,7 +2985,7 @@ def run_validation(repo_root=None, require_plan=False):
             if dep_errors:
                 all_errors.extend(dep_errors)
 
-            app_errors = validate_approval_manifest_file(work_dir, root)
+            app_errors = validate_approval_manifest_file(work_dir, root, phase=phase)
             if app_errors:
                 all_errors.extend(app_errors)
 
@@ -3077,6 +3093,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Platform State & Governance Validator")
     parser.add_argument("--repo-root", type=str, help="Repository root directory")
     parser.add_argument("--require-plan", action="store_true", help="Require an active task plan to be present")
+    parser.add_argument("--phase", choices=["pre-approval", "post-approval", "execution"], default="post-approval", help="Validation phase semantics (pre-approval permits missing approval manifest)")
     parser.add_argument("--generate-spec", action="store_true", help="Generate and validate a structured specification")
     parser.add_argument("--prompt-file", type=str, help="Path to authoritative original prompt file")
     parser.add_argument("--draft-file", type=str, help="Path to agent-produced JSON specification draft file")
@@ -3112,4 +3129,4 @@ if __name__ == "__main__":
             print(json.dumps({"success": False, "diagnostics": [f"ERR_CLI_SYSTEM_ERROR: {e}"]}, indent=2), file=sys.stderr)
             sys.exit(2)
     else:
-        sys.exit(run_validation(args.repo_root, args.require_plan))
+        sys.exit(run_validation(args.repo_root, args.require_plan, phase=args.phase))
