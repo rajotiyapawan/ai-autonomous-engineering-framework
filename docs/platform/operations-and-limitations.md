@@ -1,96 +1,52 @@
 # Operations & Platform Limitations
 
-This document outlines the operational model, error recovery procedures, and documented architectural limitations of **Engineering Platform v2.0**.
+## 1. Operating Model
 
----
+Engineering Platform v2.0 is designed for a single-operator developer workflow on macOS, Linux, or Windows.
 
-## 1. Operating Model & Intended Use
+- Operations are scoped to one active branch.
+- The operator reviews the IAD and supplies one dynamic approval challenge.
+- The approval is bound to a run ID and atomically claimed before scheduling.
+- Workers run concurrently on the same host under existing filesystem locks.
 
-Engineering Platform v2.0 is designed for a **single-operator developer workflow** running locally on developer workstations (macOS, Linux, Windows).
+## 2. Approval Limitations
 
-### 1.1 Supported Operating Context
-- **Single Active Branch:** Operations are scoped to the active feature branch matching `ai/work/<branch-slug>/`. Multi-branch concurrent orchestration within the same working copy is not supported.
-- **Interactive Human Supervision:** The human engineer reviews task plans, provides SEC-03 cryptographic approval tokens via interactive terminal, and reviews PR diffs.
-- **Single-Host Concurrency:** The orchestrator manages multiple worker tasks concurrently across Git worktrees on the same machine, synchronized via local filesystem locks.
+### Shared OS UID
 
----
+The framework does not provide kernel-level isolation between processes running as the same OS user. A rogue same-UID process can read `.git/approval.key`.
 
-## 2. Documented Platform Limitations
+Mitigation:
 
-The following limitations represent deliberate design boundaries and accepted architectural trade-offs:
+- the key is owner-only and descriptor-validated;
+- approval requires one genuine interactive challenge;
+- manifest contents are cryptographically bound to the complete execution context.
 
-### 2.1 Shared OS UID Security Boundary (RISK-01)
-- **Constraint:** Worker subshells, Python scripts, IDE extensions, and the human developer all execute under the same host operating system user account.
-- **Implication:** The framework does not provide OS kernel-level process isolation between same-UID processes. A rogue script or external tool running under the same user identity could theoretically read other processes' unencrypted memory.
-- **Mitigation:** In interactive SEC-03 mode (`approve_plan.py`), the 32-byte signing secret is read via `getpass` and kept in memory; in Model B IDE execution (`run_orchestrated_plan.py --ide-approval-mode`), an explicit local `.git/approval.key` (`0600`) provides plan hash immutability and scope locking rather than multi-user OS isolation.
+### Repository-Level Isolation
 
-### 2.2 Repository-Level vs. Kernel-Level Isolation (RISK-02)
-- **Constraint:** Git worktree isolation creates independent directories and staging indices. It does **not** create a chroot, Linux namespace, or Docker container.
-- **Implication:** Worker processes are not physically prevented by the kernel from making network requests or reading files outside their worktree.
-- **Mitigation:** The platform enforces strict post-execution verification:
-  - Gate 3b verifies that `execution_directory` was inside the designated worktree.
-  - Gate 4 checks the coordinator root diff against `.baseline_manifest.json` and fails closed if any unauthorized file outside `.worktrees/` was touched.
+Git worktrees provide directory and index isolation, not a chroot, namespace, or container. Workers may still access resources outside their worktree unless additional OS sandboxing is added.
 
-### 2.3 Interactive TTY Requirement (RISK-04)
-- **Constraint:** `scripts/approve_plan.py` enforces `sys.stdin.isatty()`.
-- **Implication:** The approval tool cannot be executed in headless CI/CD environments or non-interactive subshells without a pseudo-terminal.
-- **Rationale:** This is an intentional security guardrail to prevent automated AI models from invoking `approve_plan.py` to self-authorize their own plans.
+## 3. Failure Recovery
 
-### 2.4 Retained Branch & Quarantined Worktree Review (RISK-03)
-- **Constraint:** Verified-integrated subtask branches (`<branch_prefix>/<branch-slug>/<task-id>`) are automatically retired via non-forced `git branch -d` after worktree removal when `worktree.retire_integrated_branches` is `true` (default). However, non-integrated terminal branches (`RETAINED_NOT_INTEGRATED`), branches with unmerged commits (`RETAINED_NEEDS_REVIEW`), and dirty/uncertain worktrees (`CLEANUP_NEEDS_REVIEW`) are intentionally preserved on disk for human triage.
-- **Implication:** Failed, cancelled, timed-out, or `NEEDS_REVIEW` subtasks preserve their worktrees and branches until an operator reviews or cleans them up.
-- **Maintenance Procedure:** Inspect preserved worktrees via `git worktree list` and `execution_report.md`; remove reviewed clean worktrees using non-forced `git worktree remove <worktree-path>` and retire fully merged branches via `git branch -d <branch>`. Never force-delete unreviewed work (`git worktree remove --force` or `git branch -D`) without first inspecting uncommitted/unmerged changes.
+### Missing or Invalid Approval
 
-### 2.5 Cross-Platform Runtime & Lock Nuances (RISK-05)
-- **Constraint:** File locking (`fcntl` on POSIX vs `msvcrt` on Windows) and kernel process-containment supervision (Linux cgroups v2 vs Windows Job Objects) depend on host OS interfaces.
-- **Implication:** Local execution on macOS validates POSIX locking and core logic while skipping Linux cgroup v2 and Windows Job Object containment tests; native Linux and Windows CI verification is required to validate OS-specific kernel containment and Windows `msvcrt`/path behavior.
+Re-run `scripts/approve_plan.py` for a new approval. Existing invalid manifests are never overwritten automatically.
 
----
+### Approval Replay
 
-## 3. Operational Failures & Recovery Procedures
+A manifest can be reused only by the same run ID that owns its durable claim. A different run fails closed and requires a new human approval.
 
-### 3.1 Lock Contention (`StateLockError`)
-- **Symptom:** `ERR_STATE_LOCK_ACQUISITION_FAILED: Could not acquire .scheduler_state.lock`.
-- **Cause:** Another orchestrator instance is actively holding the cross-process lock, or an earlier process terminated ungracefully.
-- **Recovery:**
-  1. Verify if any background scheduler process is running:
-     ```bash
-     ps aux | grep schedule_task_dag
-     ```
-  2. If stale, terminate the hung process. The lock descriptor will be automatically released by the OS kernel. Do **not** delete `.scheduler_state.lock` while processes are running.
+### Key Permission Failure
 
-### 3.2 Coordinator Merge Conflict (`NEEDS_REVIEW`)
-- **Symptom:** `orchestrate_coordinator_integration()` returns `False` with `NEEDS_REVIEW`.
-- **Cause:** Changes committed on the task branch conflict textually with other changes committed to the coordinator branch in the interim.
-- **Safety Guarantee:** The framework aborts the merge (`git merge --abort`) and leaves the worktree directory intact on disk (`CLEANUP_NEEDS_REVIEW`).
-- **Recovery:**
-  1. Inspect the preserved worktree path from `git worktree list` or `execution_report.json`.
-  2. Rebase or pull changes from the coordinator branch:
-     ```bash
-     git merge <feature-branch>
-     ```
-  3. Resolve conflicts, run verification commands, and re-trigger integration via the scheduler.
+If `.git/approval.key` is malformed, symlinked, incorrectly owned, or not `0600`, the framework fails closed. Correct the key lifecycle manually or remove the unsafe key only after review, then approve again.
 
-### 3.3 Missing or Expired Approval Manifest
-- **Symptom:** `ERR_APPROVAL_MANIFEST_EXPIRED` or `ERR_APPROVAL_MANIFEST_INVALIDATED`.
-- **Cause:** The manifest TTL (default 24h) has elapsed, or a plan file (`plan.md` or subtask `plan.md`) was modified after signing.
-- **Recovery:**
-  1. Re-run `python3 scripts/approve_plan.py --branch-slug <slug>` in an interactive terminal.
-  2. Enter token and type the confirmation challenge.
-  3. Re-run the scheduler with the updated token.
+### Lock Contention
 
-### 3.4 Worktree Collision & Quarantined Cleanup (`ERR_WORKTREE_PATH_EXISTS` / `CLEANUP_NEEDS_REVIEW`)
-- **Symptom:** Worktree provisioning fails because the configured worktree path already exists, or a task finishes with `cleanup_status = "CLEANUP_NEEDS_REVIEW"`.
-- **Cause:** An earlier subtask failed, timed out, crashed, left untracked/dirty files, or failed cleanup reporting.
-- **Automatic Recovery:** Re-running `AutonomousOrchestrationEngine.run_orchestration_cycle()` automatically reconciles interrupted `CLEANUP_IN_PROGRESS` and eligible `CLEANUP_PENDING` tasks via `WorkspaceCleaner.recover_interrupted_cleanups()`, and cleans up or quarantines terminal worktrees according to `worktree.*` config.
-- **Manual Review Recovery:**
-  1. Inspect `git worktree list` and `git --no-pager status` inside the quarantined worktree directory.
-  2. Save or commit any recoverable changes if needed, then remove a clean worktree safely via non-forced `git worktree remove <worktree-path>`.
-  3. Re-schedule or re-run the plan.
+If scheduler lock acquisition fails, verify that no active scheduler owns the lock. The lock file is persistent and must not be removed while a process is active.
 
-### 3.5 Interrupted Ledger Compaction & Artifact Retention
-- **Ledger Compaction (`LEDGER_ANCHOR`):** When `.scheduler_events.jsonl` reaches `cleanup.retention.ledger_compaction_threshold_events` (default `500`), compaction records `compaction_in_progress=True`, writes the `LEDGER_ANCHOR` + `snapshot_watermark`, and swaps the ledger atomically. On crash mid-compaction, `TaskScheduler.load_state()` automatically completes or reconciles recovery while preserving strict `ERR_WATERMARK_MISMATCH` tamper detection.
-- **Dry-Run Cleanup & Bounded Pruning:**
-  - `python3 -B scripts/manage_ai_artifacts.py cleanup --branch <slug> --dry-run` performs **strictly zero filesystem writes** (no archive bundles, `index.json` edits, or temporary files).
-  - `python3 -B scripts/manage_ai_artifacts.py prune --dry-run` (or `--execute`) bounds `ai/work/archive/` bundles per `max_archived_bundles` / `retention_max_age_days` while protecting active, unmerged, pinned, corrupt, or uncertain archives.
-  - `python3 -B scripts/validate_platform_state.py` surfaces `evaluate_artifact_retention_age()` retention advisories (`ARCHIVAL_REVIEW_ELIGIBLE`, `CLEANUP_REVIEW_ELIGIBLE`) without modifying any files.
+### Coordinator Merge Conflict
+
+The merge is preserved for review and the worktree/branch remain available. Resolve the conflict manually and re-run integration.
+
+### Interrupted Cleanup
+
+Restarting the orchestration reconciles interrupted cleanup state and preserves uncertain or dirty worktrees for review.

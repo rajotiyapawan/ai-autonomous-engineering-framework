@@ -39,6 +39,19 @@ from scripts.workspace_cleanup import WorkspaceCleanupEvaluator, WorkspaceCleane
 DEFAULT_TEST_SECRET = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
 
+class _ApprovalChallengeInput:
+    def __init__(self, output_stream):
+        self.output_stream = output_stream
+
+    def readline(self):
+        output = self.output_stream.getvalue()
+        marker = "Approval Context:"
+        if marker not in output:
+            raise AssertionError("Approval context digest was not displayed before the prompt")
+        context_hash = output.split(marker, 1)[1].strip().splitlines()[0].strip()
+        return f"APPROVE {context_hash[:8]}\n"
+
+
 class TestAutonomousOrchestrationEngine(unittest.TestCase):
     """
     Comprehensive test suite for AutonomousOrchestrationEngine.
@@ -218,6 +231,22 @@ Git worktree
         (scheduler.work_dir / ".approval_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
         return scheduler
+
+    def _approve_subtask(self, scheduler, run_id=None):
+        output_stream = io.StringIO()
+        sign_manifest_with_user_confirmation(
+            work_dir=scheduler.work_dir,
+            user_secret=DEFAULT_TEST_SECRET,
+            interactive=True,
+            input_stream=_ApprovalChallengeInput(output_stream),
+            output_stream=output_stream,
+            repo_root=scheduler.repo_root,
+            overwrite=True,
+            branch_slug=scheduler.branch_slug,
+            max_workers=scheduler.max_workers,
+            run_id=run_id or scheduler.run_id,
+        )
+        return output_stream.getvalue()
 
     def test_01_empty_dag_completes(self):
         """1. Empty DAG terminates successfully."""
@@ -775,16 +804,10 @@ Git worktree
             if approval_manifest.exists():
                 approval_manifest.unlink()
 
-            parent_plan = scheduler.work_dir / "plan.md"
-            from scripts.schedule_task_dag import compute_plan_hash
-            p_hash = compute_plan_hash(parent_plan)
-            challenge = f"APPROVE {p_hash[:8]}"
-
-            # Mock input stream: secret token + confirmation challenge
-            input_data = f"{DEFAULT_TEST_SECRET}\n{challenge}\n"
-            import io
-            inp = io.StringIO(input_data)
-            out = io.StringIO()
+            approval_output = self._approve_subtask(scheduler)
+            manifest, claim_error = scheduler.claim_approval_manifest()
+            self.assertIsNotNone(manifest)
+            self.assertIsNone(claim_error)
 
             def fake_worker(ctx, timeout):
                 wt_path = Path(ctx["working_directory"])
@@ -796,15 +819,15 @@ Git worktree
             verifier = CoordinatorVerifier(repo_root=Path(tmpdir), override_commands=[[sys.executable, "-c", "import sys; sys.exit(0)"]])
             engine = AutonomousOrchestrationEngine(scheduler=scheduler, worker_adapter=adapter, verifier=verifier)
 
-            # Run engine with interactive approval enabled
-            res = engine.run_orchestration_cycle_with_interactive_approval(max_waves=5, input_stream=inp, output_stream=out)
+            res = engine.run_orchestration_cycle(max_waves=5)
             self.assertTrue(res["success"])
             self.assertTrue(approval_manifest.exists())
+            self.assertEqual(approval_output.count("to authorize this plan and sign the manifest:"), 1)
             state = scheduler.load_state()
             self.assertEqual(state["task_states"]["st-01"]["internal_state"], "VERIFIED_INTEGRATED")
 
-    def test_15_single_approval_non_interactive_fails_closed(self):
-        """15. Non-interactive orchestration without approval manifest fails closed with ERR_TRUSTED_HUMAN_APPROVAL_UNAVAILABLE."""
+    def test_15_missing_approval_claim_fails_closed(self):
+        """15. Orchestration without an approval manifest cannot claim authorization."""
         with tempfile.TemporaryDirectory() as tmpdir:
             self._init_git_repo(tmpdir)
             scheduler = self._setup_subtask(tmpdir, "st-01", "outline.md")
@@ -812,12 +835,9 @@ Git worktree
             if approval_manifest.exists():
                 approval_manifest.unlink()
 
-            adapter = FakeWorkerExecutionAdapter()
-            engine = AutonomousOrchestrationEngine(scheduler=scheduler, worker_adapter=adapter)
-
-            with self.assertRaises(RuntimeError) as ctx:
-                engine.run_orchestration_cycle_with_interactive_approval(max_waves=5, interactive=False)
-            self.assertIn("ERR_TRUSTED_HUMAN_APPROVAL_UNAVAILABLE", str(ctx.exception))
+            manifest, err = scheduler.claim_approval_manifest()
+            self.assertIsNone(manifest)
+            self.assertIn("ERR_APPROVAL_MANIFEST_MISSING", err)
 
     def test_16_single_approval_invalid_confirmation(self):
         """16. Incorrect confirmation phrase raises ERR_APPROVAL_REJECTED."""
@@ -828,16 +848,20 @@ Git worktree
             if approval_manifest.exists():
                 approval_manifest.unlink()
 
-            input_data = f"{DEFAULT_TEST_SECRET}\nWRONG_CHALLENGE\n"
-            import io
-            inp = io.StringIO(input_data)
-            out = io.StringIO()
-
-            adapter = FakeWorkerExecutionAdapter()
-            engine = AutonomousOrchestrationEngine(scheduler=scheduler, worker_adapter=adapter)
-
+            output_stream = io.StringIO()
             with self.assertRaises(RuntimeError) as ctx:
-                engine.run_orchestration_cycle_with_interactive_approval(max_waves=5, input_stream=inp, output_stream=out)
+                sign_manifest_with_user_confirmation(
+                    work_dir=scheduler.work_dir,
+                    user_secret=DEFAULT_TEST_SECRET,
+                    interactive=True,
+                    input_stream=io.StringIO("WRONG_CHALLENGE\n"),
+                    output_stream=output_stream,
+                    repo_root=Path(tmpdir),
+                    overwrite=True,
+                    branch_slug=scheduler.branch_slug,
+                    max_workers=scheduler.max_workers,
+                    run_id=scheduler.run_id,
+                )
             self.assertIn("ERR_APPROVAL_REJECTED", str(ctx.exception))
 
     def test_17_approval_binding_branch_mismatch(self):
@@ -845,18 +869,7 @@ Git worktree
         with tempfile.TemporaryDirectory() as tmpdir:
             head = self._init_git_repo(tmpdir)
             scheduler = self._setup_subtask(tmpdir, "st-01", "outline.md")
-            sign_manifest_with_user_confirmation(
-                work_dir=scheduler.work_dir,
-                user_secret=DEFAULT_TEST_SECRET,
-                interactive=True,
-                input_stream=io.StringIO(f"APPROVE {compute_plan_hash(scheduler.work_dir / 'plan.md')[:8]}\n"),
-                output_stream=io.StringIO(),
-                repo_root=Path(tmpdir),
-                overwrite=True,
-                branch_slug=scheduler.branch_slug,
-                max_workers=scheduler.max_workers,
-                run_id=scheduler.run_id
-            )
+            self._approve_subtask(scheduler)
             manifest_path = scheduler.work_dir / ".approval_manifest.json"
             data = json.loads(manifest_path.read_text(encoding="utf-8"))
             data["branch_slug"] = "different-branch"
@@ -873,18 +886,7 @@ Git worktree
             scheduler = self._setup_subtask(tmpdir, "st-01", "outline.md")
             parent_plan = scheduler.work_dir / "plan.md"
             parent_plan.write_text("# Parent Plan\nMax Workers: 2\n", encoding="utf-8")
-            sign_manifest_with_user_confirmation(
-                work_dir=scheduler.work_dir,
-                user_secret=DEFAULT_TEST_SECRET,
-                interactive=True,
-                input_stream=io.StringIO(f"APPROVE {compute_plan_hash(parent_plan)[:8]}\n"),
-                output_stream=io.StringIO(),
-                repo_root=Path(tmpdir),
-                overwrite=True,
-                branch_slug=scheduler.branch_slug,
-                max_workers=2,
-                run_id=scheduler.run_id
-            )
+            self._approve_subtask(scheduler)
             scheduler.load_state()
             scheduler2 = TaskScheduler(repo_root=tmpdir, branch_slug="test-slug", run_id=scheduler.run_id, max_workers=4)
             scheduler2._test_user_secret = DEFAULT_TEST_SECRET
@@ -897,18 +899,7 @@ Git worktree
         with tempfile.TemporaryDirectory() as tmpdir:
             head = self._init_git_repo(tmpdir)
             scheduler = self._setup_subtask(tmpdir, "st-01", "outline.md")
-            sign_manifest_with_user_confirmation(
-                work_dir=scheduler.work_dir,
-                user_secret=DEFAULT_TEST_SECRET,
-                interactive=True,
-                input_stream=io.StringIO(f"APPROVE {compute_plan_hash(scheduler.work_dir / 'plan.md')[:8]}\n"),
-                output_stream=io.StringIO(),
-                repo_root=Path(tmpdir),
-                overwrite=True,
-                branch_slug=scheduler.branch_slug,
-                max_workers=scheduler.max_workers,
-                run_id=scheduler.run_id
-            )
+            self._approve_subtask(scheduler)
             manifest_path = scheduler.work_dir / ".approval_manifest.json"
             data = json.loads(manifest_path.read_text(encoding="utf-8"))
             data["coordinator_head"] = "deadbeef" * 10
@@ -925,18 +916,7 @@ Git worktree
             scheduler = self._setup_subtask(tmpdir, "st-01", "outline.md")
             (Path(tmpdir) / "outline.md").write_text("Dirty content\n", encoding="utf-8")
 
-            sign_manifest_with_user_confirmation(
-                work_dir=scheduler.work_dir,
-                user_secret=DEFAULT_TEST_SECRET,
-                interactive=True,
-                input_stream=io.StringIO(f"APPROVE {compute_plan_hash(scheduler.work_dir / 'plan.md')[:8]}\n"),
-                output_stream=io.StringIO(),
-                repo_root=Path(tmpdir),
-                overwrite=True,
-                branch_slug=scheduler.branch_slug,
-                max_workers=scheduler.max_workers,
-                run_id=scheduler.run_id
-            )
+            self._approve_subtask(scheduler)
 
             state1 = scheduler.schedule_next_wave()
             self.assertEqual(state1["task_states"]["st-01"]["internal_state"], "BLOCKED")
@@ -954,18 +934,7 @@ Git worktree
             (Path(tmpdir) / "outline.md").write_text("Dirty content\n", encoding="utf-8")
 
             parent_plan = scheduler1.work_dir / "plan.md"
-            sign_manifest_with_user_confirmation(
-                work_dir=scheduler1.work_dir,
-                user_secret=DEFAULT_TEST_SECRET,
-                interactive=True,
-                input_stream=io.StringIO(f"APPROVE {compute_plan_hash(parent_plan)[:8]}\n"),
-                output_stream=io.StringIO(),
-                repo_root=Path(tmpdir),
-                overwrite=True,
-                branch_slug=scheduler1.branch_slug,
-                max_workers=scheduler1.max_workers,
-                run_id=scheduler1.run_id
-            )
+            self._approve_subtask(scheduler1)
 
             state1 = scheduler1.schedule_next_wave()
             self.assertEqual(state1["task_states"]["st-01"]["internal_state"], "BLOCKED")
@@ -991,18 +960,7 @@ Git worktree
             (Path(tmpdir) / "outline.md").write_text("Dirty content\n", encoding="utf-8")
 
             parent_plan = scheduler1.work_dir / "plan.md"
-            sign_manifest_with_user_confirmation(
-                work_dir=scheduler1.work_dir,
-                user_secret=DEFAULT_TEST_SECRET,
-                interactive=True,
-                input_stream=io.StringIO(f"APPROVE {compute_plan_hash(parent_plan)[:8]}\n"),
-                output_stream=io.StringIO(),
-                repo_root=Path(tmpdir),
-                overwrite=True,
-                branch_slug=scheduler1.branch_slug,
-                max_workers=scheduler1.max_workers,
-                run_id=scheduler1.run_id
-            )
+            self._approve_subtask(scheduler1)
 
             scheduler1.schedule_next_wave()
 
@@ -1067,18 +1025,7 @@ Git worktree
             (Path(tmpdir) / "outline1.md").write_text("Dirty content 1\n", encoding="utf-8")
 
             parent_plan = scheduler.work_dir / "plan.md"
-            sign_manifest_with_user_confirmation(
-                work_dir=scheduler.work_dir,
-                user_secret=DEFAULT_TEST_SECRET,
-                interactive=True,
-                input_stream=io.StringIO(f"APPROVE {compute_plan_hash(parent_plan)[:8]}\n"),
-                output_stream=io.StringIO(),
-                repo_root=Path(tmpdir),
-                overwrite=True,
-                branch_slug=scheduler.branch_slug,
-                max_workers=scheduler.max_workers,
-                run_id=scheduler.run_id
-            )
+            self._approve_subtask(scheduler)
 
             state = scheduler.schedule_next_wave()
             self.assertEqual(state["task_states"]["st-01"]["internal_state"], "BLOCKED")
@@ -1098,18 +1045,7 @@ Git worktree
             (Path(tmpdir) / "outline.md").write_text("Dirty content\n", encoding="utf-8")
 
             parent_plan = scheduler.work_dir / "plan.md"
-            sign_manifest_with_user_confirmation(
-                work_dir=scheduler.work_dir,
-                user_secret=DEFAULT_TEST_SECRET,
-                interactive=True,
-                input_stream=io.StringIO(f"APPROVE {compute_plan_hash(parent_plan)[:8]}\n"),
-                output_stream=io.StringIO(),
-                repo_root=Path(tmpdir),
-                overwrite=True,
-                branch_slug=scheduler.branch_slug,
-                max_workers=scheduler.max_workers,
-                run_id=scheduler.run_id
-            )
+            self._approve_subtask(scheduler)
 
             executed_dirs = []
             def fake_worker(ctx, timeout):
@@ -1401,10 +1337,10 @@ Git worktree
                 if approval_manifest.exists():
                     approval_manifest.unlink()
 
-                p_hash = compute_plan_hash(scheduler.work_dir / "plan.md")
-                challenge = f"APPROVE {p_hash[:8]}"
-                inp = io.StringIO(f"{DEFAULT_TEST_SECRET}\n{challenge}\n")
-                out = io.StringIO()
+                self._approve_subtask(scheduler)
+                manifest, claim_error = scheduler.claim_approval_manifest()
+                self.assertIsNotNone(manifest)
+                self.assertIsNone(claim_error)
 
                 def fake_worker(ctx, timeout):
                     wt_path = Path(ctx["working_directory"])
@@ -1416,9 +1352,7 @@ Git worktree
                 verifier = CoordinatorVerifier(repo_root=Path(tmpdir), override_commands=[[sys.executable, "-c", "import sys; sys.exit(0)"]])
                 engine = AutonomousOrchestrationEngine(scheduler=scheduler, worker_adapter=adapter, verifier=verifier)
 
-                res = engine.run_orchestration_cycle_with_interactive_approval(
-                    max_waves=5, input_stream=inp, output_stream=out
-                )
+                res = engine.run_orchestration_cycle(max_waves=5)
                 self.assertTrue(res["success"])
                 t_state = res["task_states"]["st-01"]
                 if require_auth:

@@ -14,7 +14,7 @@ A project-agnostic, fail-closed autonomous AI engineering framework built on the
 - **Two-Layer Separation (`Universal Core` ↔ `Project Integration`)**: Core orchestration engines contain zero repository-specific assumptions and read all repository details from a validated [`ai/project/config.json`](ai/project/config.json) contract.
 - **Structured Specifications & Acceptance Criteria Closure**: Drafts and validates specifications against [`specification.schema.json`](ai/core/schemas/specification.schema.json) and enforces completion evidence via [`closure.schema.json`](ai/core/schemas/closure.schema.json).
 - **Plan Materialization & DAG Scheduling**: Materializes implementation plans into canonical `ai/work/<branch-slug>/subtasks/<id>/plan.md` contracts (`scripts/materialize_plan.py`), detects cycles and ownership overlaps, and dispatches waves (`scripts/schedule_task_dag.py`).
-- **Single-Approval Manifest & Scope Locking**: Signs HMAC-SHA256 `.approval_manifest.json` records (Schema `2.1.0`) binding the parent plan, subtask scopes, and governance rules before dispatch (`scripts/approve_plan.py`).
+- **Single-Approval Manifest & Scope Locking**: One interactive IAD challenge creates an HMAC-SHA256 `.approval_manifest.json` (Schema `2.1.0`) bound to repository, branch, HEAD, run, plan, subtasks, governance, and worker count (`scripts/approve_plan.py`).
 - **Isolated Execution & Sanitized Worker Environments**: Provisions `sibling` or `nested` Git worktrees, strips approval/ambient secrets from worker subprocesses (`scripts/subprocess_utils.py`), and supports two-phase host-assisted `PREPARE` / `FINALIZE` execution (`scripts/autonomous_worker_runner.py`).
 - **Coordinator Integration & Generic Verification**: Merges verified worktree commits with `--no-ff`, verifies commit ancestry, and executes configured `argv`-only verification commands (`scripts/coordinate_integration.py`).
 - **Crash Recovery & Non-Destructive Cleanup**: Maintains a hash-chained event ledger (`.scheduler_events.jsonl`), recovers interrupted runs deterministically, and preserves uncommitted developer worktrees unless all cleanup predicates and optional operator authorization pass (`scripts/workspace_cleanup.py`).
@@ -116,9 +116,10 @@ See the step-by-step [`docs/platform/quick-start.md`](docs/platform/quick-start.
    ```bash
    python3 -B scripts/approve_plan.py --branch-slug <branch-slug>
    ```
+   Record the displayed run ID.
 5. **Run Autonomous Orchestration Bridge**:
    ```bash
-   python3 -B scripts/run_orchestrated_plan.py --plan-file ai/work/<branch-slug>/plan.md --branch <branch-slug>
+   python3 -B scripts/run_orchestrated_plan.py --plan-file ai/work/<branch-slug>/plan.md --branch <branch-slug> --run-id <printed-run-id>
    ```
    Review outputs in `ai/work/<branch-slug>/execution_report.md` and `ai/work/<branch-slug>/execution_report.json`.
 

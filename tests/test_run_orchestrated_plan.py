@@ -17,6 +17,7 @@ import os
 import io
 import subprocess
 from pathlib import Path
+from typing import Optional
 from unittest.mock import patch, MagicMock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -24,8 +25,26 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from scripts.run_orchestrated_plan import run_orchestrated_plan, main as bridge_main, OrchestratorBridgeError
-from scripts.schedule_task_dag import TaskScheduler, init_baseline_manifest, compute_iad_document_hash
+from scripts.materialize_plan import materialize_plan
+from scripts.schedule_task_dag import (
+    TaskScheduler,
+    init_baseline_manifest,
+    sign_manifest_with_user_confirmation,
+)
 from scripts.autonomous_worker_runner import FakeWorkerExecutionAdapter, WorkerExecutionResult
+
+
+class _ApprovalChallengeInput:
+    def __init__(self, output_stream):
+        self.output_stream = output_stream
+
+    def readline(self):
+        output = self.output_stream.getvalue()
+        marker = "Approval Context:"
+        if marker not in output:
+            raise AssertionError("Approval context digest was not displayed before the prompt")
+        context_hash = output.split(marker, 1)[1].strip().splitlines()[0].strip()
+        return f"APPROVE {context_hash[:8]}\n"
 
 
 class TestUnifiedOrchestratorBridge(unittest.TestCase):
@@ -133,6 +152,35 @@ class TestUnifiedOrchestratorBridge(unittest.TestCase):
         plan_file.write_text(plan_content, encoding="utf-8")
         return plan_file
 
+    def _approve_plan(
+        self,
+        plan_file: Path,
+        run_id: str,
+        branch_slug: Optional[str] = None,
+        repo_root: Optional[Path] = None,
+        max_workers: int = 2,
+    ) -> None:
+        approval_repo = repo_root or self.repo_root
+        approval_branch = branch_slug or self.branch_slug
+        work_dir = approval_repo / "ai" / "work" / approval_branch
+        materialize_plan(
+            plan_file=plan_file,
+            branch_slug=approval_branch,
+            repo_root=approval_repo,
+            overwrite=True,
+        )
+        output_stream = io.StringIO()
+        sign_manifest_with_user_confirmation(
+            work_dir=work_dir,
+            interactive=True,
+            input_stream=_ApprovalChallengeInput(output_stream),
+            output_stream=output_stream,
+            repo_root=approval_repo,
+            branch_slug=approval_branch,
+            max_workers=max_workers,
+            run_id=run_id,
+        )
+
     def test_01_valid_plan_invokes_materialization(self):
         """1. Valid plan file is materialized into subtask directories."""
         plan_file = self._create_sample_plan()
@@ -169,34 +217,32 @@ class TestUnifiedOrchestratorBridge(unittest.TestCase):
         self.assertEqual(graph["st-03"], ["st-01"])
 
     def test_03_trusted_approval_required_before_dispatch(self):
-        """3. Execution fails closed if approval key cannot be resolved in non-interactive mode."""
+        """3. Execution fails closed when no human-approved manifest exists."""
         plan_file = self._create_sample_plan()
-        with patch("scripts.schedule_task_dag._get_or_provision_approval_key", return_value=None):
-            res = run_orchestrated_plan(
-                plan_file=plan_file,
-                branch_slug=self.branch_slug,
-                repo_root=self.repo_root,
-                interactive=False
-            )
-            self.assertFalse(res["success"])
-            self.assertEqual(res["exit_code"], 2)
-            self.assertTrue("ERR_TRUSTED_HUMAN_APPROVAL_UNAVAILABLE" in res["error"] or "ERR_APPROVAL_REJECTED" in res["error"])
-
-    def test_04_approval_rejection_prevents_worker_execution(self):
-        """4. Invalid approval token or rejected confirmation phrase prevents worker execution."""
-        plan_file = self._create_sample_plan()
-        # Non-hex secret token raises error during approval
         res = run_orchestrated_plan(
             plan_file=plan_file,
             branch_slug=self.branch_slug,
             repo_root=self.repo_root,
-            user_secret="invalid_secret_token_123",
-            interactive=True,
-            input_stream=io.StringIO("WRONG_CONFIRMATION\n"),
-            output_stream=io.StringIO()
+            run_id="run_missing_approval",
         )
         self.assertFalse(res["success"])
-        self.assertIn("ERR_APPROVAL_REJECTED", res["error"])
+        self.assertEqual(res["exit_code"], 2)
+        self.assertIn("ERR_APPROVAL_MANIFEST_MISSING", res["error"])
+
+    def test_04_approval_rejection_prevents_worker_execution(self):
+        """4. A manifest rejected by validation prevents worker execution."""
+        plan_file = self._create_sample_plan()
+        self._approve_plan(plan_file, "run_rejected_approval")
+        manifest_path = self.work_dir / ".approval_manifest.json"
+        manifest_path.write_text("{invalid", encoding="utf-8")
+        res = run_orchestrated_plan(
+            plan_file=plan_file,
+            branch_slug=self.branch_slug,
+            repo_root=self.repo_root,
+            run_id="run_rejected_approval",
+        )
+        self.assertFalse(res["success"])
+        self.assertIn("ERR_APPROVAL_MANIFEST_CORRUPT", res["error"])
 
     def test_05_materialization_failure_prevents_approval_and_execution(self):
         """5. Invalid plan file raises error before approval or scheduler initialization."""
@@ -227,8 +273,7 @@ class TestUnifiedOrchestratorBridge(unittest.TestCase):
     def test_07_independent_tasks_eligible_for_parallel_dispatch(self):
         """7. Independent tasks (Category A) are scheduled into READY wave 1 concurrently."""
         plan_file = self._create_sample_plan()
-
-        valid_secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        self._approve_plan(plan_file, "run_parallel")
 
         # Mock worker execution to record worker contexts
         executed_tasks = []
@@ -258,10 +303,8 @@ class TestUnifiedOrchestratorBridge(unittest.TestCase):
             plan_file=plan_file,
             branch_slug=self.branch_slug,
             repo_root=self.repo_root,
-            user_secret=valid_secret,
             worker_adapter=adapter,
-            interactive=True,
-            output_stream=io.StringIO(),
+            run_id="run_parallel",
             max_waves=5
         )
 
@@ -272,7 +315,7 @@ class TestUnifiedOrchestratorBridge(unittest.TestCase):
     def test_08_dependent_task_blocked_until_prerequisite_integrated(self):
         """8. Dependent task st-03 is not dispatched until st-01 is verified and integrated."""
         plan_file = self._create_sample_plan()
-        valid_secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        self._approve_plan(plan_file, "run_dependency", max_workers=1)
 
         execution_order = []
 
@@ -308,10 +351,8 @@ class TestUnifiedOrchestratorBridge(unittest.TestCase):
             plan_file=plan_file,
             branch_slug=self.branch_slug,
             repo_root=self.repo_root,
-            user_secret=valid_secret,
             worker_adapter=adapter,
-            interactive=False,
-            output_stream=io.StringIO(),
+            run_id="run_dependency",
             max_workers=1,
             max_waves=5
         )
@@ -325,7 +366,7 @@ class TestUnifiedOrchestratorBridge(unittest.TestCase):
     def test_09_worker_failure_propagated_to_terminal_result(self):
         """9. Worker failure is captured and causes pipeline to return success=False and NEEDS_REVIEW."""
         plan_file = self._create_sample_plan()
-        valid_secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        self._approve_plan(plan_file, "run_worker_failure")
 
         def failing_exec(ctx, timeout):
             return WorkerExecutionResult(exit_code=1, completion_claimed=False, error_message="Build error")
@@ -336,10 +377,8 @@ class TestUnifiedOrchestratorBridge(unittest.TestCase):
             plan_file=plan_file,
             branch_slug=self.branch_slug,
             repo_root=self.repo_root,
-            user_secret=valid_secret,
             worker_adapter=adapter,
-            interactive=False,
-            output_stream=io.StringIO(),
+            run_id="run_worker_failure",
             max_waves=5
         )
 
@@ -349,7 +388,7 @@ class TestUnifiedOrchestratorBridge(unittest.TestCase):
     def test_10_execution_reporting_generated(self):
         """10. Execution report execution_report.md is persisted upon orchestration completion."""
         plan_file = self._create_sample_plan()
-        valid_secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        self._approve_plan(plan_file, "run_reporting")
 
         def fake_exec(ctx, timeout):
             task_id = ctx["task_id"]
@@ -380,10 +419,8 @@ class TestUnifiedOrchestratorBridge(unittest.TestCase):
             plan_file=plan_file,
             branch_slug=self.branch_slug,
             repo_root=self.repo_root,
-            user_secret=valid_secret,
             worker_adapter=adapter,
-            interactive=False,
-            output_stream=io.StringIO(),
+            run_id="run_reporting",
             max_waves=5
         )
 
@@ -404,6 +441,7 @@ class TestUnifiedOrchestratorBridge(unittest.TestCase):
                 "--plan-file", str(plan_file),
                 "--branch", self.branch_slug,
                 "--repo-root", str(self.repo_root),
+                "--run-id", "run_cli_dry",
                 "--dry-run"
             ])
             # Should complete without exit(1/2/3) or call exit(0)
@@ -416,53 +454,24 @@ class TestUnifiedOrchestratorBridge(unittest.TestCase):
                 "--plan-file", str(self.work_dir / "nonexistent_plan.md"),
                 "--branch", self.branch_slug,
                 "--repo-root", str(self.repo_root)
+                ,"--run-id", "run_cli_invalid"
             ])
             mock_exit.assert_called_with(1)
 
-    def test_12_model_b_auto_resolution_signs_manifest_non_interactively(self):
-        """12. Phase 2A Model B auto-resolution resolves .git/approval.key and signs manifest when ide_approval_mode=True."""
+        with self.assertRaises(SystemExit) as ctx:
+            bridge_main([
+                "--plan-file", str(plan_file),
+                "--branch", self.branch_slug,
+                "--repo-root", str(self.repo_root),
+                "--run-id", "run_cli_token_rejected",
+                "--token", "secret",
+            ])
+        self.assertEqual(ctx.exception.code, 2)
+
+    def test_12_preapproved_manifest_runs_without_prompt(self):
+        """12. A preapproved manifest permits execution without signing or prompting."""
         plan_file = self._create_sample_plan()
-
-        def fake_exec(ctx, timeout):
-            wt = Path(ctx["working_directory"])
-            wt.mkdir(parents=True, exist_ok=True)
-            task_id = ctx["task_id"]
-            rel_f = Path("src/example") / ("model.py" if task_id == "st-01" else ("repository.py" if task_id == "st-02" else "service.py"))
-            (wt / rel_f).parent.mkdir(parents=True, exist_ok=True)
-            (wt / rel_f).write_text(f"# {task_id}\n", encoding="utf-8")
-            return WorkerExecutionResult(exit_code=0, completion_claimed=True)
-
-        adapter = FakeWorkerExecutionAdapter(behavior_map={"st-01": fake_exec, "st-02": fake_exec, "st-03": fake_exec})
-
-        with patch("sys.stdin.isatty", return_value=False):
-            res = run_orchestrated_plan(
-                plan_file=plan_file,
-                branch_slug=self.branch_slug,
-                repo_root=self.repo_root,
-                user_secret=None,
-                ide_approval_mode=True,  # Explicit Model B Invocation Signal
-                worker_adapter=adapter,
-                interactive=False,
-                output_stream=io.StringIO(),
-                max_waves=5
-            )
-
-        self.assertTrue(res["success"], f"res={res}")
-        manifest_path = self.work_dir / ".approval_manifest.json"
-        self.assertTrue(manifest_path.exists())
-
-        scheduler = TaskScheduler(repo_root=self.repo_root, branch_slug=self.branch_slug, max_workers=2)
-        manifest_data, err = scheduler.load_approval_manifest()
-        self.assertIsNotNone(manifest_data, f"load_approval_manifest error: {err}")
-        self.assertIsNone(err)
-
-    def test_13_model_b_auto_resolution_reuses_existing_approval_key(self):
-        """13. Phase 2A Model B auto-resolution reuses existing .git/approval.key without overwriting key material."""
-        plan_file = self._create_sample_plan()
-        key_path = self.repo_root / ".git" / "approval.key"
-        key_path.parent.mkdir(parents=True, exist_ok=True)
-        fixed_key = bytes.fromhex("11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff")
-        key_path.write_bytes(fixed_key)
+        self._approve_plan(plan_file, "run_preapproved")
 
         def fake_exec(ctx, timeout):
             wt = Path(ctx["working_directory"])
@@ -479,11 +488,52 @@ class TestUnifiedOrchestratorBridge(unittest.TestCase):
             plan_file=plan_file,
             branch_slug=self.branch_slug,
             repo_root=self.repo_root,
-            user_secret=None,
-            ide_approval_mode=True,
+            run_id="run_preapproved",
             worker_adapter=adapter,
-            interactive=False,
-            output_stream=io.StringIO(),
+            max_waves=5,
+        )
+
+        self.assertTrue(res["success"], f"res={res}")
+        manifest_path = self.work_dir / ".approval_manifest.json"
+        self.assertTrue(manifest_path.exists())
+
+        scheduler = TaskScheduler(
+            repo_root=self.repo_root,
+            branch_slug=self.branch_slug,
+            max_workers=2,
+            run_id="run_preapproved",
+        )
+        manifest_data, err = scheduler.load_approval_manifest()
+        self.assertIsNotNone(manifest_data, f"load_approval_manifest error: {err}")
+        self.assertIsNone(err)
+
+    def test_13_existing_secure_approval_key_is_reused(self):
+        """13. Existing secure approval key material is reused without replacement."""
+        plan_file = self._create_sample_plan()
+        key_path = self.repo_root / ".git" / "approval.key"
+        key_path.parent.mkdir(parents=True, exist_ok=True)
+        fixed_key = bytes.fromhex("11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff")
+        key_path.write_bytes(fixed_key)
+        key_path.chmod(0o600)
+        self._approve_plan(plan_file, "run_key_reuse")
+
+        def fake_exec(ctx, timeout):
+            wt = Path(ctx["working_directory"])
+            wt.mkdir(parents=True, exist_ok=True)
+            task_id = ctx["task_id"]
+            rel_f = Path("src/example") / ("model.py" if task_id == "st-01" else ("repository.py" if task_id == "st-02" else "service.py"))
+            (wt / rel_f).parent.mkdir(parents=True, exist_ok=True)
+            (wt / rel_f).write_text(f"# {task_id}\n", encoding="utf-8")
+            return WorkerExecutionResult(exit_code=0, completion_claimed=True)
+
+        adapter = FakeWorkerExecutionAdapter(behavior_map={"st-01": fake_exec, "st-02": fake_exec, "st-03": fake_exec})
+
+        res = run_orchestrated_plan(
+            plan_file=plan_file,
+            branch_slug=self.branch_slug,
+            repo_root=self.repo_root,
+            run_id="run_key_reuse",
+            worker_adapter=adapter,
             max_waves=5
         )
 
@@ -491,8 +541,9 @@ class TestUnifiedOrchestratorBridge(unittest.TestCase):
         self.assertEqual(key_path.read_bytes(), fixed_key, "Approval key must not be overwritten or replaced")
 
     def test_14_manifest_verification_rejects_tampered_plan(self):
-        """14. Phase 2A manifest verification fails closed if plan.md is modified post-approval."""
+        """14. Manifest verification fails closed if plan.md is modified post-approval."""
         plan_file = self._create_sample_plan()
+        self._approve_plan(plan_file, "run_tampered_plan")
 
         def fake_exec(ctx, timeout):
             wt = Path(ctx["working_directory"])
@@ -509,11 +560,8 @@ class TestUnifiedOrchestratorBridge(unittest.TestCase):
             plan_file=plan_file,
             branch_slug=self.branch_slug,
             repo_root=self.repo_root,
-            user_secret=None,
-            ide_approval_mode=True,
+            run_id="run_tampered_plan",
             worker_adapter=adapter,
-            interactive=False,
-            output_stream=io.StringIO(),
             max_waves=5
         )
         self.assertTrue(res["success"])
@@ -521,27 +569,32 @@ class TestUnifiedOrchestratorBridge(unittest.TestCase):
         # Tamper plan.md post-approval
         plan_file.write_text(plan_file.read_text(encoding="utf-8") + "\n<!-- Tampered content -->\n", encoding="utf-8")
 
-        scheduler = TaskScheduler(repo_root=self.repo_root, branch_slug=self.branch_slug, max_workers=2)
+        scheduler = TaskScheduler(
+            repo_root=self.repo_root,
+            branch_slug=self.branch_slug,
+            max_workers=2,
+            run_id="run_tampered_plan",
+        )
         manifest_data, err = scheduler.load_approval_manifest()
         self.assertIsNone(manifest_data)
         self.assertIn("ERR_APPROVAL_MANIFEST_INVALIDATED", err)
 
-    def test_15_model_b_auto_resolution_fails_closed_on_invalid_key(self):
-        """15. Phase 2A Model B fails closed with exit code 2 if approval key auto-resolution fails."""
+    def test_15_insecure_approval_key_fails_closed(self):
+        """15. Insecure approval-key permissions fail closed before execution."""
         plan_file = self._create_sample_plan()
+        self._approve_plan(plan_file, "run_insecure_key")
+        key_path = self.repo_root / ".git" / "approval.key"
+        key_path.chmod(0o644)
 
-        with patch("scripts.schedule_task_dag._get_or_provision_approval_key", return_value=None):
-            res = run_orchestrated_plan(
-                plan_file=plan_file,
-                branch_slug=self.branch_slug,
-                repo_root=self.repo_root,
-                user_secret=None,
-                ide_approval_mode=True,
-                interactive=False,
-                output_stream=io.StringIO()
-            )
-            self.assertFalse(res["success"])
-            self.assertEqual(res["exit_code"], 2)
+        res = run_orchestrated_plan(
+            plan_file=plan_file,
+            branch_slug=self.branch_slug,
+            repo_root=self.repo_root,
+            run_id="run_insecure_key",
+        )
+        self.assertFalse(res["success"])
+        self.assertEqual(res["exit_code"], 2)
+        self.assertIn("ERR_APPROVAL_KEY_INSECURE", res["error"])
 
     def test_16_existing_invalid_manifest_fails_closed_without_re_signing(self):
         """16. Phase 2A correction: Existing invalid manifest (tampered plan) fails closed without re-signing or overwriting manifest."""
@@ -558,16 +611,15 @@ class TestUnifiedOrchestratorBridge(unittest.TestCase):
 
         adapter = FakeWorkerExecutionAdapter(behavior_map={"st-01": fake_exec, "st-02": fake_exec, "st-03": fake_exec})
 
-        # Step A: Run once to create valid manifest
+        self._approve_plan(plan_file, "run_invalid_manifest")
+
+        # Step A: Run once
         res1 = run_orchestrated_plan(
             plan_file=plan_file,
             branch_slug=self.branch_slug,
             repo_root=self.repo_root,
-            user_secret=None,
-            ide_approval_mode=True,
             worker_adapter=adapter,
-            interactive=False,
-            output_stream=io.StringIO(),
+            run_id="run_invalid_manifest",
             overwrite=True,
             max_waves=5
         )
@@ -584,11 +636,8 @@ class TestUnifiedOrchestratorBridge(unittest.TestCase):
             plan_file=plan_file,
             branch_slug=self.branch_slug,
             repo_root=self.repo_root,
-            user_secret=None,
-            ide_approval_mode=True,
             worker_adapter=adapter,
-            interactive=False,
-            output_stream=io.StringIO(),
+            run_id="run_invalid_manifest",
             overwrite=True,
             max_waves=5
         )
@@ -614,40 +663,34 @@ class TestUnifiedOrchestratorBridge(unittest.TestCase):
             plan_file=plan_file,
             branch_slug=self.branch_slug,
             repo_root=self.repo_root,
-            user_secret=None,
-            ide_approval_mode=True,
-            interactive=False,
-            output_stream=io.StringIO(),
+            run_id="run_corrupt_manifest",
             overwrite=True
         )
 
         self.assertFalse(res["success"])
         self.assertEqual(res["exit_code"], 2)
-        self.assertIn("ERR_APPROVAL_MANIFEST_INVALIDATED", res["error"])
+        self.assertIn("ERR_APPROVAL_MANIFEST_CORRUPT", res["error"])
         self.assertEqual(manifest_path.read_text(encoding="utf-8"), "{corrupt_json: invalid")
 
-    def test_18_ordinary_non_interactive_invocation_fails_closed_without_ide_approval_mode(self):
-        """18. Phase 2A Model B boundary: Ordinary non-interactive CLI invocation (ide_approval_mode=False) fails closed when manifest is absent."""
+    def test_18_noninteractive_invocation_requires_existing_approval(self):
+        """18. Ordinary invocation fails closed when an approval manifest is absent."""
         plan_file = self._create_sample_plan()
 
         res = run_orchestrated_plan(
             plan_file=plan_file,
             branch_slug=self.branch_slug,
             repo_root=self.repo_root,
-            user_secret=None,
-            ide_approval_mode=False,  # Ordinary non-interactive invocation
-            interactive=False,
-            output_stream=io.StringIO()
+            run_id="run_no_approval",
         )
 
         self.assertFalse(res["success"])
         self.assertEqual(res["exit_code"], 2)
-        self.assertIn("ERR_TRUSTED_HUMAN_APPROVAL_UNAVAILABLE", res["error"])
+        self.assertIn("ERR_APPROVAL_MANIFEST_MISSING", res["error"])
         manifest_path = self.work_dir / ".approval_manifest.json"
         self.assertFalse(manifest_path.exists(), "Manifest must NOT be auto-signed during ordinary non-interactive invocation")
 
-    def test_19_cli_flag_parsing_for_ide_approval_mode(self):
-        """19. CLI main() parses --ide-approval-mode flag correctly."""
+    def test_19_cli_requires_approval_bound_run_id(self):
+        """19. CLI main() accepts an explicit approval-bound run ID."""
         plan_file = self._create_sample_plan()
 
         with patch("sys.exit") as mock_exit:
@@ -655,7 +698,7 @@ class TestUnifiedOrchestratorBridge(unittest.TestCase):
                 "--plan-file", str(plan_file),
                 "--branch", self.branch_slug,
                 "--repo-root", str(self.repo_root),
-                "--ide-approval-mode",
+                "--run-id", "run_cli_approval",
                 "--dry-run"
             ])
             if mock_exit.called:
@@ -687,15 +730,13 @@ class TestUnifiedOrchestratorBridge(unittest.TestCase):
 """
         plan_file = proof_work_dir / "plan.md"
         plan_file.write_text(proof_plan_content, encoding="utf-8")
+        self._approve_plan(plan_file, "run_real_worker", proof_slug)
 
         res = run_orchestrated_plan(
             plan_file=plan_file,
             branch_slug=proof_slug,
             repo_root=self.repo_root,
-            user_secret=None,
-            ide_approval_mode=True,
-            interactive=False,
-            output_stream=io.StringIO(),
+            run_id="run_real_worker",
             max_workers=2,
             max_waves=5
         )
@@ -729,6 +770,7 @@ class TestUnifiedOrchestratorBridge(unittest.TestCase):
 """
         plan_file_a = success_work_dir / "plan.md"
         plan_file_a.write_text(plan_content_a, encoding="utf-8")
+        self._approve_plan(plan_file_a, "run_dod_success", success_slug)
 
         verifier_success = self.repo_root / "dod_success_ver.py"
         verifier_success.write_text("import sys; sys.exit(0)\n", encoding="utf-8")
@@ -737,10 +779,7 @@ class TestUnifiedOrchestratorBridge(unittest.TestCase):
             plan_file=plan_file_a,
             branch_slug=success_slug,
             repo_root=self.repo_root,
-            user_secret=None,
-            ide_approval_mode=True,
-            interactive=False,
-            output_stream=io.StringIO(),
+            run_id="run_dod_success",
             max_workers=2,
             max_waves=5,
             verifier_commands=[[sys.executable, str(verifier_success)]]
@@ -769,6 +808,7 @@ class TestUnifiedOrchestratorBridge(unittest.TestCase):
 """
         plan_file_b = fail_work_dir / "plan.md"
         plan_file_b.write_text(plan_content_b, encoding="utf-8")
+        self._approve_plan(plan_file_b, "run_dod_fail", fail_slug)
 
         verifier_fail = self.repo_root / "dod_fail_ver.py"
         verifier_fail.write_text("import sys; sys.exit(1)\n", encoding="utf-8")
@@ -777,10 +817,7 @@ class TestUnifiedOrchestratorBridge(unittest.TestCase):
             plan_file=plan_file_b,
             branch_slug=fail_slug,
             repo_root=self.repo_root,
-            user_secret=None,
-            ide_approval_mode=True,
-            interactive=False,
-            output_stream=io.StringIO(),
+            run_id="run_dod_fail",
             max_workers=2,
             max_waves=5,
             verifier_commands=[[sys.executable, str(verifier_fail)]]
@@ -822,6 +859,7 @@ class TestUnifiedOrchestratorBridge(unittest.TestCase):
 """
         plan_file = dirty_work_dir / "plan.md"
         plan_file.write_text(plan_content, encoding="utf-8")
+        self._approve_plan(plan_file, "run_dirty_preflight", dirty_slug)
 
         # Create uncommitted dirty file in main repo root before running orchestrated plan
         dirty_target = self.repo_root / "dirty_target.txt"
@@ -831,10 +869,7 @@ class TestUnifiedOrchestratorBridge(unittest.TestCase):
             plan_file=plan_file,
             branch_slug=dirty_slug,
             repo_root=self.repo_root,
-            user_secret=None,
-            ide_approval_mode=True,
-            interactive=False,
-            output_stream=io.StringIO(),
+            run_id="run_dirty_preflight",
             max_workers=2,
             max_waves=5
         )
@@ -862,6 +897,7 @@ class TestUnifiedOrchestratorBridge(unittest.TestCase):
 """
         plan_file = dirty_work_dir / "plan.md"
         plan_file.write_text(plan_content, encoding="utf-8")
+        self._approve_plan(plan_file, "run_dirty_cli", dirty_slug)
 
         # Create uncommitted dirty file in main repo root
         (self.repo_root / "cli_dirty_target.txt").write_text("uncommitted change", encoding="utf-8")
@@ -870,7 +906,8 @@ class TestUnifiedOrchestratorBridge(unittest.TestCase):
             "--plan-file", str(plan_file),
             "--branch", dirty_slug,
             "--repo-root", str(self.repo_root),
-            "--ide-approval-mode"
+            "--run-id", "run_dirty_cli",
+            "--overwrite"
         ]
 
         with self.assertRaises(SystemExit) as ctx:
@@ -897,6 +934,7 @@ class TestUnifiedOrchestratorBridge(unittest.TestCase):
 """
         plan_file = dirty_work_dir / "plan.md"
         plan_file.write_text(plan_content, encoding="utf-8")
+        self._approve_plan(plan_file, "run_dirty_summary", dirty_slug)
 
         (self.repo_root / "summary_dirty.txt").write_text("dirty content", encoding="utf-8")
 
@@ -904,10 +942,7 @@ class TestUnifiedOrchestratorBridge(unittest.TestCase):
             plan_file=plan_file,
             branch_slug=dirty_slug,
             repo_root=self.repo_root,
-            user_secret=None,
-            ide_approval_mode=True,
-            interactive=False,
-            output_stream=io.StringIO(),
+            run_id="run_dirty_summary",
             max_workers=2,
             max_waves=5
         )
@@ -940,6 +975,12 @@ class TestUnifiedOrchestratorBridge(unittest.TestCase):
 - Verification Commands:
   - python3 -c "from pathlib import Path; assert Path('src/iso.py').exists()"
 """, encoding="utf-8")
+            self._approve_plan(
+                plan_file,
+                "run_isolated_git_config",
+                self.branch_slug,
+                iso_repo,
+            )
 
             def fake_exec(ctx, timeout):
                 wt = Path(ctx["working_directory"])
@@ -952,10 +993,8 @@ class TestUnifiedOrchestratorBridge(unittest.TestCase):
                 plan_file=plan_file,
                 branch_slug=self.branch_slug,
                 repo_root=iso_repo,
-                ide_approval_mode=True,
+                run_id="run_isolated_git_config",
                 worker_adapter=adapter,
-                interactive=False,
-                output_stream=io.StringIO(),
                 max_waves=5,
             )
 
@@ -964,8 +1003,6 @@ class TestUnifiedOrchestratorBridge(unittest.TestCase):
 
     def test_26_uses_returned_task_states_and_evaluates_unknown_termination_and_cancelled(self):
         """26. run_orchestrated_plan uses returned task_states (no unlocked load_state) and marks UNKNOWN_TERMINATION/CANCELLED as failed."""
-        valid_secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-
         for term_state in ("UNKNOWN_TERMINATION", "CANCELLED"):
             with self.subTest(term_state=term_state):
                 sub_slug = f"test-bridge-{term_state.lower().replace('_', '-')}"
@@ -973,6 +1010,8 @@ class TestUnifiedOrchestratorBridge(unittest.TestCase):
                 sub_work_dir.mkdir(parents=True, exist_ok=True)
                 plan_file = sub_work_dir / "plan.md"
                 plan_file.write_text(self._create_sample_plan().read_text(encoding="utf-8"), encoding="utf-8")
+                run_id = f"run_{term_state.lower()}"
+                self._approve_plan(plan_file, run_id, sub_slug)
                 returned_states = {
                     "st-01": {"internal_state": term_state},
                 }
@@ -985,6 +1024,9 @@ class TestUnifiedOrchestratorBridge(unittest.TestCase):
                         "task_states": returned_states,
                     },
                 ), patch(
+                    "scripts.schedule_task_dag.TaskScheduler.claim_approval_manifest",
+                    return_value=({}, None),
+                ), patch(
                     "scripts.schedule_task_dag.TaskScheduler.load_state",
                     side_effect=AssertionError("Unlocked scheduler.load_state() should not be called when task_states is returned"),
                 ):
@@ -992,9 +1034,7 @@ class TestUnifiedOrchestratorBridge(unittest.TestCase):
                         plan_file=plan_file,
                         branch_slug=sub_slug,
                         repo_root=self.repo_root,
-                        user_secret=valid_secret,
-                        interactive=False,
-                        output_stream=io.StringIO(),
+                        run_id=run_id,
                         max_waves=5,
                     )
                 self.assertFalse(res["success"], res)
@@ -1029,6 +1069,7 @@ class TestUnifiedOrchestratorBridge(unittest.TestCase):
 - Verification Commands:
   - python3 -c "from pathlib import Path; assert Path('src/example/service.py').exists()"
 """, encoding="utf-8")
+        self._approve_plan(plan_file, "run_engine_exception", max_workers=1)
 
         def exec_task(ctx, timeout):
             wt = Path(ctx["working_directory"])
@@ -1045,15 +1086,14 @@ class TestUnifiedOrchestratorBridge(unittest.TestCase):
             plan_file=plan_file,
             branch_slug=self.branch_slug,
             repo_root=self.repo_root,
-            ide_approval_mode=True,
             worker_adapter=adapter,
-            interactive=False,
-            output_stream=io.StringIO(),
+            run_id="run_engine_exception",
             max_workers=1,
             max_waves=5,
         )
 
         self.assertFalse(res["success"])
+        self.assertIn("terminal_status", res, res)
         self.assertEqual(res["terminal_status"], "ENGINE_EXCEPTION")
         self.assertEqual(res["exit_code"], 3)
         self.assertIn("ERR_ORCHESTRATION_ENGINE_EXCEPTION: Simulated wave-2 worker dispatch crash", res["error"])

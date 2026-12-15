@@ -38,6 +38,10 @@ To run targeted test classes for specific subsystems:
   ```bash
   python3 -B -m unittest tests.test_schedule_task_dag.TestPhase3RetentionAndCompaction tests.test_manage_ai_artifacts
   ```
+- **Human Approval and Replay Protection:**
+  ```bash
+  python3 -B -m unittest tests.test_human_approval tests.test_run_orchestrated_plan tests.test_e2e_generic_orchestration
+  ```
 
 ### 1.3 Platform-Specific Skips (macOS vs. Linux/Windows) & Isolation
 The test suite contains 6 tests that are conditionally skipped on macOS based on OS host capabilities:

@@ -9,11 +9,11 @@ Safe Universal Core Upgrades, and Working Python & Android/Gradle Examples.
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import re
-import secrets
 import shutil
 import subprocess
 import sys
@@ -37,6 +37,8 @@ from scripts.project_contract import (  # noqa: E402
     resolve_verification_commands,
 )
 from scripts.run_orchestrated_plan import run_orchestrated_plan  # noqa: E402
+from scripts.materialize_plan import materialize_plan  # noqa: E402
+from scripts.schedule_task_dag import sign_manifest_with_user_confirmation  # noqa: E402
 from scripts.validate_platform_state import run_validation  # noqa: E402
 
 
@@ -52,6 +54,37 @@ def _git(repo_dir: Path, *args: str) -> subprocess.CompletedProcess:
 
 def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+class _ApprovalChallengeInput:
+    def __init__(self, output_stream):
+        self.output_stream = output_stream
+
+    def readline(self):
+        output = self.output_stream.getvalue()
+        marker = "Approval Context:"
+        context_hash = output.split(marker, 1)[1].strip().splitlines()[0].strip()
+        return f"APPROVE {context_hash[:8]}\n"
+
+
+def _approve_plan(plan_file: Path, repo_dir: Path, branch: str, run_id: str) -> None:
+    materialize_plan(
+        plan_file=plan_file,
+        branch_slug=branch,
+        repo_root=repo_dir,
+        overwrite=True,
+    )
+    output_stream = io.StringIO()
+    sign_manifest_with_user_confirmation(
+        work_dir=repo_dir / "ai" / "work" / branch,
+        interactive=True,
+        input_stream=_ApprovalChallengeInput(output_stream),
+        output_stream=output_stream,
+        repo_root=repo_dir,
+        branch_slug=branch,
+        max_workers=2,
+        run_id=run_id,
+    )
 
 
 class TestBootstrapUpgradeAndExamples(unittest.TestCase):
@@ -359,14 +392,13 @@ test_path.write_text(test_text, encoding="utf-8")
         adapter = SubprocessWorkerExecutionAdapter(
             worker_cmd=[sys.executable, "-B", str(worker_bin)]
         )
-        token = secrets.token_hex(32)
+        _approve_plan(plan_file, sample_repo, branch, "run_sample_multiply")
         with patch.dict(os.environ, {"CI": "false"}):
             orch = run_orchestrated_plan(
                 plan_file=plan_file,
                 branch_slug=branch,
                 repo_root=sample_repo,
-                user_secret=token,
-                interactive=True,
+                run_id="run_sample_multiply",
                 worker_adapter=adapter,
                 max_workers=2,
             )

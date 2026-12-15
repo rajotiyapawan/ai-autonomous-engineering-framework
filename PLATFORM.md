@@ -100,7 +100,7 @@ A code-changing task is **DONE** only when all conditions in [`ai/core/definitio
    - **3-Rank Lock Hierarchy**: Worktree scheduler lock (`.scheduler_state.lock` Rank 1), outer execution lock (Rank 2), inner queue lock (Rank 3).
    - **Platform Supervision Gating**: Process-containment supervision fails closed (`ERR_BUILD_SUPERVISION_UNSUPPORTED` / `ERR_GRADLE_SUPERVISION_UNSUPPORTED`) on platforms without an unprivileged kernel containment boundary.
 10. **Consolidated Approval Authenticity & Dispatch Enforcement**:
-    - Subtasks cannot be dispatched without a valid HMAC-signed `.approval_manifest.json`. Modifying plans post-approval invalidates the signature (`ERR_APPROVAL_MANIFEST_INVALIDATED`).
+    - Subtasks cannot be dispatched without a valid HMAC-signed `.approval_manifest.json` claimed for the exact run ID. Approval requires one genuine interactive IAD challenge; CLI/environment tokens and synthetic approval are prohibited. Modifying plans or execution context post-approval invalidates the signature (`ERR_APPROVAL_MANIFEST_INVALIDATED`).
 11. **Mandatory Autonomous Parallelization Discovery Invariant**: Every implementation plan MUST autonomously record a `Task Decomposition & Parallelization Strategy` section.
 
 ---

@@ -11,7 +11,7 @@ Security Invariants:
 1. Originates from a trusted interactive human boundary (requires interactive terminal).
 2. Prevents automated agent self-authorization (strips secrets, fails closed on non-interactive callers).
 3. Binds approval cryptographically to the exact parent plan hash, subtask signatures, and governance sources.
-4. Ensures approval secrets are entered securely via getpass and never persisted in plaintext or environment variables.
+4. Uses a secure repository-local HMAC key and never accepts approval secrets through CLI or environment variables.
 5. Fails closed on rejection, tampering, cancellation, or corrupt structures.
 
 Usage:
@@ -20,7 +20,6 @@ Usage:
 
 import os
 import sys
-import getpass
 import argparse
 from pathlib import Path
 
@@ -33,9 +32,7 @@ from scripts.schedule_task_dag import (
     TaskScheduler,
     compute_iad_document_hash,
     generate_iad_document,
-    _get_or_provision_approval_key,
     sign_manifest_with_user_confirmation,
-    validate_and_decode_approval_secret,
 )
 from scripts.validate_platform_state import get_git_branch, get_git_root
 
@@ -46,6 +43,7 @@ def main():
     )
     parser.add_argument("--repo-root", type=str, default=None, help="Repository root path")
     parser.add_argument("--branch-slug", type=str, default=None, help="Branch slug for work directory")
+    parser.add_argument("--run-id", type=str, default=None, help="Run ID to bind to the approval")
     parser.add_argument("--overwrite", action="store_true", help="Force overwrite of existing .approval_manifest.json")
     args = parser.parse_args()
 
@@ -54,7 +52,7 @@ def main():
 
     # Security Guard: Interactive Terminal Verification
     # In automated subshells or scripts without a controlling terminal, fail closed immediately.
-    if not sys.stdin.isatty():
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
         print("❌ Error: approve_plan.py requires an interactive terminal session with a human developer.", file=sys.stderr)
         print("Automated agents cannot self-authorize plans. Manifest signing fails closed.", file=sys.stderr)
         return 1
@@ -66,7 +64,11 @@ def main():
         else:
             branch_slug = "default"
 
-    scheduler = TaskScheduler(repo_root=repo_root, branch_slug=branch_slug)
+    scheduler = TaskScheduler(
+        repo_root=repo_root,
+        branch_slug=branch_slug,
+        run_id=args.run_id,
+    )
 
     if not scheduler.work_dir.exists():
         print(f"❌ Error: Work directory does not exist: {scheduler.work_dir}", file=sys.stderr)
@@ -87,16 +89,13 @@ def main():
     print("=" * 78)
     print(f"Authoritative IAD Path: {iad_path}")
     print(f"IAD Document Hash:      {iad_hash}")
+    print(f"Run ID:                  {scheduler.run_id}")
     print("-" * 78)
     print(iad_content)
-
-    # Load persistent approval key automatically (no getpass token entry)
-    token = _get_or_provision_approval_key(scheduler.repo_root, create_if_missing=True)
 
     try:
         sign_manifest_with_user_confirmation(
             work_dir=scheduler.work_dir,
-            user_secret=token,
             interactive=True,
             repo_root=scheduler.repo_root,
             overwrite=args.overwrite,

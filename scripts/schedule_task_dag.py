@@ -13,9 +13,7 @@ Dual-Scheduler Architecture:
    worktrees with explicit centralized process sanitization (`spawn_sanitized_subprocess`) stripping
    ORCHESTRATOR_USER_APPROVAL_TOKEN and all approval-signing secrets.
 3. Consolidated Approval Gate & Authenticity: Enforces that subtasks cannot enter READY or dispatch without
-   a valid, cryptographically signed user-approved implementation manifest (.approval_manifest.json
-   bound via HMAC to ORCHESTRATOR_USER_APPROVAL_TOKEN). Signing is disabled and fails closed
-   in automated agent runtime to prevent self-approval.
+   a valid, cryptographically signed, human-approved implementation manifest (.approval_manifest.json).
 
 Usage:
     python3 scripts/schedule_task_dag.py [--repo-root REPO_ROOT] [--schedule] [--ingest-event EVENT_JSON]
@@ -35,6 +33,8 @@ import datetime
 import argparse
 import subprocess
 import threading
+import stat
+import errno
 from pathlib import Path
 
 # Try cross-platform file locking imports
@@ -1547,6 +1547,61 @@ RUN_ID_REGEX = re.compile(r'^[a-zA-Z0-9_-]{1,64}$')
 DEFAULT_SENTINEL = object()
 
 
+APPROVAL_KEY_FILENAME = "approval.key"
+APPROVAL_AUTHORIZATION_METHOD = "INTERACTIVE_IAD_CHALLENGE"
+
+
+def _approval_key_path(repo_root):
+    return Path(repo_root).resolve() / ".git" / APPROVAL_KEY_FILENAME
+
+
+def _validate_approval_key_fd(fd, key_path):
+    if not HAS_FCNTL:
+        raise ValueError(
+            "ERR_APPROVAL_KEY_SECURE_PERMISSIONS_UNAVAILABLE: "
+            "Secure approval-key ownership and permission verification is unavailable on this platform."
+        )
+
+    key_stat = os.fstat(fd)
+    if not stat.S_ISREG(key_stat.st_mode):
+        raise ValueError(f"ERR_APPROVAL_KEY_INSECURE: Approval key '{key_path}' is not a regular file.")
+    if key_stat.st_uid != os.geteuid():
+        raise ValueError(f"ERR_APPROVAL_KEY_INSECURE: Approval key '{key_path}' is not owned by the current user.")
+    if stat.S_IMODE(key_stat.st_mode) != 0o600:
+        raise ValueError(
+            f"ERR_APPROVAL_KEY_INSECURE: Approval key '{key_path}' must have exactly 0600 permissions."
+        )
+
+
+def _read_secure_approval_key(key_path):
+    no_follow = getattr(os, "O_NOFOLLOW", 0)
+    if not no_follow:
+        raise ValueError(
+            "ERR_APPROVAL_KEY_SECURE_PERMISSIONS_UNAVAILABLE: "
+            "The platform cannot safely reject symlinked approval keys."
+        )
+
+    fd = None
+    try:
+        fd = os.open(str(key_path), os.O_RDONLY | no_follow)
+        _validate_approval_key_fd(fd, key_path)
+        raw = os.read(fd, 33)
+        if len(raw) != 32:
+            raise ValueError(
+                f"ERR_APPROVAL_KEY_INVALID: Approval key '{key_path}' must contain exactly 32 bytes."
+            )
+        return raw
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError as exc:
+        if getattr(exc, "errno", None) == errno.ELOOP:
+            raise ValueError(f"ERR_APPROVAL_KEY_INSECURE: Approval key '{key_path}' must not be a symlink.") from exc
+        raise ValueError(f"ERR_APPROVAL_KEY_UNREADABLE: Cannot securely read approval key '{key_path}': {exc}") from exc
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
 def _get_or_provision_approval_key(repo_root=None, create_if_missing=False):
     if repo_root is None:
         try:
@@ -1558,36 +1613,99 @@ def _get_or_provision_approval_key(repo_root=None, create_if_missing=False):
                 repo_root = Path.cwd()
     if not repo_root:
         repo_root = Path.cwd()
-    repo_root = Path(repo_root).resolve()
-    key_path = repo_root / ".git" / "approval.key"
 
-    if key_path.exists():
-        try:
-            raw = key_path.read_bytes()
-            if len(raw) == 32:
-                return raw
-            elif len(raw.strip()) == 64:
-                return bytes.fromhex(raw.strip().decode("utf-8"))
-        except Exception:
-            pass
-
+    key_path = _approval_key_path(repo_root)
+    existing_key = _read_secure_approval_key(key_path)
+    if existing_key is not None:
+        return existing_key
     if not create_if_missing:
         return None
 
-    if not key_path.parent.exists():
-        try:
-            key_path.parent.mkdir(parents=True, exist_ok=True)
-        except Exception:
-            return None
+    if not key_path.parent.is_dir():
+        raise ValueError(f"ERR_APPROVAL_KEY_PARENT_UNAVAILABLE: Git directory '{key_path.parent}' is unavailable.")
+
+    no_follow = getattr(os, "O_NOFOLLOW", 0)
+    if not no_follow:
+        raise ValueError(
+            "ERR_APPROVAL_KEY_SECURE_PERMISSIONS_UNAVAILABLE: "
+            "The platform cannot safely create a non-symlink approval key."
+        )
 
     new_key = secrets.token_bytes(32)
+    fd = None
+    created = False
     try:
-        key_path.write_bytes(new_key)
-        if os.name != "nt":
-            os.chmod(str(key_path), 0o600)
+        fd = os.open(
+            str(key_path),
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | no_follow,
+            0o600,
+        )
+        created = True
+        os.fchmod(fd, 0o600)
+        _validate_approval_key_fd(fd, key_path)
+        written = 0
+        while written < len(new_key):
+            written += os.write(fd, new_key[written:])
+        os.fsync(fd)
+    except FileExistsError:
+        return _read_secure_approval_key(key_path)
     except Exception:
-        pass
-    return new_key
+        if created:
+            try:
+                key_path.unlink()
+            except Exception:
+                pass
+        raise
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+    verified_key = _read_secure_approval_key(key_path)
+    if verified_key != new_key:
+        raise ValueError(f"ERR_APPROVAL_KEY_VERIFICATION_FAILED: Approval key '{key_path}' could not be verified.")
+    return verified_key
+
+
+def build_approval_context(
+    *,
+    approval_id,
+    authorization_method,
+    key_id,
+    approver,
+    approved_utc,
+    expires_utc,
+    nonce,
+    repository_identity,
+    branch_slug,
+    coordinator_head,
+    iad_document_hash,
+    max_workers,
+    run_id,
+    parent_plan_hash,
+    subtask_manifests,
+    governance_sources_hash,
+):
+    context = {
+        "approval_id": approval_id,
+        "authorization_method": authorization_method,
+        "key_id": key_id,
+        "approver": approver,
+        "approved_utc": approved_utc,
+        "expires_utc": expires_utc,
+        "nonce": nonce,
+        "repository_identity": repository_identity,
+        "branch_slug": branch_slug,
+        "coordinator_head": coordinator_head,
+        "iad_document_hash": iad_document_hash,
+        "max_workers": int(max_workers),
+        "run_id": run_id,
+        "parent_plan_hash": parent_plan_hash,
+        "schema_version": "2.1.0",
+        "subtask_manifests": subtask_manifests,
+    }
+    if governance_sources_hash:
+        context["governance_sources_hash"] = governance_sources_hash
+    return context
 
 
 def sign_manifest_with_user_confirmation(
@@ -1606,10 +1724,9 @@ def sign_manifest_with_user_confirmation(
     branch_slug=DEFAULT_SENTINEL
 ):
     """
-    Trusted user confirmation and signing routine (Schema v2.0.0).
-    Enforces that manifest signing requires an interactive human confirmation boundary.
-    In automated code/agent execution without interactive streams or explicit confirmation,
-    fails closed with ERR_TRUSTED_HUMAN_APPROVAL_UNAVAILABLE.
+    Trusted human confirmation and signing routine (Schema v2.1.0).
+    The production CLI supplies a real interactive IAD challenge. Internal test
+    callers may provide a fixture secret, but no CLI or environment token is accepted.
     """
     work_dir = Path(work_dir)
     if branch_slug is not DEFAULT_SENTINEL:
@@ -1647,11 +1764,14 @@ def sign_manifest_with_user_confirmation(
     else:
         repo_root = Path(repo_root)
 
+    # Production callers use the secure repository key. The explicit user_secret
+    # parameter remains only for isolated test fixtures and is never exposed by a CLI.
     if user_secret is None:
-        user_secret = _get_or_provision_approval_key(repo_root, create_if_missing=True)
-
-    # Resolve and Validate Secret Token (must be 256 bits / 32 bytes)
-    secret_bytes = validate_and_decode_approval_secret(user_secret)
+        secret_bytes = _get_or_provision_approval_key(repo_root, create_if_missing=True)
+        if secret_bytes is None:
+            raise ValueError("ERR_APPROVAL_KEY_UNAVAILABLE: Secure approval key could not be provisioned.")
+    else:
+        secret_bytes = validate_and_decode_approval_secret(user_secret)
 
     # Compute Parent Plan Hash
     parent_plan_hash = compute_plan_hash(plan_path)
@@ -1659,13 +1779,6 @@ def sign_manifest_with_user_confirmation(
     # Generate Authoritative IAD Document and compute its hash
     generate_iad_document(work_dir)
     iad_hash = compute_iad_document_hash(work_dir)
-
-    # Dynamic Confirmation Challenge: APPROVE <hash8>
-    if confirmation_phrase is not None:
-        expected_challenges = [confirmation_phrase]
-    else:
-        expected_challenges = [f"APPROVE {iad_hash[:8]}", f"APPROVE {parent_plan_hash[:8]}"]
-    expected_challenge = expected_challenges[0]
 
     # Compute Subtask Manifests
     subtasks_dir = work_dir / "subtasks"
@@ -1699,18 +1812,78 @@ def sign_manifest_with_user_confirmation(
     except Exception:
         pass
 
+    repo_head, _ = _get_repo_head(repo_root)
+    run_id_val = run_id
+
+    if not run_id_val or max_workers_val is None:
+        sched_state_file = Path(work_dir) / ".scheduler_state.json"
+        if sched_state_file.exists():
+            try:
+                s_data = json.loads(sched_state_file.read_text(encoding="utf-8"))
+                if not run_id_val:
+                    run_id_val = s_data.get("run_id")
+                if max_workers_val is None:
+                    max_workers_val = s_data.get("max_workers")
+            except Exception:
+                pass
+
+    if not run_id_val or max_workers_val is None:
+        sched_temp = TaskScheduler(repo_root=repo_root, branch_slug=branch_slug_val)
+        sched_temp.load_state()
+        if not run_id_val:
+            run_id_val = sched_temp.run_id
+        if max_workers_val is None:
+            max_workers_val = sched_temp.max_workers
+
+    repository_identity = hashlib.sha256(str(repo_root.resolve()).encode("utf-8")).hexdigest()
+    approval_id = f"approval-{uuid.uuid4().hex}"
+    key_id = hashlib.sha256(secret_bytes).hexdigest()
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
+    app_ts = now_utc.isoformat()
+    exp_ts = (now_utc + datetime.timedelta(seconds=ttl_seconds)).isoformat()
+    nonce_val = uuid.uuid4().hex
+
+    context_for_challenge = build_approval_context(
+        approval_id=approval_id,
+        authorization_method=APPROVAL_AUTHORIZATION_METHOD,
+        key_id=key_id,
+        approver=approver,
+        approved_utc=app_ts,
+        expires_utc=exp_ts,
+        nonce=nonce_val,
+        repository_identity=repository_identity,
+        branch_slug=branch_slug_val,
+        coordinator_head=repo_head or "",
+        iad_document_hash=iad_hash,
+        max_workers=max_workers_val,
+        run_id=run_id_val,
+        parent_plan_hash=parent_plan_hash,
+        subtask_manifests=st_manifests,
+        governance_sources_hash=gov_sources_hash,
+    )
+    context_bytes = json.dumps(
+        context_for_challenge,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    approval_context_hash = hashlib.sha256(context_bytes).hexdigest()
+    expected_challenge = (
+        confirmation_phrase
+        if confirmation_phrase is not None
+        else f"APPROVE {approval_context_hash[:8]}"
+    )
+
     out = output_stream if output_stream is not None else sys.stdout
     inp = input_stream if input_stream is not None else sys.stdin
 
-    # Protection against manifest overwrite
+    # Reapproval requires explicit caller authorization but never a second prompt.
     manifest_path = work_dir / ".approval_manifest.json"
     if manifest_path.exists() and not overwrite:
-        out.write(f"⚠️ Warning: .approval_manifest.json already exists at {manifest_path}.\n")
-        out.write("Do you want to overwrite it? Type 'yes' to proceed: ")
-        out.flush()
-        ow_input = inp.readline()
-        if not ow_input or ow_input.strip().lower() not in ("yes", "y"):
-            raise RuntimeError("ERR_MANIFEST_EXISTS: .approval_manifest.json already exists and overwrite was not confirmed.")
+        raise RuntimeError(
+            f"ERR_MANIFEST_EXISTS: .approval_manifest.json already exists at {manifest_path}; "
+            "reapproval requires explicit overwrite authorization."
+        )
 
     # Format Human Review Summary
     review_lines = [
@@ -1720,6 +1893,9 @@ def sign_manifest_with_user_confirmation(
         f"Work Directory:     {work_dir}",
         f"Parent Plan Hash:   {parent_plan_hash}",
         f"IAD Document Hash:  {iad_hash}",
+        f"Approval Context:  {approval_context_hash}",
+        f"Run ID:            {run_id_val}",
+        f"Repository ID:     {repository_identity}",
         f"Governance Hash:    {gov_sources_hash or '(None)'}",
         f"Total Subtasks:     {len(st_manifests)}",
         f"Approval TTL:       {ttl_seconds}s ({(ttl_seconds / 3600):.1f}h)",
@@ -1747,84 +1923,29 @@ def sign_manifest_with_user_confirmation(
         raise RuntimeError("ERR_APPROVAL_REJECTED: End of input reached without confirmation.")
 
     confirmation = user_input.strip()
-    if confirmation not in expected_challenges:
+    if confirmation != expected_challenge:
         raise RuntimeError(
             f"ERR_APPROVAL_REJECTED: User input '{confirmation}' did not match required confirmation phrase '{expected_challenge}'. Approval aborted."
         )
 
-    if branch_slug is not None:
-        if not isinstance(branch_slug, str) or not branch_slug or not BRANCH_SLUG_REGEX.match(branch_slug):
-            raise ValueError(f"ERR_APPROVAL_BRANCH_INVALID: Branch slug '{branch_slug}' contains unsafe characters, whitespace, or exceeds 128 characters limit.")
-        branch_slug_val = branch_slug
-    else:
-        branch_slug_val = work_dir.name
-
-    if max_workers is None:
-        raise ValueError("ERR_APPROVAL_WORKERS_MISSING: Authoritative max_workers is required for manifest signing.")
-    elif max_workers is not DEFAULT_SENTINEL:
-        if isinstance(max_workers, bool) or not isinstance(max_workers, int) or max_workers <= 0:
-            raise ValueError(f"ERR_APPROVAL_WORKERS_INVALID: Worker count '{max_workers}' must be a positive integer for manifest signing.")
-        max_workers_val = max_workers
-    else:
-        max_workers_val = None
-
-    repo_head, _ = _get_repo_head(repo_root)
-    run_id_val = run_id
-
-    if not run_id_val or max_workers_val is None:
-        sched_state_file = Path(work_dir) / ".scheduler_state.json"
-        if sched_state_file.exists():
-            try:
-                s_data = json.loads(sched_state_file.read_text(encoding="utf-8"))
-                if not run_id_val:
-                    run_id_val = s_data.get("run_id")
-                if max_workers_val is None:
-                    max_workers_val = s_data.get("max_workers")
-            except Exception:
-                pass
-
-    if not run_id_val or max_workers_val is None:
-        sched_temp = TaskScheduler(repo_root=repo_root, branch_slug=branch_slug_val)
-        sched_temp.load_state()
-        if not run_id_val:
-            run_id_val = sched_temp.run_id
-        if max_workers_val is None:
-            max_workers_val = sched_temp.max_workers
-
-    # Generate Authoritative IAD Document and compute its hash
-    generate_iad_document(work_dir)
-    iad_hash = compute_iad_document_hash(work_dir)
-
-    # Timestamps & Nonce for Schema v2.1.0
-    now_utc = datetime.datetime.now(datetime.timezone.utc)
-    app_ts = now_utc.isoformat()
-    exp_ts = (now_utc + datetime.timedelta(seconds=ttl_seconds)).isoformat()
-    nonce_val = uuid.uuid4().hex
-
     # Compute Canonical Manifest and HMAC Signature (Schema v2.1.0)
-    canonical_manifest = {
-        "approver": approver,
-        "approved_utc": app_ts,
-        "branch_slug": branch_slug_val,
-        "coordinator_head": repo_head or "",
-        "expires_utc": exp_ts,
-        "iad_document_hash": iad_hash,
-        "max_workers": int(max_workers_val),
-        "nonce": nonce_val,
-        "parent_plan_hash": parent_plan_hash,
-        "run_id": run_id_val,
-        "schema_version": "2.1.0",
-        "subtask_manifests": st_manifests
-    }
-    if gov_sources_hash:
-        canonical_manifest["governance_sources_hash"] = gov_sources_hash
-
-    manifest_bytes = json.dumps(canonical_manifest, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode("utf-8")
+    canonical_manifest = context_for_challenge
+    manifest_bytes = json.dumps(
+        canonical_manifest,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
     manifest_hash = hashlib.sha256(manifest_bytes).hexdigest()
     user_sig = hmac.new(secret_bytes, manifest_hash.encode("utf-8"), hashlib.sha256).hexdigest()
 
     manifest_data = {
         "schema_version": "2.1.0",
+        "approval_id": approval_id,
+        "authorization_method": APPROVAL_AUTHORIZATION_METHOD,
+        "key_id": key_id,
+        "repository_identity": repository_identity,
+        "approval_context_hash": approval_context_hash,
         "parent_plan_hash": parent_plan_hash,
         "branch_slug": branch_slug_val,
         "coordinator_head": repo_head or "",
@@ -1844,17 +1965,63 @@ def sign_manifest_with_user_confirmation(
     if gov_sources_hash:
         manifest_data["governance_sources_hash"] = gov_sources_hash
 
-    # Atomic Write to .approval_manifest.json with restrictive 0600 permissions (never leaks token to disk)
+    # Atomic write with restrictive permissions verified from the opened descriptor.
     temp_manifest = work_dir / f".approval_manifest.json.tmp.{uuid.uuid4().hex[:8]}"
-    fd = os.open(str(temp_manifest), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write(json.dumps(manifest_data, indent=2))
-    os.chmod(str(temp_manifest), 0o600)
-    temp_manifest.replace(manifest_path)
+    serialized_manifest = json.dumps(manifest_data, indent=2)
+    payload = serialized_manifest.encode("utf-8")
+    fd = None
     try:
-        os.chmod(str(manifest_path), 0o600)
+        no_follow = getattr(os, "O_NOFOLLOW", 0)
+        if not no_follow:
+            raise ValueError(
+                "ERR_APPROVAL_MANIFEST_SECURE_PERMISSIONS_UNAVAILABLE: "
+                "The platform cannot safely create a non-symlink manifest."
+            )
+        fd = os.open(
+            str(temp_manifest),
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | no_follow,
+            0o600,
+        )
+        os.fchmod(fd, 0o600)
+        _validate_approval_key_fd(fd, temp_manifest)
+        written = 0
+        while written < len(payload):
+            written += os.write(fd, payload[written:])
+        os.fsync(fd)
     except Exception:
-        pass
+        if temp_manifest.exists():
+            try:
+                temp_manifest.unlink()
+            except Exception:
+                pass
+        raise
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+    temp_manifest.replace(manifest_path)
+    verify_fd = os.open(
+        str(manifest_path),
+        os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+    )
+    try:
+        _validate_approval_key_fd(verify_fd, manifest_path)
+        verified_payload = bytearray()
+        while True:
+            chunk = os.read(verify_fd, 8192)
+            if not chunk:
+                break
+            verified_payload.extend(chunk)
+        if bytes(verified_payload) != payload:
+            raise ValueError("ERR_APPROVAL_MANIFEST_VERIFICATION_FAILED: Manifest content verification failed.")
+    except Exception:
+        try:
+            manifest_path.unlink()
+        except Exception:
+            pass
+        raise
+    finally:
+        os.close(verify_fd)
 
     out.write(f"✅ Approval Manifest successfully created and cryptographically signed (Schema v2.1.0): {manifest_path}\n")
     out.flush()
@@ -3110,22 +3277,47 @@ class TaskScheduler:
         if not manifest_iad_hash or manifest_iad_hash != current_iad_hash:
             return None, "ERR_APPROVAL_MANIFEST_INVALIDATED: Implementation Approval Document modified after approval"
 
-        # Verify cryptographic user approval signature (HMAC bound to manifest hash)
-        # Dedicated production verification credential takes precedence.
-        # If production credential is explicitly set (even if empty), it must never fall back to test secret.
+        test_sec = getattr(self, "_test_user_secret", None)
+        legacy_test_manifest = (
+            bool(test_sec) or self._verification_token is not None
+        ) and not data.get("approval_id")
+
+        # Verify cryptographic user approval signature (HMAC bound to manifest hash).
+        # Production verification uses only the secure repository key.
         if self._verification_token is not None:
             user_secret = self._verification_token
+        elif test_sec:
+            user_secret = test_sec
         else:
-            test_sec = getattr(self, "_test_user_secret", None)
-            if test_sec:
-                user_secret = test_sec
-            else:
+            try:
                 user_secret = _get_or_provision_approval_key(self.repo_root, create_if_missing=False)
+            except ValueError as e:
+                return None, str(e)
 
         try:
             secret_bytes = validate_and_decode_approval_secret(user_secret)
         except ValueError as e:
             return None, str(e)
+
+        if not legacy_test_manifest:
+            approval_id = data.get("approval_id")
+            authorization_method = data.get("authorization_method")
+            manifest_key_id = data.get("key_id")
+            repository_identity = data.get("repository_identity")
+            context_hash = data.get("approval_context_hash")
+            if not approval_id or not isinstance(approval_id, str):
+                return None, "ERR_APPROVAL_MANIFEST_MALFORMED: Missing approval_id"
+            if authorization_method != APPROVAL_AUTHORIZATION_METHOD:
+                return None, "ERR_APPROVAL_AUTHORIZATION_METHOD_UNSUPPORTED: Approval authorization method is not trusted"
+            if not manifest_key_id or not isinstance(manifest_key_id, str):
+                return None, "ERR_APPROVAL_MANIFEST_MALFORMED: Missing key_id"
+            if manifest_key_id != hashlib.sha256(secret_bytes).hexdigest():
+                return None, "ERR_APPROVAL_KEY_MISMATCH: Manifest key_id does not match the secure approval key"
+            expected_repository_identity = hashlib.sha256(str(self.repo_root.resolve()).encode("utf-8")).hexdigest()
+            if repository_identity != expected_repository_identity:
+                return None, "ERR_APPROVAL_REPOSITORY_MISMATCH: Manifest repository identity does not match"
+            if not context_hash or not isinstance(context_hash, str):
+                return None, "ERR_APPROVAL_MANIFEST_MALFORMED: Missing approval_context_hash"
 
         app_str = approval_record.get("approved_utc")
         exp_str = approval_record.get("expires_utc")
@@ -3164,6 +3356,11 @@ class TaskScheduler:
             try:
                 st_data, _ = self._read_and_validate_state_file(self.state_file)
                 if st_data and st_data.get("run_id"):
+                    if self._explicit_run_id and st_data.get("run_id") != self.run_id:
+                        return None, (
+                            f"ERR_APPROVAL_RUN_ID_MISMATCH: Active run_id '{self.run_id}' "
+                            f"does not match scheduler state run_id '{st_data.get('run_id')}'"
+                        )
                     self.run_id = st_data.get("run_id")
             except Exception:
                 pass
@@ -3180,29 +3377,53 @@ class TaskScheduler:
 
         # Verify HMAC signature over canonical manifest fields (Schema v2.1.0)
         manifest_gov_hash = data.get("governance_sources_hash", "")
-        canonical_manifest = {
-            "approver": approver,
-            "approved_utc": app_str,
-            "expires_utc": exp_str,
-            "iad_document_hash": manifest_iad_hash,
-            "nonce": nonce,
-            "parent_plan_hash": data.get("parent_plan_hash"),
-            "schema_version": "2.1.0",
-            "subtask_manifests": data.get("subtask_manifests", {})
-        }
-        if manifest_gov_hash:
-            canonical_manifest["governance_sources_hash"] = manifest_gov_hash
-        if data.get("branch_slug") is not None:
-            canonical_manifest["branch_slug"] = data.get("branch_slug")
-        if data.get("coordinator_head") is not None:
-            canonical_manifest["coordinator_head"] = data.get("coordinator_head")
-        if data.get("max_workers") is not None:
-            canonical_manifest["max_workers"] = data.get("max_workers")
-        if data.get("run_id") is not None:
-            canonical_manifest["run_id"] = data.get("run_id")
+        if legacy_test_manifest:
+            canonical_manifest = {
+                "approver": approver,
+                "approved_utc": app_str,
+                "expires_utc": exp_str,
+                "iad_document_hash": manifest_iad_hash,
+                "nonce": nonce,
+                "parent_plan_hash": data.get("parent_plan_hash"),
+                "schema_version": "2.1.0",
+                "subtask_manifests": data.get("subtask_manifests", {})
+            }
+            if manifest_gov_hash:
+                canonical_manifest["governance_sources_hash"] = manifest_gov_hash
+            if data.get("branch_slug") is not None:
+                canonical_manifest["branch_slug"] = data.get("branch_slug")
+            if data.get("coordinator_head") is not None:
+                canonical_manifest["coordinator_head"] = data.get("coordinator_head")
+            if data.get("max_workers") is not None:
+                canonical_manifest["max_workers"] = data.get("max_workers")
+            if data.get("run_id") is not None:
+                canonical_manifest["run_id"] = data.get("run_id")
+        else:
+            canonical_manifest = build_approval_context(
+                approval_id=approval_id,
+                authorization_method=authorization_method,
+                key_id=manifest_key_id,
+                approver=approver,
+                approved_utc=app_str,
+                expires_utc=exp_str,
+                nonce=nonce,
+                repository_identity=repository_identity,
+                branch_slug=data.get("branch_slug"),
+                coordinator_head=data.get("coordinator_head"),
+                iad_document_hash=manifest_iad_hash,
+                max_workers=data.get("max_workers"),
+                run_id=data.get("run_id"),
+                parent_plan_hash=data.get("parent_plan_hash"),
+                subtask_manifests=data.get("subtask_manifests", {}),
+                governance_sources_hash=manifest_gov_hash,
+            )
 
         manifest_bytes = json.dumps(canonical_manifest, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode("utf-8")
         manifest_hash = hashlib.sha256(manifest_bytes).hexdigest()
+        if not legacy_test_manifest:
+            actual_context_hash = hashlib.sha256(manifest_bytes).hexdigest()
+            if not hmac.compare_digest(context_hash, actual_context_hash):
+                return None, "ERR_APPROVAL_CONTEXT_HASH_MISMATCH: Approval context hash does not match"
 
         expected_sig = hmac.new(secret_bytes, manifest_hash.encode("utf-8"), hashlib.sha256).hexdigest()
         actual_sig = approval_record.get("user_approval_signature", "")
@@ -3270,6 +3491,56 @@ class TaskScheduler:
                 return None, f"ERR_APPROVAL_MANIFEST_INVALIDATED: Subtask '{st_id}' plan modified after approval"
 
         return data, None
+
+    def claim_approval_manifest(self):
+        """
+        Validates and atomically claims the current approval for this scheduler run.
+        The claim is persisted under the scheduler lock so a nonce cannot be reused
+        by a concurrent or different run.
+        """
+        self.acquire_lock()
+        try:
+            data, err = self.load_approval_manifest()
+            if data is None:
+                return None, err
+
+            state = self.load_state()
+            manifest_run_id = data.get("run_id")
+            if not manifest_run_id or manifest_run_id != self.run_id:
+                return None, (
+                    f"ERR_APPROVAL_RUN_ID_MISMATCH: Manifest run_id '{manifest_run_id}' "
+                    f"does not match active run_id '{self.run_id}'"
+                )
+
+            desired_claim = {
+                "approval_id": data.get("approval_id"),
+                "approval_context_hash": data.get("approval_context_hash"),
+                "key_id": data.get("key_id"),
+                "nonce": data.get("approval_record", {}).get("nonce"),
+                "run_id": manifest_run_id,
+                "claimed_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            }
+            existing_claim = state.get("approval_claim")
+            if existing_claim is not None:
+                replay_fields = (
+                    "approval_id",
+                    "approval_context_hash",
+                    "key_id",
+                    "nonce",
+                    "run_id",
+                )
+                if not isinstance(existing_claim, dict) or any(
+                    existing_claim.get(field) != desired_claim.get(field)
+                    for field in replay_fields
+                ):
+                    return None, "ERR_APPROVAL_REPLAY_REJECTED: Approval already claimed by a different run or context"
+                return data, None
+
+            state["approval_claim"] = desired_claim
+            self.save_state_atomic(state)
+            return data, None
+        finally:
+            self.release_lock()
 
     def validate_task_authorization(self, task_id):
         """
@@ -6963,10 +7234,7 @@ if __name__ == "__main__":
     parser.add_argument("--branch-slug", type=str, default=None, help="Branch slug for work directory")
     parser.add_argument("--max-workers", type=int, default=None, help="Max worker slots capacity")
     parser.add_argument("--run-id", type=str, default=None, help="Authoritative Run ID for approval binding")
-    parser.add_argument("--work-dir", type=str, default=None, help="Explicit target work directory for approval manifest")
     parser.add_argument("--schedule", action="store_true", help="Run schedule loop and update ready_queue")
-    parser.add_argument("--approve", action="store_true", help="Interactively review and approve the task plan for the active branch")
-    parser.add_argument("--overwrite", action="store_true", help="Force overwrite existing .approval_manifest.json")
     parser.add_argument("--ingest-event", type=str, help="Ingest event JSON payload string")
     parser.add_argument("--format-subagent-prompt", type=str, help="Format subagent prompt manifest for a task ID")
     parser.add_argument("--run-serialized-task", type=str, help="Run an orchestrator-managed serialized build task command")
@@ -6985,36 +7253,7 @@ if __name__ == "__main__":
         print(f"❌ Project Contract Error: {err}", file=sys.stderr)
         sys.exit(1)
 
-    if args.approve:
-        try:
-            if not sys.stdin.isatty():
-                print("❌ Error: --approve requires an interactive terminal session with a human developer.", file=sys.stderr)
-                sys.exit(1)
-            import getpass
-            token = getpass.getpass("Enter approval signing token (64 hex characters, or press Enter for persistent tokenless approval): ").strip()
-            if not token:
-                token = _get_or_provision_approval_key(scheduler.repo_root, create_if_missing=True)
-            else:
-                validate_and_decode_approval_secret(token)
-
-            target_work_dir = Path(args.work_dir) if args.work_dir else scheduler.work_dir
-
-            sign_manifest_with_user_confirmation(
-                work_dir=target_work_dir,
-                user_secret=token,
-                interactive=True,
-                repo_root=scheduler.repo_root,
-                overwrite=args.overwrite,
-                run_id=scheduler.run_id,
-                max_workers=scheduler.max_workers,
-                branch_slug=scheduler.branch_slug
-            )
-            print("✅ Plan approval complete.")
-        except Exception as e:
-            print(f"❌ Plan Approval Failed: {e}", file=sys.stderr)
-            sys.exit(1)
-
-    elif args.run_serialized_task:
+    if args.run_serialized_task:
         git_common_dir = args.git_common_dir or os.path.join(str(scheduler.repo_root), ".git")
         lock_name = (
             scheduler.project_config.verification.build_serialization.lock_name
@@ -7068,16 +7307,9 @@ if __name__ == "__main__":
 
     elif args.schedule:
         try:
-            if not sys.stdin.isatty():
-                print("❌ Error: --schedule requires an interactive terminal for verification token entry.", file=sys.stderr)
-                sys.exit(1)
-            import getpass
-            v_token = getpass.getpass("Enter approval verification token (64 hex characters): ").strip()
-            if not v_token:
-                print("❌ Verification Token cannot be empty.", file=sys.stderr)
-                sys.exit(1)
-            scheduler.set_verification_token(v_token)
-
+            _, claim_error = scheduler.claim_approval_manifest()
+            if claim_error:
+                raise ValueError(claim_error)
             state = scheduler.schedule_next_wave()
             ready = state.get("ready_queue", [])
             print(f"✅ Scheduling Wave Complete: {len(ready)} task(s) ready in queue")

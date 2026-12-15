@@ -31,9 +31,9 @@ For every prompt submitted by a user, the Orchestrator executes or coordinates t
 
 $$\text{ONE HUMAN APPROVAL} \longrightarrow \text{AUTONOMOUS FRAMEWORK EXECUTION} \longrightarrow \text{VERIFIED DELIVERY}$$
 
-The user specifies WHAT needs to be done and approves the resulting implementation plan **EXACTLY ONCE** in the IDE Chat UI. The framework autonomously evaluates execution strategy, materializes subtasks, manages dependencies, provisions worktrees, coordinates execution, runs tests, and delivers verified results without requesting secondary approvals for CLI execution, worker creation, DAG scheduling, or routine recovery.
+The user specifies WHAT needs to be done and approves the resulting implementation plan **EXACTLY ONCE** through the interactive approval CLI or equivalent IDE approval action. The framework autonomously evaluates execution strategy, materializes subtasks, manages dependencies, provisions worktrees, coordinates execution, runs tests, and delivers verified results without requesting secondary approvals for CLI execution, worker creation, DAG scheduling, or routine recovery.
 
-Per `AUTONOMOUS-EXECUTION-P1-TRUST-BOUNDARY-DECISION-04`, Model B trust governs single-approval execution: the framework trusts the IDE agent to interpret explicit human chat approval and initiate manifest signing for the approved plan. The HMAC manifest (`.approval_manifest.json`, Schema v2.1.0) provides **Plan Hash Immutability, Scope Boundary Locking (`Allowed Files`), and Post-Approval Tamper Protection** (it does NOT claim independent cryptographic human-identity authentication).
+The framework requires one genuine interactive human approval for each run. The approved IAD is bound to the repository, branch, coordinator HEAD, run ID, plan, subtasks, governance, and worker count. The HMAC manifest (`.approval_manifest.json`, Schema v2.1.0) provides **Plan Hash Immutability, Scope Boundary Locking (`Allowed Files`), and Post-Approval Tamper Protection**. It does not claim independent cryptographic human identity authentication.
 
 ```mermaid
 graph TD
@@ -283,19 +283,20 @@ The Coordinator MUST:
 ## 9. Consolidated Approval Authenticity & Dispatch Enforcement (Schema v2.1.0)
 - **Cryptographic Approval Authenticity**: Subtasks cannot be dispatched for implementation without an explicitly approved and cryptographically signed manifest (`.approval_manifest.json`, Schema `2.1.0`). Implementation agents running under autonomous code execution cannot forge or manufacture approval.
 - **Interactive Human Boundary & Credential Entry**:
-  - Signing (`scripts/approve_plan.py` or `python3 scripts/schedule_task_dag.py --approve`) requires an interactive human developer terminal session (`sys.stdin.isatty()`).
-  - Direct token-based verification uses 256-bit secrets (32 bytes / 64 hex chars) held in process memory (`_verification_token`); Model B IDE execution uses an explicit local `.git/approval.key` (`0600`) provisioned for plan-hash and scope-boundary locking. Ambient `ORCHESTRATOR_USER_APPROVAL_TOKEN` leakage into worker subprocesses is prohibited.
+  - `scripts/approve_plan.py` requires an interactive human developer terminal session (`sys.stdin.isatty()`).
+  - The approval key is a random 256-bit repository key stored at `.git/approval.key`; it is never accepted through CLI arguments or environment variables.
+  - Key creation and validation enforce exact `0600` permissions, current-user ownership, regular-file type, and no-follow semantics from the opened descriptor.
 - **Dynamic Plan-Bound Confirmation Challenge**:
-  - Requires typing a dynamic, plan-specific confirmation phrase: `APPROVE <hash8>`, where `<hash8>` is the 8-character prefix of the canonical IAD / plan SHA-256 hash. Static confirmation phrases are rejected fail-closed.
+  - Requires exactly one dynamic confirmation: `APPROVE <context_hash8>`, where `<context_hash8>` is the 8-character prefix of the complete canonical approval-context SHA-256 hash. Static confirmation phrases are rejected fail-closed.
 - **Canonical Binding (Governance, Parent Plan, Subtask Manifests)**:
-  - The HMAC-SHA256 signature authenticates a canonical UTF-8 JSON payload covering `schema_version: "2.1.0"`, `parent_plan_hash`, `subtask_manifests` (subtask category, dependencies, allowed/forbidden files), `governance_sources_hash` (binding canonical AI rules and platform contracts), `approved_utc`, `expires_utc`, and `nonce`.
+  - The HMAC-SHA256 signature authenticates a canonical UTF-8 JSON payload covering `schema_version: "2.1.0"`, `approval_id`, `authorization_method`, `key_id`, `repository_identity`, `branch_slug`, `coordinator_head`, `run_id`, `max_workers`, `parent_plan_hash`, `subtask_manifests`, `iad_document_hash`, `governance_sources_hash`, `approved_utc`, `expires_utc`, and `nonce`.
 - **Approval Expiration and TTL Enforcement**:
   - Manifests require explicit timezone-aware UTC timestamps (`approved_utc`, `expires_utc`).
   - Strict TTL window: Minimum TTL is 60 seconds; maximum TTL is 7 days.
   - Clock skew protection: Manifests with `approved_utc` exceeding current time by more than 300 seconds are rejected (`ERR_APPROVAL_MANIFEST_FUTURE`). Approvals not yet valid or expired (`now >= expires_utc`) fail closed.
 - **Nonce Authentication Semantics**:
-  - A pseudo-random `nonce` is included in the canonical payload and authenticated by the HMAC signature to ensure signature variation across approvals.
-  - *Replay Boundary Limitation*: The nonce does not provide stateful one-time replay prevention or run-session binding because the scheduler does not maintain a persistent historical nonce revocation registry. Replay protection is time-bounded by the mandatory expiration window (`expires_utc`), and valid manifest reuse within its active TTL is possible without stateful revocation tracking.
+  - A pseudo-random `nonce` is included in the canonical payload and authenticated by the HMAC signature.
+  - Before scheduling, the nonce and approval identity are atomically claimed in scheduler state under the existing lock. The same claim is reusable only for the same run; reuse by another run fails closed.
 - **Dependency Readiness vs. Authorization**: Dependency readiness (`READY`) is strictly distinct from implementation authorization (`AUTHORIZED`). A task meeting dependency conditions remains blocked from dispatch unless covered by a valid, explicitly user-approved manifest.
 - **Invalidation**: Modifying plan files, subtask metadata (allowed files, dependencies), or underlying governance files post-approval invalidates the cryptographic signature (`ERR_APPROVAL_MANIFEST_INVALIDATED`), requiring renewed interactive human approval.
 - **Atomic File Writing & Restrictive Permissions**: Manifests are written atomically via temporary files with restrictive `0600` POSIX permissions, preventing half-written states and world-readable exposure.

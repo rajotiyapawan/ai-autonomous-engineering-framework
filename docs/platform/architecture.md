@@ -8,7 +8,7 @@ This document describes the concrete system architecture, component interactions
 
 Engineering Platform v2.0 is an evidence-backed, contract-driven execution orchestrator for software engineering across any technology stack. It bridges human developer intent and automated AI agent execution through:
 
-1. **Cryptographic Human Authority (SEC-03):** Automated agents cannot self-authorize code implementation. Implementation mandates an interactive, challenge-bound human signature (or explicit Model B approval manifest binding).
+1. **Cryptographic Human Authority (SEC-03):** Automated agents cannot self-authorize code implementation. Implementation requires one interactive, IAD-bound human challenge and a durable run claim.
 2. **Repository-Level Worktree Isolation:** Independent subtasks execute in isolated Git worktrees (per `worktree.strategy` in `ai/project/config.json`: sibling `<repo-parent>/<repo-name>-<task-id>` or nested `<nested_dir>/<task-id>`) on dedicated task branches (`worktree/<slug>/<task-id>`), preventing file-system collisions and dirtying of the developer's coordinator root.
 3. **Rigorous Completion Verification (Gates 1–4):** Task success requires empirical runtime command execution, explicit agent claims, correlated dispatch IDs, and clean boundary inspection.
 4. **Verified Coordinator Integration (DEFECT-04 & DEFECT-05):** Merges into the primary coordinator branch require pre/post HEAD advance checks, commit object validation, and Git ancestry confirmation before dependent tasks can be scheduled.
@@ -21,7 +21,7 @@ Engineering Platform v2.0 is an evidence-backed, contract-driven execution orche
 ```mermaid
 graph TD
     subgraph Human Boundary
-        Human[Human Operator] -->|Interactive TTY / getpass| AP[scripts/approve_plan.py]
+        Human[Human Operator] -->|Interactive TTY / one IAD challenge| AP[scripts/approve_plan.py]
     end
 
     subgraph Governance & Planning Layer
@@ -88,12 +88,12 @@ sequenceDiagram
     participant Coord as Coordinator Branch
 
     Human->>Plan: 1. Author plan.md and subtask plan.md files
-    Human->>Auth: 2. Run approve_plan.py (enter token + challenge)
+    Human->>Auth: 2. Run approve_plan.py (review IAD and approve context digest)
     Auth->>Plan: 3. Write .approval_manifest.json (0600 permissions)
 
-    Human->>Engine: 4. Run run_orchestrated_plan.py / run_orchestration_cycle()
+    Human->>Engine: 4. Run run_orchestrated_plan.py with the printed run ID
     Engine->>Sched: 5. Recover interrupted subtasks, integrations, verifications, cleanups
-    Sched->>Plan: 6. Verify HMAC signature & plan hash integrity
+    Sched->>Plan: 6. Verify HMAC, complete context, and durable approval claim
     Sched->>Sched: 7. Resolve DAG & compute execution waves
 
     Sched->>WT: 8. Provision worktree on <branch_prefix>/<slug>/<task-id>

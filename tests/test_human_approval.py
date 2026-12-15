@@ -2,19 +2,19 @@
 # Copyright 2026 Pawan Kumar Rajotiya
 # SPDX-License-Identifier: Apache-2.0
 """
-Unit and Integration Test Suite for Trusted Human Approval Mechanism (Schema v2.0.0).
+Unit and Integration Test Suite for Trusted Human Approval Mechanism (Schema v2.1.0).
 
-Tests all security hardening requirements (32 tests):
+Tests security hardening requirements:
 1. CLI token argument rejection in approve_plan.py.
 2. CLI token argument rejection in schedule_task_dag.py.
 3. No automatic environment-token ingestion in approve_plan.py.
 4. No automatic environment-token ingestion in schedule_task_dag.py.
-5. Scheduler prompts independently for verification token.
+5. Scheduler does not prompt for approval tokens.
 6. Non-interactive scheduler execution fails closed.
 7. Missing verification credential fails closed.
-8. Valid independently entered verification credential succeeds.
+8. Valid verification credential succeeds in test-only fixtures.
 9. Approval CLI and scheduler do not share credentials through environment variables.
-10. Dynamic plan-specific challenge (APPROVE <hash8>) accepted.
+10. Dynamic complete-context challenge (APPROVE <hash8>) accepted.
 11. Static APPROVE challenge rejected.
 12. Wrong hash challenge rejected.
 13. Legacy Schema v1 manifests rejected with ERR_APPROVAL_MANIFEST_SCHEMA_UNSUPPORTED.
@@ -37,9 +37,12 @@ Tests all security hardening requirements (32 tests):
 30. Non-interactive approval CLI fails closed.
 31. Atomic manifest writing via temporary file swap.
 32. Child subprocess environment sanitization strips approval secrets.
+33. Secure key creation, permissions, ownership, and symlink rejection.
+34. Durable same-run approval claims and cross-run replay rejection.
 """
 
 import argparse
+import concurrent.futures
 import datetime
 import hashlib
 import hmac
@@ -50,6 +53,7 @@ import secrets
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import uuid
 from pathlib import Path
@@ -75,6 +79,21 @@ from scripts.schedule_task_dag import (
 from scripts import approve_plan
 
 DEFAULT_HEX_SECRET = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+
+class _ApprovalChallengeInput:
+    def __init__(self, output_stream):
+        self.output_stream = output_stream
+
+    def readline(self):
+        output = self.output_stream.getvalue()
+        marker = "Approval Context:"
+        if marker not in output:
+            raise AssertionError("Approval context digest was not displayed before the prompt")
+        context_hash = output.split(marker, 1)[1].strip().splitlines()[0].strip()
+        if len(context_hash) != 64:
+            raise AssertionError("Approval context digest has invalid length")
+        return f"APPROVE {context_hash[:8]}\n"
 
 
 class TestTrustedHumanApproval(unittest.TestCase):
@@ -302,11 +321,8 @@ Shared
         with tempfile.TemporaryDirectory() as tmpdir:
             secret = "a" * 64
             s = self._setup_workspace(tmpdir, user_secret=secret)
-            p_hash = compute_plan_hash(s.work_dir / "plan.md")
-            hash8 = p_hash[:8]
-
-            input_stream = io.StringIO(f"APPROVE {hash8}\n")
             output_stream = io.StringIO()
+            input_stream = _ApprovalChallengeInput(output_stream)
 
             manifest_data = sign_manifest_with_user_confirmation(
                 work_dir=s.work_dir,
@@ -628,15 +644,13 @@ Shared
         with tempfile.TemporaryDirectory() as tmpdir:
             secret = "a" * 64
             s = self._setup_workspace(tmpdir, user_secret=secret)
-            p_hash = compute_plan_hash(s.work_dir / "plan.md")
-            hash8 = p_hash[:8]
-
+            output_stream = io.StringIO()
             sign_manifest_with_user_confirmation(
                 work_dir=s.work_dir,
                 user_secret=secret,
                 interactive=True,
-                input_stream=io.StringIO(f"APPROVE {hash8}\n"),
-                output_stream=io.StringIO(),
+                input_stream=_ApprovalChallengeInput(output_stream),
+                output_stream=output_stream,
                 branch_slug=s.work_dir.name,
                 max_workers=2,
                 run_id="run_31_test"
@@ -738,15 +752,13 @@ Shared
         with tempfile.TemporaryDirectory() as tmpdir:
             secret = "f" * 64
             s = self._setup_workspace(tmpdir, user_secret=secret)
-            p_hash = compute_plan_hash(s.work_dir / "plan.md")
-            hash8 = p_hash[:8]
-
+            output_stream = io.StringIO()
             sign_manifest_with_user_confirmation(
                 work_dir=s.work_dir,
                 user_secret=secret,
                 interactive=True,
-                input_stream=io.StringIO(f"APPROVE {hash8}\n"),
-                output_stream=io.StringIO(),
+                input_stream=_ApprovalChallengeInput(output_stream),
+                output_stream=output_stream,
                 branch_slug=s.work_dir.name,
                 max_workers=2,
                 run_id="run_37_test"
@@ -799,14 +811,13 @@ Shared
         with tempfile.TemporaryDirectory() as tmpdir:
             token = secrets.token_hex(32)  # Exactly 64 hex chars = 32 bytes
             s = self._setup_workspace(tmpdir, user_secret=token)
-            p_hash = compute_plan_hash(s.work_dir / "plan.md")
-
+            output_stream = io.StringIO()
             manifest_data = sign_manifest_with_user_confirmation(
                 work_dir=s.work_dir,
                 user_secret=token,
                 interactive=True,
-                input_stream=io.StringIO(f"APPROVE {p_hash[:8]}\n"),
-                output_stream=io.StringIO(),
+                input_stream=_ApprovalChallengeInput(output_stream),
+                output_stream=output_stream,
                 branch_slug=s.branch_slug,
                 max_workers=s.max_workers,
                 run_id=getattr(s, "run_id", "run_test")
@@ -851,15 +862,14 @@ Shared
             token_upper = token_lower.upper()
 
             s = self._setup_workspace(tmpdir, user_secret=token_lower)
-            p_hash = compute_plan_hash(s.work_dir / "plan.md")
-
             # Sign with lowercase hex
+            output_stream = io.StringIO()
             sign_manifest_with_user_confirmation(
                 work_dir=s.work_dir,
                 user_secret=token_lower,
                 interactive=True,
-                input_stream=io.StringIO(f"APPROVE {p_hash[:8]}\n"),
-                output_stream=io.StringIO(),
+                input_stream=_ApprovalChallengeInput(output_stream),
+                output_stream=output_stream,
                 branch_slug=s.branch_slug,
                 max_workers=s.max_workers,
                 run_id=getattr(s, "run_id", "run_test")
@@ -889,18 +899,17 @@ Shared
         with tempfile.TemporaryDirectory() as tmpdir:
             token = secrets.token_hex(32)
             s = self._setup_workspace(tmpdir, user_secret=token)
-            p_hash = compute_plan_hash(s.work_dir / "plan.md")
-
             explicit_run_id = "run_demo_20261121_v2"
             explicit_branch = "feature_demo_branch"
             explicit_workers = 2
 
+            output_stream = io.StringIO()
             sign_manifest_with_user_confirmation(
                 work_dir=s.work_dir,
                 user_secret=token,
                 interactive=True,
-                input_stream=io.StringIO(f"APPROVE {p_hash[:8]}\n"),
-                output_stream=io.StringIO(),
+                input_stream=_ApprovalChallengeInput(output_stream),
+                output_stream=output_stream,
                 branch_slug=explicit_branch,
                 max_workers=explicit_workers,
                 run_id=explicit_run_id
@@ -912,6 +921,10 @@ Shared
             self.assertEqual(data.get("run_id"), explicit_run_id)
             self.assertEqual(data.get("branch_slug"), explicit_branch)
             self.assertEqual(data.get("max_workers"), explicit_workers)
+            output = output_stream.getvalue()
+            self.assertIn(f"Run ID:            {explicit_run_id}", output)
+            self.assertIn("Approval Context:", output)
+            self.assertEqual(output.count("to authorize this plan and sign the manifest:"), 1)
 
     def test_45_tokenless_approval_signing_and_validation(self):
         """Req: sign_manifest_with_user_confirmation and load_approval_manifest work automatically without manual token entry."""
@@ -919,14 +932,14 @@ Shared
             subprocess.run(["git", "init"], cwd=tmpdir, check=True)
             s = self._setup_workspace(tmpdir, user_secret=None)
             s._test_user_secret = None
-            p_hash = compute_plan_hash(s.work_dir / "plan.md")
 
+            output_stream = io.StringIO()
             manifest_data = sign_manifest_with_user_confirmation(
                 work_dir=s.work_dir,
                 user_secret=None,
                 interactive=True,
-                input_stream=io.StringIO(f"APPROVE {p_hash[:8]}\n"),
-                output_stream=io.StringIO(),
+                input_stream=_ApprovalChallengeInput(output_stream),
+                output_stream=output_stream,
                 branch_slug=s.branch_slug,
                 max_workers=s.max_workers,
                 run_id="run_demo_tokenless"
@@ -947,19 +960,19 @@ Shared
             subprocess.run(["git", "init"], cwd=tmpdir, check=True)
             s = self._setup_workspace(tmpdir, user_secret=None)
             s._test_user_secret = None
-            p_hash = compute_plan_hash(s.work_dir / "plan.md")
 
             # Simulate CLI tokenless fallback when token is empty string
             token = _get_or_provision_approval_key(s.repo_root, create_if_missing=True)
             self.assertIsNotNone(token)
             self.assertEqual(len(token), 32)
 
+            output_stream = io.StringIO()
             manifest_data = sign_manifest_with_user_confirmation(
                 work_dir=s.work_dir,
                 user_secret=token,
                 interactive=True,
-                input_stream=io.StringIO(f"APPROVE {p_hash[:8]}\n"),
-                output_stream=io.StringIO(),
+                input_stream=_ApprovalChallengeInput(output_stream),
+                output_stream=output_stream,
                 branch_slug=s.branch_slug,
                 max_workers=s.max_workers,
                 run_id="run_demo_cli_flow"
@@ -994,15 +1007,16 @@ Shared
             s = self._setup_workspace(tmpdir, user_secret=None)
             s._test_user_secret = None
             token = _get_or_provision_approval_key(s.repo_root, create_if_missing=True)
-            iad_path = generate_iad_document(s.work_dir)
+            generate_iad_document(s.work_dir)
             iad_hash = compute_iad_document_hash(s.work_dir)
 
+            output_stream = io.StringIO()
             manifest_data = sign_manifest_with_user_confirmation(
                 work_dir=s.work_dir,
                 user_secret=token,
                 interactive=True,
-                input_stream=io.StringIO(f"APPROVE {iad_hash[:8]}\n"),
-                output_stream=io.StringIO(),
+                input_stream=_ApprovalChallengeInput(output_stream),
+                output_stream=output_stream,
                 branch_slug=s.branch_slug,
                 max_workers=s.max_workers,
                 run_id="run_iad_test"
@@ -1025,6 +1039,7 @@ Shared
             s._test_user_secret = None
             token = _get_or_provision_approval_key(s.repo_root, create_if_missing=True)
             generate_iad_document(s.work_dir)
+            iad_hash = compute_iad_document_hash(s.work_dir)
 
             # Create a 2.0.0 manifest manually
             manifest_path = s.work_dir / ".approval_manifest.json"
@@ -1056,14 +1071,14 @@ Shared
             s._test_user_secret = None
             token = _get_or_provision_approval_key(s.repo_root, create_if_missing=True)
             iad_path = generate_iad_document(s.work_dir)
-            iad_hash = compute_iad_document_hash(s.work_dir)
 
+            output_stream = io.StringIO()
             sign_manifest_with_user_confirmation(
                 work_dir=s.work_dir,
                 user_secret=token,
                 interactive=True,
-                input_stream=io.StringIO(f"APPROVE {iad_hash[:8]}\n"),
-                output_stream=io.StringIO(),
+                input_stream=_ApprovalChallengeInput(output_stream),
+                output_stream=output_stream,
                 branch_slug=s.branch_slug,
                 max_workers=s.max_workers,
                 run_id="run_iad_tamper"
@@ -1078,6 +1093,162 @@ Shared
             manifest, err = s.load_approval_manifest()
             self.assertIsNotNone(err)
             self.assertIn("ERR_APPROVAL_MANIFEST_INVALIDATED", err)
+
+    def test_51_secure_key_creation_and_permission_enforcement(self):
+        """Approval keys are created atomically as exact 32-byte owner-only files."""
+        import stat
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            subprocess.run(["git", "init"], cwd=tmpdir, check=True)
+            s = self._setup_workspace(tmpdir, user_secret=None)
+            s._test_user_secret = None
+            output_stream = io.StringIO()
+
+            sign_manifest_with_user_confirmation(
+                work_dir=s.work_dir,
+                interactive=True,
+                input_stream=_ApprovalChallengeInput(output_stream),
+                output_stream=output_stream,
+                branch_slug=s.branch_slug,
+                max_workers=s.max_workers,
+                run_id="run_secure_key",
+            )
+
+            key_path = s.repo_root / ".git" / "approval.key"
+            self.assertEqual(key_path.read_bytes().__len__(), 32)
+            self.assertEqual(stat.S_IMODE(key_path.stat().st_mode), 0o600)
+
+            key_path.chmod(0o644)
+            manifest, err = s.load_approval_manifest()
+            self.assertIsNone(manifest)
+            self.assertIn("ERR_APPROVAL_KEY_INSECURE", err)
+
+    def test_52_symlinked_approval_key_fails_closed(self):
+        """A symlinked approval key is rejected without reading its target."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            subprocess.run(["git", "init"], cwd=tmpdir, check=True)
+            s = self._setup_workspace(tmpdir, user_secret=None)
+            s._test_user_secret = None
+            output_stream = io.StringIO()
+
+            sign_manifest_with_user_confirmation(
+                work_dir=s.work_dir,
+                interactive=True,
+                input_stream=_ApprovalChallengeInput(output_stream),
+                output_stream=output_stream,
+                branch_slug=s.branch_slug,
+                max_workers=s.max_workers,
+                run_id="run_symlink_key",
+            )
+
+            key_path = s.repo_root / ".git" / "approval.key"
+            target_path = s.repo_root / "approval-key-target"
+            target_path.write_bytes(key_path.read_bytes())
+            target_path.chmod(0o600)
+            key_path.unlink()
+            key_path.symlink_to(target_path)
+
+            manifest, err = s.load_approval_manifest()
+            self.assertIsNone(manifest)
+            self.assertIn("ERR_APPROVAL_KEY_INSECURE", err)
+
+    def test_53_approval_claim_is_reusable_only_for_same_run(self):
+        """The durable approval claim supports recovery but rejects cross-run replay."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            subprocess.run(["git", "init"], cwd=tmpdir, check=True)
+            s = self._setup_workspace(tmpdir, user_secret=None)
+            s._test_user_secret = None
+            output_stream = io.StringIO()
+
+            sign_manifest_with_user_confirmation(
+                work_dir=s.work_dir,
+                interactive=True,
+                input_stream=_ApprovalChallengeInput(output_stream),
+                output_stream=output_stream,
+                branch_slug=s.branch_slug,
+                max_workers=s.max_workers,
+                run_id="run_claim_recovery",
+            )
+
+            s.run_id = "run_claim_recovery"
+            s._explicit_run_id = True
+            manifest, err = s.claim_approval_manifest()
+            self.assertIsNotNone(manifest)
+            self.assertIsNone(err)
+
+            recovered = TaskScheduler(
+                repo_root=s.repo_root,
+                branch_slug=s.branch_slug,
+                max_workers=s.max_workers,
+                run_id="run_claim_recovery",
+            )
+            recovered_manifest, recovered_err = recovered.claim_approval_manifest()
+            self.assertIsNotNone(recovered_manifest)
+            self.assertIsNone(recovered_err)
+
+            replay = TaskScheduler(
+                repo_root=s.repo_root,
+                branch_slug=s.branch_slug,
+                max_workers=s.max_workers,
+                run_id="run_claim_replay",
+            )
+            replay_manifest, replay_err = replay.claim_approval_manifest()
+            self.assertIsNone(replay_manifest)
+            self.assertIn("ERR_APPROVAL_RUN_ID_MISMATCH", replay_err)
+
+    def test_54_concurrent_claims_cannot_reuse_approval_for_another_run(self):
+        """Concurrent claim attempts are serialized by the scheduler lock."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            subprocess.run(["git", "init"], cwd=tmpdir, check=True)
+            s = self._setup_workspace(tmpdir, user_secret=None)
+            s._test_user_secret = None
+            output_stream = io.StringIO()
+
+            sign_manifest_with_user_confirmation(
+                work_dir=s.work_dir,
+                interactive=True,
+                input_stream=_ApprovalChallengeInput(output_stream),
+                output_stream=output_stream,
+                branch_slug=s.branch_slug,
+                max_workers=s.max_workers,
+                run_id="run_concurrent_primary",
+            )
+
+            primary = TaskScheduler(
+                repo_root=s.repo_root,
+                branch_slug=s.branch_slug,
+                max_workers=s.max_workers,
+                run_id="run_concurrent_primary",
+            )
+            replay = TaskScheduler(
+                repo_root=s.repo_root,
+                branch_slug=s.branch_slug,
+                max_workers=s.max_workers,
+                run_id="run_concurrent_replay",
+            )
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+                def claim_with_retry(scheduler):
+                    for _ in range(50):
+                        try:
+                            return scheduler.claim_approval_manifest()
+                        except Exception as exc:
+                            if "ERR_STATE_LOCK_ACQUISITION_FAILED" not in str(exc):
+                                raise
+                            time.sleep(0.01)
+                    raise AssertionError("Approval claim lock was not released")
+
+                futures = [
+                    executor.submit(claim_with_retry, primary),
+                    executor.submit(claim_with_retry, replay),
+                ]
+                results = [future.result() for future in futures]
+
+            successes = [result for result in results if result[0] is not None]
+            failures = [result for result in results if result[0] is None]
+            self.assertEqual(len(successes), 1)
+            self.assertEqual(len(failures), 1)
+            self.assertIn("ERR_APPROVAL_RUN_ID_MISMATCH", failures[0][1])
 
 
 if __name__ == "__main__":

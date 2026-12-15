@@ -43,6 +43,19 @@ from scripts.validate_platform_state import run_validation, validate_proof_of_fa
 from scripts.workspace_cleanup import WorkspaceCleanupEvaluator
 
 
+class _ApprovalChallengeInput:
+    def __init__(self, output_stream):
+        self.output_stream = output_stream
+
+    def readline(self):
+        output = self.output_stream.getvalue()
+        marker = "Approval Context:"
+        if marker not in output:
+            raise AssertionError("Approval context digest was not displayed before the prompt")
+        context_hash = output.split(marker, 1)[1].strip().splitlines()[0].strip()
+        return f"APPROVE {context_hash[:8]}\n"
+
+
 def _run_git(cmd_args, cwd):
     res = subprocess.run(["git"] + list(cmd_args), cwd=cwd, capture_output=True, text=True, check=False)
     if res.returncode != 0:
@@ -179,34 +192,49 @@ None.
         plan_path.write_text(plan_content, encoding="utf-8")
         return plan_path
 
+    def _approve_feature_plan(self, plan_path, branch_slug, run_id):
+        materialize_plan(
+            plan_file=plan_path,
+            branch_slug=branch_slug,
+            repo_root=self.repo_root,
+            overwrite=True,
+        )
+        work_dir = self.repo_root / "ai" / "work" / branch_slug
+        output_stream = io.StringIO()
+        sign_manifest_with_user_confirmation(
+            work_dir=work_dir,
+            interactive=True,
+            input_stream=_ApprovalChallengeInput(output_stream),
+            output_stream=output_stream,
+            repo_root=self.repo_root,
+            branch_slug=branch_slug,
+            max_workers=2,
+            run_id=run_id,
+        )
+        return work_dir, output_stream.getvalue()
+
     def test_01_approval_manifest_run_id_compatibility(self):
         plan_path = self._create_feature_plan("feat-runid")
         mat_res = materialize_plan(plan_file=plan_path, branch_slug="feat-runid", repo_root=self.repo_root)
         self.assertEqual(len(mat_res.get("materialized_subtasks", [])), 2)
 
-        work_dir = self.repo_root / "ai" / "work" / "feat-runid"
-        iad_path = generate_iad_document(work_dir)
-        iad_hash = compute_iad_document_hash(work_dir)
-
-        sign_manifest_with_user_confirmation(
-            work_dir=work_dir,
-            interactive=False,
-            input_stream=io.StringIO(f"APPROVE {iad_hash[:8]}\n"),
-            repo_root=self.repo_root,
-            branch_slug="feat-runid",
-            max_workers=2
+        work_dir, approval_output = self._approve_feature_plan(
+            plan_path,
+            "feat-runid",
+            "run_feat_runid",
         )
 
         app_manifest = work_dir / ".approval_manifest.json"
         self.assertTrue(app_manifest.exists())
         manifest_data = json.loads(app_manifest.read_text(encoding="utf-8"))
         self.assertIn("run_id", manifest_data)
+        self.assertIn("Run ID:            run_feat_runid", approval_output)
 
-        # Run orchestrated plan without explicit run-id flag
         res = run_orchestrated_plan(
             plan_file=plan_path,
             branch_slug="feat-runid",
             repo_root=self.repo_root,
+            run_id="run_feat_runid",
             dry_run=True
         )
         self.assertTrue(res.get("success"))
@@ -216,24 +244,12 @@ None.
         plan_path = self._create_feature_plan("feat-single-prompt")
         materialize_plan(plan_file=plan_path, branch_slug="feat-single-prompt", repo_root=self.repo_root)
 
-        work_dir = self.repo_root / "ai" / "work" / "feat-single-prompt"
-        generate_iad_document(work_dir)
-        iad_hash = compute_iad_document_hash(work_dir)
-
-        in_stream = io.StringIO(f"APPROVE {iad_hash[:8]}\n")
-        out_stream = io.StringIO()
-
-        sign_manifest_with_user_confirmation(
-            work_dir=work_dir,
-            interactive=True,
-            input_stream=in_stream,
-            output_stream=out_stream,
-            repo_root=self.repo_root,
-            branch_slug="feat-single-prompt",
-            max_workers=2
+        work_dir, output_text = self._approve_feature_plan(
+            plan_path,
+            "feat-single-prompt",
+            "run_feat_single_prompt",
         )
 
-        output_text = out_stream.getvalue()
         prompt_count = output_text.count("to authorize this plan and sign the manifest:")
         self.assertEqual(prompt_count, 1, f"Expected exactly 1 approval prompt, found {prompt_count}.\nOutput:\n{output_text}")
         self.assertTrue((work_dir / ".approval_manifest.json").exists())
@@ -326,21 +342,19 @@ sys.exit(0)
         plan_path = self._create_feature_plan("feat-worker-cli")
         materialize_plan(plan_file=plan_path, branch_slug="feat-worker-cli", repo_root=self.repo_root)
 
-        work_dir = self.repo_root / "ai" / "work" / "feat-worker-cli"
-        iad_hash = compute_iad_document_hash(work_dir)
-        sign_manifest_with_user_confirmation(
-            work_dir=work_dir,
-            interactive=False,
-            input_stream=io.StringIO(f"APPROVE {iad_hash[:8]}\n"),
-            repo_root=self.repo_root,
-            branch_slug="feat-worker-cli"
+        work_dir, _ = self._approve_feature_plan(
+            plan_path,
+            "feat-worker-cli",
+            "run_feat_worker_cli",
         )
 
         res = run_orchestrated_plan(
             plan_file=plan_path,
             branch_slug="feat-worker-cli",
             repo_root=self.repo_root,
+            run_id="run_feat_worker_cli",
             worker_cmd=[sys.executable, str(worker_script)],
+            max_workers=2,
             max_waves=5
         )
         self.assertTrue(res.get("success"), f"Orchestrated plan with CLI worker failed: {res}")
@@ -364,21 +378,19 @@ sys.exit(0)
         plan_path = self._create_feature_plan("feat-rogue")
         materialize_plan(plan_file=plan_path, branch_slug="feat-rogue", repo_root=self.repo_root)
 
-        work_dir = self.repo_root / "ai" / "work" / "feat-rogue"
-        iad_hash = compute_iad_document_hash(work_dir)
-        sign_manifest_with_user_confirmation(
-            work_dir=work_dir,
-            interactive=False,
-            input_stream=io.StringIO(f"APPROVE {iad_hash[:8]}\n"),
-            repo_root=self.repo_root,
-            branch_slug="feat-rogue"
+        work_dir, _ = self._approve_feature_plan(
+            plan_path,
+            "feat-rogue",
+            "run_feat_rogue",
         )
 
         res = run_orchestrated_plan(
             plan_file=plan_path,
             branch_slug="feat-rogue",
             repo_root=self.repo_root,
+            run_id="run_feat_rogue",
             worker_cmd=[sys.executable, str(rogue_worker)],
+            max_workers=2,
             max_waves=5
         )
         self.assertFalse(res.get("success"), "Out-of-scope worker modification must be rejected.")
@@ -437,17 +449,15 @@ time.sleep(30)
         # Step 6 & 7: Generate IAD and perform single human approval
         work_dir = self.repo_root / "ai" / "work" / branch_slug
         iad_path = generate_iad_document(work_dir)
-        iad_hash = compute_iad_document_hash(work_dir)
         self.assertTrue(iad_path.exists())
 
-        sign_manifest_with_user_confirmation(
-            work_dir=work_dir,
-            interactive=False,
-            input_stream=io.StringIO(f"APPROVE {iad_hash[:8]}\n"),
-            repo_root=self.repo_root,
-            branch_slug=branch_slug
+        _, approval_output = self._approve_feature_plan(
+            plan_path,
+            branch_slug,
+            "run_feature_e2e_calculator",
         )
         self.assertTrue((work_dir / ".approval_manifest.json").exists())
+        self.assertIn("Approval Context:", approval_output)
 
         # Create worker implementation script outside repo root
         e2e_worker = Path(self.worker_dir) / "e2e_worker.py"
@@ -475,7 +485,9 @@ sys.exit(0)
             plan_file=plan_path,
             branch_slug=branch_slug,
             repo_root=self.repo_root,
+            run_id="run_feature_e2e_calculator",
             worker_cmd=[sys.executable, str(e2e_worker)],
+            max_workers=2,
             max_waves=5
         )
         self.assertTrue(orch_res.get("success"), f"Orchestrated plan execution failed: {orch_res}")

@@ -13,8 +13,8 @@ Verifies:
 """
 
 import json
+import io
 import os
-import secrets
 import shutil
 import subprocess
 import sys
@@ -28,15 +28,47 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from scripts.autonomous_worker_runner import SubprocessWorkerExecutionAdapter
+from scripts.materialize_plan import materialize_plan
 from scripts.project_contract import (
     ProjectContractError,
     load_project_config,
     resolve_verification_commands,
 )
 from scripts.run_orchestrated_plan import run_orchestrated_plan
-from scripts.schedule_task_dag import TaskScheduler
+from scripts.schedule_task_dag import TaskScheduler, sign_manifest_with_user_confirmation
 from scripts.validate_platform_state import run_validation, validate_subtask_plan_file
 from scripts.workspace_cleanup import WorkspaceCleaner
+
+
+class _ApprovalChallengeInput:
+    def __init__(self, output_stream):
+        self.output_stream = output_stream
+
+    def readline(self):
+        output = self.output_stream.getvalue()
+        marker = "Approval Context:"
+        context_hash = output.split(marker, 1)[1].strip().splitlines()[0].strip()
+        return f"APPROVE {context_hash[:8]}\n"
+
+
+def _approve_plan(plan_file: Path, repo_dir: Path, branch: str, run_id: str) -> None:
+    materialize_plan(
+        plan_file=plan_file,
+        branch_slug=branch,
+        repo_root=repo_dir,
+        overwrite=True,
+    )
+    output_stream = io.StringIO()
+    sign_manifest_with_user_confirmation(
+        work_dir=repo_dir / "ai" / "work" / branch,
+        interactive=True,
+        input_stream=_ApprovalChallengeInput(output_stream),
+        output_stream=output_stream,
+        repo_root=repo_dir,
+        branch_slug=branch,
+        max_workers=2,
+        run_id=run_id,
+    )
 
 
 def _copy_schemas(target_repo: Path) -> None:
@@ -124,8 +156,6 @@ class TestGenericNonAndroidE2E(unittest.TestCase):
             plan_file=plan_file,
             branch_slug="bootstrap-check",
             repo_root=repo_dir,
-            user_secret=secrets.token_hex(32),
-            interactive=True,
         )
         self.assertFalse(bridge_res["success"])
         self.assertEqual(bridge_res["exit_code"], 1)
@@ -285,7 +315,7 @@ print(f"Completed {task_id} in {cwd}")
             encoding="utf-8",
         )
 
-        token = secrets.token_hex(32)
+        _approve_plan(plan_file, repo_dir, branch, "run_e2e_calc_01")
         adapter = SubprocessWorkerExecutionAdapter(worker_cmd=[sys.executable, str(worker_script)])
 
         with patch.dict(os.environ, {"ORCHESTRATOR_USER_APPROVAL_TOKEN": "must-never-reach-worker"}):
@@ -293,11 +323,9 @@ print(f"Completed {task_id} in {cwd}")
                 plan_file=plan_file,
                 branch_slug=branch,
                 repo_root=repo_dir,
-                user_secret=token,
                 run_id="run_e2e_calc_01",
                 max_workers=2,
                 max_waves=6,
-                interactive=True,
                 worker_adapter=adapter,
             )
 
@@ -476,17 +504,15 @@ else:
             encoding="utf-8",
         )
 
-        token = secrets.token_hex(32)
+        _approve_plan(plan_file, repo_dir, branch, "run_e2e_auto_01")
         adapter = SubprocessWorkerExecutionAdapter(worker_cmd=[sys.executable, str(worker_script)])
         res = run_orchestrated_plan(
             plan_file=plan_file,
             branch_slug=branch,
             repo_root=repo_dir,
-            user_secret=token,
             run_id="run_e2e_auto_01",
             max_workers=2,
             max_waves=6,
-            interactive=True,
             worker_adapter=adapter,
         )
 
