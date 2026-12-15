@@ -27,6 +27,23 @@ from scripts.workspace_cleanup import ExecutionReporter, WorkspaceCleaner, Works
 logger = logging.getLogger(__name__)
 
 
+def get_incomplete_task_ids(task_states: Dict[str, Any]) -> List[str]:
+    """Returns task IDs that have not reached a fully verified terminal state."""
+    incomplete = []
+    for task_id, task_info in task_states.items():
+        if not isinstance(task_info, dict):
+            incomplete.append(task_id)
+            continue
+        if (
+            task_info.get("internal_state") != "VERIFIED_INTEGRATED"
+            or task_info.get("verification_passed") is not True
+            or task_info.get("integration_status") != "INTEGRATED"
+            or task_info.get("post_integration_verification_status") != "VERIFIED_INTEGRATED"
+        ):
+            incomplete.append(task_id)
+    return sorted(incomplete)
+
+
 class AutonomousOrchestrationEngine:
     """
     Coordinates the end-to-end execution lifecycle across scheduler, workers,
@@ -299,7 +316,15 @@ class AutonomousOrchestrationEngine:
                     # Check if pipeline is terminal (no ready tasks and no running/in-progress tasks)
                     active_tasks = [
                         t_id for t_id, info in internal_states.items()
-                        if info.get("internal_state") in ["READY", "DISPATCHED", "IN_PROGRESS", "COMMITTED", "INTEGRATING", "INTEGRATED"]
+                        if info.get("internal_state") in [
+                            "READY",
+                            "DISPATCHED",
+                            "IN_PROGRESS",
+                            "COMMITTED",
+                            "INTEGRATING",
+                            "INTEGRATION_IN_PROGRESS",
+                            "INTEGRATED",
+                        ]
                     ]
 
                     if not ready_queue and not active_tasks:
@@ -316,6 +341,21 @@ class AutonomousOrchestrationEngine:
                         final_states = self.scheduler.load_state().get("task_states", {})
                     finally:
                         self.scheduler.release_lock()
+                    incomplete_task_ids = get_incomplete_task_ids(final_states)
+                    if incomplete_task_ids:
+                        return {
+                            "success": False,
+                            "waves_executed": waves_executed,
+                            "terminal_status": "COMPLETED_OR_BLOCKED",
+                            "error": (
+                                "ERR_INCOMPLETE_DELIVERY: "
+                                f"{len(incomplete_task_ids)} task(s) incomplete: "
+                                f"{', '.join(incomplete_task_ids)}"
+                            ),
+                            "incomplete_task_ids": incomplete_task_ids,
+                            "cleanup_summary": cleanup_summary,
+                            "task_states": final_states,
+                        }
                     return {
                         "success": True,
                         "waves_executed": waves_executed,
@@ -381,6 +421,21 @@ class AutonomousOrchestrationEngine:
             final_states = self.scheduler.load_state().get("task_states", {})
         finally:
             self.scheduler.release_lock()
+        incomplete_task_ids = get_incomplete_task_ids(final_states)
+        if incomplete_task_ids:
+            return {
+                "success": False,
+                "waves_executed": waves_executed,
+                "terminal_status": "MAX_WAVES_REACHED",
+                "error": (
+                    "ERR_MAX_WAVES_REACHED_INCOMPLETE_DELIVERY: "
+                    f"{len(incomplete_task_ids)} task(s) incomplete: "
+                    f"{', '.join(incomplete_task_ids)}"
+                ),
+                "incomplete_task_ids": incomplete_task_ids,
+                "cleanup_summary": cleanup_summary,
+                "task_states": final_states,
+            }
         return {
             "success": True,
             "waves_executed": waves_executed,

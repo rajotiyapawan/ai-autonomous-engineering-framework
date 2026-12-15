@@ -31,7 +31,7 @@ from scripts.schedule_task_dag import (
     init_baseline_manifest,
     sign_manifest_with_user_confirmation,
 )
-from scripts.autonomous_worker_runner import FakeWorkerExecutionAdapter, WorkerExecutionResult
+from scripts.autonomous_worker_runner import AutonomousWorkerRunner, FakeWorkerExecutionAdapter, WorkerExecutionAdapter, WorkerExecutionResult
 
 
 class _ApprovalChallengeInput:
@@ -710,6 +710,18 @@ class TestUnifiedOrchestratorBridge(unittest.TestCase):
         proof_work_dir = self.repo_root / "ai" / "work" / proof_slug
         proof_work_dir.mkdir(parents=True, exist_ok=True)
 
+        worker_script = proof_work_dir / "worker.py"
+        worker_script.write_text("""
+import os, sys
+from pathlib import Path
+task_id = os.environ.get("SUBTASK_ID", "")
+wt_path = Path(os.environ["WORKTREE_PATH"]).resolve()
+if task_id == "st-p1":
+    (wt_path / "proof1.txt").write_text("proof1", encoding="utf-8")
+elif task_id == "st-p2":
+    (wt_path / "proof2.txt").write_text("proof2", encoding="utf-8")
+""", encoding="utf-8")
+
         proof_plan_content = """# Implementation Plan - Proof E2E
 
 ## Proposed Changes
@@ -719,14 +731,14 @@ class TestUnifiedOrchestratorBridge(unittest.TestCase):
 - Depends On: None
 - Allowed Files: proof1.txt
 - Verification Commands:
-  - python3 -c "from pathlib import Path; p = Path('proof1.txt'); p.write_text('proof1'); assert p.exists()"
+  - python3 -c "from pathlib import Path; p = Path('proof1.txt'); assert p.exists()"
 
 ### Subtask st-p2 (Proof Part 2)
 - Category: Category A (Independent)
 - Depends On: None
 - Allowed Files: proof2.txt
 - Verification Commands:
-  - python3 -c "from pathlib import Path; p = Path('proof2.txt'); p.write_text('proof2'); assert p.exists()"
+  - python3 -c "from pathlib import Path; p = Path('proof2.txt'); assert p.exists()"
 """
         plan_file = proof_work_dir / "plan.md"
         plan_file.write_text(proof_plan_content, encoding="utf-8")
@@ -738,7 +750,8 @@ class TestUnifiedOrchestratorBridge(unittest.TestCase):
             repo_root=self.repo_root,
             run_id="run_real_worker",
             max_workers=2,
-            max_waves=5
+            max_waves=5,
+            worker_cmd=[sys.executable, str(worker_script)]
         )
 
         self.assertTrue(res["success"], f"Real worker E2E failed: res={res}")
@@ -775,6 +788,13 @@ class TestUnifiedOrchestratorBridge(unittest.TestCase):
         verifier_success = self.repo_root / "dod_success_ver.py"
         verifier_success.write_text("import sys; sys.exit(0)\n", encoding="utf-8")
 
+        class DodWorkerAdapter(WorkerExecutionAdapter):
+            def execute_subtask(self, subtask_context, timeout_seconds=300.0):
+                wt = Path(subtask_context["working_directory"])
+                for af in subtask_context.get("allowed_files", []):
+                    (wt / af).write_text("dod implementation", encoding="utf-8")
+                return WorkerExecutionResult(exit_code=0, completion_claimed=True)
+
         res_a = run_orchestrated_plan(
             plan_file=plan_file_a,
             branch_slug=success_slug,
@@ -782,7 +802,8 @@ class TestUnifiedOrchestratorBridge(unittest.TestCase):
             run_id="run_dod_success",
             max_workers=2,
             max_waves=5,
-            verifier_commands=[[sys.executable, str(verifier_success)]]
+            verifier_commands=[[sys.executable, str(verifier_success)]],
+            worker_adapter=DodWorkerAdapter(),
         )
 
         self.assertTrue(res_a["success"], f"DoD success scenario failed: {res_a}")
@@ -820,7 +841,8 @@ class TestUnifiedOrchestratorBridge(unittest.TestCase):
             run_id="run_dod_fail",
             max_workers=2,
             max_waves=5,
-            verifier_commands=[[sys.executable, str(verifier_fail)]]
+            verifier_commands=[[sys.executable, str(verifier_fail)]],
+            worker_adapter=DodWorkerAdapter(),
         )
 
         self.assertFalse(res_b["success"], "DoD failure scenario should not have succeeded")
@@ -871,7 +893,8 @@ class TestUnifiedOrchestratorBridge(unittest.TestCase):
             repo_root=self.repo_root,
             run_id="run_dirty_preflight",
             max_workers=2,
-            max_waves=5
+            max_waves=5,
+            worker_adapter=FakeWorkerExecutionAdapter(),
         )
 
         self.assertFalse(res["success"], "Preflight-blocked execution must return success = False")
@@ -902,11 +925,15 @@ class TestUnifiedOrchestratorBridge(unittest.TestCase):
         # Create uncommitted dirty file in main repo root
         (self.repo_root / "cli_dirty_target.txt").write_text("uncommitted change", encoding="utf-8")
 
+        dummy_worker = self.repo_root / "dummy_worker.py"
+        dummy_worker.write_text("import sys; sys.exit(0)\n", encoding="utf-8")
+
         argv = [
             "--plan-file", str(plan_file),
             "--branch", dirty_slug,
             "--repo-root", str(self.repo_root),
             "--run-id", "run_dirty_cli",
+            "--worker-cmd", sys.executable, str(dummy_worker),
             "--overwrite"
         ]
 
@@ -944,7 +971,8 @@ class TestUnifiedOrchestratorBridge(unittest.TestCase):
             repo_root=self.repo_root,
             run_id="run_dirty_summary",
             max_workers=2,
-            max_waves=5
+            max_waves=5,
+            worker_adapter=FakeWorkerExecutionAdapter(),
         )
 
         self.assertEqual(res["terminal_status"], "BLOCKED")
@@ -1036,6 +1064,7 @@ class TestUnifiedOrchestratorBridge(unittest.TestCase):
                         repo_root=self.repo_root,
                         run_id=run_id,
                         max_waves=5,
+                        worker_adapter=FakeWorkerExecutionAdapter(),
                     )
                 self.assertFalse(res["success"], res)
                 self.assertEqual(res["terminal_status"], "NEEDS_REVIEW", res)
@@ -1115,6 +1144,117 @@ class TestUnifiedOrchestratorBridge(unittest.TestCase):
         self.assertEqual(summary_by_id["st-01"]["branch_retirement_status"], "BRANCH_RETIRED")
         self.assertEqual(summary_by_id["st-02"]["internal_state"], "UNKNOWN_TERMINATION")
         self.assertEqual(summary_by_id["st-02"]["cleanup_status"], "CLEANUP_NEEDS_REVIEW")
+
+    def test_28_cli_exit_3_on_max_waves_with_incomplete_tasks(self):
+        """CLI exits nonzero when the engine exhausts waves with unfinished tasks."""
+        plan_file = self._create_sample_plan()
+        self._approve_plan(plan_file, "run_max_waves_incomplete")
+        incomplete = {
+            "st-01": {
+                "internal_state": "PENDING",
+                "verification_passed": False,
+            }
+        }
+
+        dummy_worker = self.repo_root / "dummy_worker.py"
+        dummy_worker.write_text("import sys; sys.exit(0)\n", encoding="utf-8")
+
+        with patch(
+            "scripts.autonomous_orchestration_engine.AutonomousOrchestrationEngine.run_orchestration_cycle",
+            return_value={
+                "success": False,
+                "waves_executed": 1,
+                "terminal_status": "MAX_WAVES_REACHED",
+                "error": "ERR_MAX_WAVES_REACHED_INCOMPLETE_DELIVERY: 1 task(s) incomplete",
+                "incomplete_task_ids": ["st-01"],
+                "task_states": incomplete,
+            },
+        ), self.assertRaises(SystemExit) as ctx:
+            bridge_main([
+                "--plan-file", str(plan_file),
+                "--branch", self.branch_slug,
+                "--repo-root", str(self.repo_root),
+                "--run-id", "run_max_waves_incomplete",
+                "--worker-cmd", sys.executable, str(dummy_worker),
+                "--overwrite",
+            ])
+
+        self.assertEqual(ctx.exception.code, 3)
+
+    def test_29_missing_implementation_worker_fails_closed(self):
+        """29. Missing implementation worker fails closed with ERR_WORKER_CMD_MISSING."""
+        plan_file = self._create_sample_plan()
+        self._approve_plan(plan_file, "run_missing_worker")
+        proj_cfg_path = self.repo_root / "ai" / "project" / "config.json"
+        cfg_data = json.loads(proj_cfg_path.read_text(encoding="utf-8"))
+        cfg_data.pop("worker", None)
+        proj_cfg_path.write_text(json.dumps(cfg_data, indent=2), encoding="utf-8")
+
+        res = run_orchestrated_plan(
+            plan_file=plan_file,
+            branch_slug=self.branch_slug,
+            repo_root=self.repo_root,
+            run_id="run_missing_worker",
+            worker_cmd=None,
+            worker_adapter=None,
+        )
+        self.assertFalse(res["success"])
+        self.assertEqual(res["exit_code"], 1)
+        self.assertIn("ERR_WORKER_CMD_MISSING", res["error"])
+
+    def test_30_invalid_worker_configuration_fails_early(self):
+        """30. Invalid or empty worker configuration fails closed with ERR_WORKER_CMD_INVALID early."""
+        plan_file = self._create_sample_plan()
+        self._approve_plan(plan_file, "run_invalid_worker")
+        res = run_orchestrated_plan(
+            plan_file=plan_file,
+            branch_slug=self.branch_slug,
+            repo_root=self.repo_root,
+            run_id="run_invalid_worker",
+            worker_cmd=[],
+        )
+        self.assertFalse(res["success"])
+        self.assertEqual(res["exit_code"], 1)
+        self.assertIn("ERR_WORKER_CMD_INVALID", res["error"])
+
+    def test_31_verification_only_execution_cannot_falsely_report_implementation_success(self):
+        """31. Verification-only worker execution without qualifying allowed-files modification fails closed with ERR_WORKTREE_IMPLEMENTATION_ABSENT."""
+        st_id = "st-verif-only"
+        st_dir = self.work_dir / "subtasks" / st_id
+        st_dir.mkdir(parents=True, exist_ok=True)
+        st_plan = st_dir / "plan.md"
+        st_plan.write_text("""# Subtask Plan - st-verif-only
+Category: Category A (Independent)
+Allowed Files: valid_file.txt
+Verification Commands: python3 -c "print('ok')"
+""", encoding="utf-8")
+
+        scheduler = TaskScheduler(repo_root=self.repo_root, branch_slug=self.branch_slug)
+        scheduler.load_approval_manifest = lambda: ({"approval_record": {"status": "APPROVED"}, "schema_version": "2.1.0"}, None)
+        scheduler.commit_worktree_subtask = lambda tid: (True, "commit-sha-123")
+
+        ok, wt_path_str = scheduler.setup_worktree(st_id, branch_slug=self.branch_slug)
+        self.assertTrue(ok)
+        worktree_dir = Path(wt_path_str).resolve()
+
+        state = scheduler.load_state()
+        state.setdefault("task_states", {})[st_id] = {
+            "internal_state": "READY",
+            "active_attempt_id": f"{st_id}-att-1",
+            "dispatch_id": "dsp-verif-only-1",
+            "worktree_path": str(worktree_dir),
+            "working_directory": str(worktree_dir)
+        }
+        scheduler.save_state_atomic(state)
+
+        class VerificationOnlyAdapter(WorkerExecutionAdapter):
+            def execute_subtask(self, subtask_context, timeout_seconds=300.0):
+                return WorkerExecutionResult(exit_code=0, completion_claimed=True)
+
+        runner = AutonomousWorkerRunner(scheduler=scheduler, adapter=VerificationOnlyAdapter())
+        res = runner.run_subtask(st_id)
+        self.assertFalse(res.get("success", True))
+        self.assertIn("ERR_WORKTREE_IMPLEMENTATION_ABSENT", str(res.get("error", "")))
 
 
 if __name__ == "__main__":

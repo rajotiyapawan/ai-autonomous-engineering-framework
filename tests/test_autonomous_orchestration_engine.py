@@ -257,8 +257,41 @@ Git worktree
             engine = AutonomousOrchestrationEngine(scheduler=scheduler, worker_adapter=adapter)
 
             res = engine.run_orchestration_cycle(max_waves=5)
-            self.assertTrue(res["success"])
+            self.assertTrue(res["success"], res)
             self.assertEqual(res["terminal_status"], "COMPLETED_OR_BLOCKED")
+
+    def test_01b_wave_exhaustion_fails_for_every_incomplete_state(self):
+        """Wave exhaustion is unsuccessful when any task remains incomplete or unverified."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            self._init_git_repo(tmpdir)
+            scheduler = self._setup_subtask(tmpdir, "st-01", "outline.md")
+            state = scheduler.load_state()
+            state["task_states"] = {
+                "st-pending": {"internal_state": "PENDING", "verification_passed": False},
+                "st-ready": {"internal_state": "READY", "verification_passed": False},
+                "st-active": {"internal_state": "IN_PROGRESS", "verification_passed": False},
+                "st-failed": {"internal_state": "FAILED", "verification_passed": False},
+                "st-unverified": {
+                    "internal_state": "SUCCEEDED",
+                    "verification_passed": True,
+                    "integration_status": "INTEGRATED",
+                    "post_integration_verification_status": "VERIFICATION_FAILED",
+                },
+            }
+            state["ready_queue"] = []
+            scheduler.save_state_atomic(state)
+
+            engine = AutonomousOrchestrationEngine(
+                scheduler=scheduler,
+                worker_adapter=FakeWorkerExecutionAdapter(),
+            )
+            res = engine.run_orchestration_cycle(max_waves=0)
+
+            self.assertFalse(res["success"])
+            self.assertEqual(res["terminal_status"], "MAX_WAVES_REACHED")
+            self.assertIn("ERR_MAX_WAVES_REACHED_INCOMPLETE_DELIVERY", res["error"])
+            for task_id in state["task_states"]:
+                self.assertIn(task_id, res["incomplete_task_ids"])
 
     def test_02_single_task_end_to_end_orchestration(self):
         """2. Single ready task is dispatched, integrated, and verified successfully."""
@@ -515,7 +548,7 @@ Git worktree
             self.assertEqual(state["task_states"]["st-01"]["integration_status"], "NEEDS_REVIEW")
 
     def test_07_post_integration_verification_failure(self):
-        """7. Post-integration verification failure preserves integration_status==INTEGRATED, sets VERIFICATION_FAILED & NEEDS_REVIEW, and blocks downstream tasks."""
+        """7. Post-integration verification failure aborts the merge, sets NEEDS_REVIEW, and blocks downstream tasks."""
         with tempfile.TemporaryDirectory() as tmpdir:
             self._init_git_repo(tmpdir)
             scheduler = self._setup_subtask(tmpdir, "st-01", "outline1.md")
@@ -612,7 +645,7 @@ Git worktree
                 self.assertFalse(res["success"])
                 self.assertEqual(res["terminal_status"], "NEEDS_REVIEW")
                 state = scheduler.load_state()
-                self.assertEqual(state["task_states"]["st-01"]["integration_status"], "INTEGRATED")
+                self.assertEqual(state["task_states"]["st-01"]["integration_status"], "NEEDS_REVIEW")
                 self.assertEqual(state["task_states"]["st-01"]["post_integration_verification_status"], "VERIFICATION_FAILED")
                 self.assertEqual(state["task_states"]["st-01"]["internal_state"], "NEEDS_REVIEW")
                 self.assertEqual(state["task_states"]["st-02"]["internal_state"], "BLOCKED")
@@ -729,7 +762,7 @@ Git worktree
 
                 # Run engine orchestration cycle (should recover interrupted integration and complete to VERIFIED_INTEGRATED)
                 res = engine.run_orchestration_cycle(max_waves=5)
-                self.assertTrue(res["success"])
+                self.assertTrue(res["success"], res)
                 state_after = scheduler.load_state()
                 self.assertEqual(state_after["task_states"]["st-01"]["internal_state"], "VERIFIED_INTEGRATED")
             finally:
@@ -981,7 +1014,9 @@ Git worktree
             engine2 = AutonomousOrchestrationEngine(scheduler=scheduler2, worker_adapter=adapter, verifier=verifier)
 
             res = engine2.run_orchestration_cycle(max_waves=3)
-            self.assertTrue(res["success"])
+            self.assertFalse(res["success"])
+            self.assertEqual(res["terminal_status"], "COMPLETED_OR_BLOCKED")
+            self.assertIn("st-01", res["incomplete_task_ids"])
             self.assertEqual(len(executed_tasks), 0)
             state_final = scheduler2.load_state()
             self.assertEqual(state_final["task_states"]["st-01"]["internal_state"], "BLOCKED")
@@ -1056,7 +1091,8 @@ Git worktree
             engine = AutonomousOrchestrationEngine(scheduler=scheduler, worker_adapter=adapter)
 
             res = engine.run_orchestration_cycle(max_waves=2)
-            self.assertTrue(res["success"])
+            self.assertFalse(res["success"])
+            self.assertIn("st-01", res["incomplete_task_ids"])
             self.assertEqual(len(executed_dirs), 0)
             coord_root_str = os.path.normpath(str(Path(tmpdir).resolve())).replace("\\", "/")
             self.assertNotIn(coord_root_str, executed_dirs)
@@ -1438,7 +1474,9 @@ Git worktree
             engine = AutonomousOrchestrationEngine(scheduler=scheduler, worker_adapter=adapter, verifier=verifier)
 
             res = engine.run_orchestration_cycle(max_waves=5)
-            self.assertTrue(res["success"])
+            self.assertFalse(res["success"])
+            self.assertIn("st-01", res["incomplete_task_ids"])
+            self.assertIn("st-02", res["incomplete_task_ids"])
             t1 = res["task_states"]["st-01"]
             t2 = res["task_states"]["st-02"]
             self.assertEqual(t1["internal_state"], "UNKNOWN_TERMINATION")
@@ -1737,7 +1775,9 @@ Git worktree
             engine = AutonomousOrchestrationEngine(scheduler=scheduler, worker_adapter=adapter, verifier=verifier)
 
             res = engine.run_orchestration_cycle(max_waves=5)
-            self.assertTrue(res["success"])
+            self.assertFalse(res["success"])
+            self.assertIn("st-01", res["incomplete_task_ids"])
+            self.assertIn("st-02", res["incomplete_task_ids"])
             t1 = res["task_states"]["st-01"]
             t2 = res["task_states"]["st-02"]
 
@@ -1830,7 +1870,11 @@ Git worktree
             engine = AutonomousOrchestrationEngine(scheduler=scheduler, worker_adapter=adapter, verifier=verifier)
 
             res = engine.run_orchestration_cycle(max_waves=5)
-            self.assertTrue(res["success"])
+            self.assertFalse(res["success"])
+            self.assertIn("st-01", res["incomplete_task_ids"])
+            self.assertIn("st-02", res["incomplete_task_ids"])
+            self.assertIn("st-03", res["incomplete_task_ids"])
+            self.assertIn("st-04", res["incomplete_task_ids"])
             t1 = res["task_states"]["st-01"]
             t2 = res["task_states"]["st-02"]
             t3 = res["task_states"]["st-03"]

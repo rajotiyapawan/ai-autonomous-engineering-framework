@@ -40,7 +40,7 @@ from scripts.schedule_task_dag import (
     compute_event_id,
     compute_payload_hash,
 )
-from scripts.subprocess_utils import get_safe_subprocess_env, run_governed_git_cmd
+from scripts.subprocess_utils import get_safe_subprocess_env, run_governed_git_cmd, terminate_and_verify_process_tree
 
 logger = logging.getLogger(__name__)
 
@@ -160,36 +160,7 @@ class CoordinatorVerifier:
     @staticmethod
     def _terminate_process_tree(proc: subprocess.Popen) -> None:
         """Terminates the timed-out verification process and any child processes it spawned."""
-        if proc.poll() is not None:
-            return
-        if os.name == "nt":
-            try:
-                subprocess.run(
-                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                    capture_output=True,
-                    text=True,
-                    timeout=5,
-                    check=False,
-                )
-            except Exception:
-                pass
-            try:
-                if proc.poll() is None:
-                    proc.kill()
-            except Exception:
-                pass
-        else:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            except Exception:
-                pass
-            try:
-                if proc.poll() is None:
-                    proc.kill()
-            except Exception:
-                pass
+        terminate_and_verify_process_tree(proc)
 
     def run_verification(
         self,
@@ -413,10 +384,8 @@ class CoordinatorIntegrationRunner:
     Discovers COMMITTED worker subtasks, validates delivery evidence and commit ancestry,
     checks DAG dependency readiness, executes coordinator merge (--no-ff), and updates scheduler state.
 
-    Executes coordinator-owned automated post-integration verification,
-    preserving Git merge truth (integration_status == 'INTEGRATED') while maintaining
-    post_integration_verification_status == 'VERIFIED_INTEGRATED' and coordinator_verified_head == current_head
-    for downstream task dispatch readiness.
+    Executes coordinator-owned verification before finalizing a no-commit merge.
+    A merge becomes INTEGRATED only after verification succeeds and the merge commit is created.
     """
 
     def __init__(self, scheduler: TaskScheduler, branch_slug: Optional[str] = None):
@@ -484,7 +453,7 @@ class CoordinatorIntegrationRunner:
             candidates = []
             for tid, t_info in sorted(t_states.items(), key=lambda x: str(x[0])):
                 if (
-                    t_info.get("integration_status") == "INTEGRATED"
+                    t_info.get("integration_status") in ("INTEGRATED", "INTEGRATION_IN_PROGRESS")
                     and t_info.get("post_integration_verification_status") != "VERIFIED_INTEGRATED"
                 ):
                     candidates.append({
@@ -601,6 +570,15 @@ class CoordinatorIntegrationRunner:
                     or int_st == "INTEGRATION_IN_PROGRESS"
                     or "Interrupted integration recovered" in err_summary
                 ):
+                    merge_head = run_governed_git_cmd(
+                        ["git", "rev-parse", "--verify", "MERGE_HEAD"],
+                        cwd=self.scheduler.repo_root,
+                        capture_output=True,
+                        text=True,
+                    )
+                    if merge_head.returncode == 0 and merge_head.stdout.strip():
+                        recovered.append(tid)
+                        continue
                     commit_sha = t_info.get("task_commit_sha")
                     if commit_sha and isinstance(commit_sha, str) and len(commit_sha.strip()) >= 7:
                         coord_head = self.scheduler.get_coordinator_head()
@@ -692,14 +670,18 @@ class CoordinatorIntegrationRunner:
             if not t_info:
                 return {"success": False, "task_id": task_id, "error": f"Task '{task_id}' not found"}
 
-            if t_info.get("integration_status") != "INTEGRATED":
+            if t_info.get("integration_status") not in ("INTEGRATED", "INTEGRATION_IN_PROGRESS"):
                 return {
                     "success": False,
                     "task_id": task_id,
                     "error": f"Task '{task_id}' integration_status is not INTEGRATED (got '{t_info.get('integration_status')}')",
                 }
 
-            coord_head_before = self.scheduler.get_coordinator_head()
+            coord_head_before = (
+                t_info.get("coordinator_head_post_merge")
+                if t_info.get("post_integration_verification_status") == "VERIFIED_INTEGRATED"
+                else t_info.get("coordinator_head_pre_merge")
+            ) or self.scheduler.get_coordinator_head()
 
             # Idempotency Check
             if t_info.get("post_integration_verification_status") == "VERIFIED_INTEGRATED":
@@ -715,6 +697,12 @@ class CoordinatorIntegrationRunner:
                 t_info["post_integration_verification_status"] = "VERIFICATION_ERROR"
                 t_info["internal_state"] = "NEEDS_REVIEW"
                 t_info["post_integration_verification_error_summary"] = "ERR_COORDINATOR_HEAD_DRIFT: HEAD changed prior to verification"
+                if t_info.get("integration_status") == "INTEGRATION_IN_PROGRESS":
+                    aborted, abort_error = self.scheduler.abort_coordinator_integration(task_id, self.branch_slug)
+                    if aborted:
+                        t_info["integration_status"] = "NEEDS_REVIEW"
+                    else:
+                        t_info["post_integration_verification_error_summary"] += f"; {abort_error}"
                 self.scheduler.save_state_atomic(state)
                 return {
                     "success": False,
@@ -767,6 +755,12 @@ class CoordinatorIntegrationRunner:
                 t_info["internal_state"] = "NEEDS_REVIEW"
                 err_msg = "ERR_COORDINATOR_HEAD_DRIFT: Coordinator HEAD changed during verification execution"
                 t_info["post_integration_verification_error_summary"] = err_msg
+                if t_info.get("integration_status") == "INTEGRATION_IN_PROGRESS":
+                    aborted, abort_error = self.scheduler.abort_coordinator_integration(task_id, self.branch_slug)
+                    if aborted:
+                        t_info["integration_status"] = "NEEDS_REVIEW"
+                    else:
+                        t_info["post_integration_verification_error_summary"] += f"; {abort_error}"
 
                 failed_evt = {
                     "domain": "ENGINEERING_PLATFORM_V2",
@@ -796,11 +790,32 @@ class CoordinatorIntegrationRunner:
             t_info["post_integration_verification_summary"] = v_res.to_dict()
 
             if v_res.status == "VERIFIED_INTEGRATED":
+                if t_info.get("integration_status") == "INTEGRATION_IN_PROGRESS":
+                    finalized, finalize_error = self.scheduler.finalize_coordinator_integration(task_id, self.branch_slug)
+                    if not finalized:
+                        t_info["post_integration_verification_status"] = "VERIFICATION_ERROR"
+                        t_info["internal_state"] = "NEEDS_REVIEW"
+                        t_info["post_integration_verification_error_summary"] = finalize_error
+                        aborted, abort_error = self.scheduler.abort_coordinator_integration(task_id, self.branch_slug)
+                        if aborted:
+                            t_info["integration_status"] = "NEEDS_REVIEW"
+                        else:
+                            t_info["post_integration_verification_error_summary"] += f"; {abort_error}"
+                        self.scheduler.save_state_atomic(state)
+                        return {
+                            "success": False,
+                            "task_id": task_id,
+                            "post_integration_verification_status": "VERIFICATION_ERROR",
+                            "error": finalize_error,
+                        }
+                    state = self.scheduler.load_state()
+                    t_info = state.get("task_states", {}).get(task_id, {})
+
+                t_info["post_integration_verification_status"] = "VERIFIED_INTEGRATED"
                 t_info["internal_state"] = "VERIFIED_INTEGRATED"
                 t_info["post_integration_verified_utc"] = v_res.execution_timestamp_utc
 
-                # CRITICAL: Persist coordinator-level verified HEAD
-                state["coordinator_verified_head"] = coord_head_before
+                state["coordinator_verified_head"] = self.scheduler.get_coordinator_head()
                 state["coordinator_verified_head_utc"] = v_res.execution_timestamp_utc
                 state["coordinator_verified_head_attempt_id"] = att_id
 
@@ -828,7 +843,14 @@ class CoordinatorIntegrationRunner:
                     "result": v_res.to_dict(),
                 }
             else:
-                # IMPORTANT: Preserve integration_status == 'INTEGRATED' (Git merge truth!)
+                if t_info.get("integration_status") == "INTEGRATION_IN_PROGRESS":
+                    aborted, abort_error = self.scheduler.abort_coordinator_integration(task_id, self.branch_slug)
+                    if not aborted:
+                        t_info["post_integration_verification_error_summary"] = (
+                            f"{v_res.error_summary or v_res.stderr}; {abort_error}"
+                        )
+                    else:
+                        t_info["integration_status"] = "NEEDS_REVIEW"
                 t_info["internal_state"] = "NEEDS_REVIEW"
                 t_info["post_integration_verification_error_summary"] = v_res.error_summary or v_res.stderr
                 try:
@@ -864,7 +886,7 @@ class CoordinatorIntegrationRunner:
         finally:
             self.scheduler.release_lock()
 
-    def integrate_candidate(self, task_id: str) -> Dict[str, Any]:
+    def integrate_candidate(self, task_id: str, verifier: Optional[CoordinatorVerifier] = None) -> Dict[str, Any]:
         """
         Orchestrates coordinator integration for task_id:
         1. Checks if already integrated (idempotent no-op).
@@ -879,6 +901,8 @@ class CoordinatorIntegrationRunner:
 
             # Idempotency check 1: Already marked INTEGRATED
             if t_info.get("integration_status") == "INTEGRATED":
+                if t_info.get("post_integration_verification_status") != "VERIFIED_INTEGRATED" and verifier is not None:
+                    return self.verify_integrated_candidate(task_id, verifier=verifier)
                 return {
                     "success": True,
                     "task_id": task_id,
@@ -925,11 +949,32 @@ class CoordinatorIntegrationRunner:
         # Execute coordinator integration
         ok, msg = self.scheduler.orchestrate_coordinator_integration(task_id, self.branch_slug)
         if ok:
+            if verifier is not None:
+                verification = self.verify_integrated_candidate(task_id, verifier=verifier)
+                if not verification.get("success"):
+                    return {
+                        "success": False,
+                        "task_id": task_id,
+                        "error": verification.get("error"),
+                        "integration_status": "NEEDS_REVIEW",
+                        "post_integration_verification_status": verification.get(
+                            "post_integration_verification_status"
+                        ),
+                    }
             return {
                 "success": True,
                 "task_id": task_id,
                 "already_integrated": False,
-                "integration_status": "INTEGRATED",
+                "integration_status": (
+                    "INTEGRATED"
+                    if verifier is not None
+                    else "INTEGRATION_IN_PROGRESS"
+                ),
+                "post_integration_verification_status": (
+                    "VERIFIED_INTEGRATED"
+                    if verifier is not None
+                    else "NOT_STARTED"
+                ),
                 "message": msg,
             }
         else:
@@ -955,14 +1000,16 @@ class CoordinatorIntegrationRunner:
 
         for c in candidates:
             tid = c["task_id"]
-            res = self.integrate_candidate(tid)
+            res = self.integrate_candidate(tid, verifier=verifier)
             results[tid] = res
             if res.get("success"):
-                integrated.append(tid)
-                # Execute post-integration verification if verifier is provided
                 if verifier:
-                    v_res = self.verify_integrated_candidate(tid, verifier=verifier)
-                    results[f"{tid}_verification"] = v_res
+                    integrated.append(tid)
+                    results[f"{tid}_verification"] = {
+                        "success": True,
+                        "task_id": tid,
+                        "post_integration_verification_status": "VERIFIED_INTEGRATED",
+                    }
             else:
                 rejected.append(tid)
 

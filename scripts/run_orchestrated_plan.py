@@ -20,7 +20,7 @@ REPO_PKG_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_PKG_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_PKG_ROOT))
 
-from scripts.autonomous_orchestration_engine import AutonomousOrchestrationEngine
+from scripts.autonomous_orchestration_engine import AutonomousOrchestrationEngine, get_incomplete_task_ids
 from scripts.autonomous_worker_runner import SubprocessWorkerExecutionAdapter, WorkerExecutionAdapter
 from scripts.coordinate_integration import CoordinatorVerifier
 from scripts.materialize_plan import (
@@ -176,9 +176,9 @@ def run_orchestrated_plan(
             "exit_code": 2,
         }
 
-    # Step 5: Initialize Worker Adapter & Verifier
+    # Step 5: Validate and Require Implementation Worker Configuration
+    resolved_worker_cmd = None
     if worker_adapter is None:
-        resolved_worker_cmd = None
         if worker_cmd is not None:
             if isinstance(worker_cmd, str):
                 from scripts.subprocess_utils import split_command_args
@@ -191,13 +191,19 @@ def run_orchestrated_plan(
                     "error": "ERR_WORKER_CMD_INVALID: Worker command array cannot be empty.",
                     "exit_code": 1,
                 }
+        elif project_config.worker and project_config.worker.worker_cmd:
+            resolved_worker_cmd = list(project_config.worker.worker_cmd)
         else:
-            resolved_worker_cmd = [sys.executable, str(Path(__file__).resolve().parent / "autonomous_worker_runner.py")]
-
+            return {
+                "success": False,
+                "error": "ERR_WORKER_CMD_MISSING: Implementation-capable worker command (--worker-cmd, project config worker.worker_cmd, or worker_adapter) is required for autonomous plan execution.",
+                "exit_code": 1,
+            }
         adapter = SubprocessWorkerExecutionAdapter(worker_cmd=resolved_worker_cmd)
     else:
         adapter = worker_adapter
 
+    # Step 6: Initialize Verifier
     if verifier is None:
         if verifier_commands is not None:
             active_verifier = CoordinatorVerifier(repo_root=root, config=project_config, override_commands=verifier_commands)
@@ -232,6 +238,8 @@ def run_orchestrated_plan(
             or info.get("verification_passed") is False
             for info in task_states.values()
         )
+        incomplete_task_ids = get_incomplete_task_ids(task_states)
+        has_failed = has_failed or bool(incomplete_task_ids)
 
         orch_res["materialized_subtasks"] = mat_res.get("materialized_subtasks", [])
         orch_res["branch_slug"] = clean_branch
@@ -249,7 +257,15 @@ def run_orchestrated_plan(
             orch_res["exit_code"] = 0
         else:
             orch_res["success"] = False
-            orch_res["terminal_status"] = "NEEDS_REVIEW"
+            if orch_res.get("terminal_status") != "MAX_WAVES_REACHED":
+                orch_res["terminal_status"] = "NEEDS_REVIEW"
+            if incomplete_task_ids and not orch_res.get("error"):
+                orch_res["error"] = (
+                    "ERR_INCOMPLETE_DELIVERY: "
+                    f"{len(incomplete_task_ids)} task(s) incomplete: "
+                    f"{', '.join(incomplete_task_ids)}"
+                )
+            orch_res["incomplete_task_ids"] = incomplete_task_ids
             orch_res["exit_code"] = 3
 
         return orch_res

@@ -14,7 +14,7 @@ and Coordinator-Level Verified-HEAD Gate enforcement:
 7. Interruption recovery and idempotency (already-ancestor handling, crash recovery).
 8. Structured integration report generation.
 9. Post-integration Gradle regression verification (CoordinatorGradleVerifier, HEAD consistency).
-10. Preservation of Git merge truth (integration_status == INTEGRATED) on verification failure.
+10. Transactional verification: failed verification aborts the merge and never marks INTEGRATED.
 11. Coordinator-level verified-HEAD gate enforcement across HEAD advancements.
 """
 
@@ -22,6 +22,7 @@ import datetime
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -388,8 +389,8 @@ Subtask goal for {task_id}
 
     # --- Coordinator-Owned Integration Tests ---
 
-    def test_06_integrate_valid_worker_commit(self):
-        """6. Integrates a valid worker commit into coordinator branch (--no-ff)."""
+    def test_06_integrate_valid_worker_commit_stages_pending_merge(self):
+        """6. A valid worker commit stages a no-commit merge without advancing HEAD."""
         commit_sha = self._setup_and_commit_worker_subtask("st-01", "target1.txt")
 
         head_before = self.scheduler.get_coordinator_head()
@@ -399,18 +400,27 @@ Subtask goal for {task_id}
         self.assertTrue(res["success"])
 
         head_after = self.scheduler.get_coordinator_head()
-        self.assertNotEqual(head_before, head_after)
+        self.assertEqual(head_before, head_after)
         self.assertTrue((self.repo_root / "target1.txt").exists())
 
         state = self.scheduler.load_state()
-        self.assertEqual(state["task_states"]["st-01"]["integration_status"], "INTEGRATED")
+        self.assertEqual(state["task_states"]["st-01"]["integration_status"], "INTEGRATION_IN_PROGRESS")
+        merge_head = subprocess.run(
+            ["git", "rev-parse", "--verify", "MERGE_HEAD"],
+            cwd=self.repo_root,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(merge_head.returncode, 0)
 
     def test_07_idempotent_already_integrated_commit(self):
         """7. Handles already integrated commit idempotently without duplicate merge."""
         self._setup_and_commit_worker_subtask("st-01", "target1.txt")
 
         runner = CoordinatorIntegrationRunner(scheduler=self.scheduler)
-        res1 = runner.integrate_candidate("st-01")
+        fake_cmd = self._create_fake_gradle_script(exit_code=0)
+        verifier = CoordinatorVerifier(repo_root=self.repo_root, override_commands=[fake_cmd])
+        res1 = runner.integrate_candidate("st-01", verifier=verifier)
         self.assertTrue(res1["success"])
 
         head_after_first = self.scheduler.get_coordinator_head()
@@ -428,7 +438,6 @@ Subtask goal for {task_id}
 
         # Create conflicting commit on coordinator main branch for target1.txt
         (self.repo_root / "target1.txt").write_text("Conflicting main content\n", encoding="utf-8")
-        import subprocess
         subprocess.run(["git", "add", "target1.txt"], cwd=self.repo_root, capture_output=True, check=True)
         subprocess.run(["git", "commit", "-m", "Conflicting main commit"], cwd=self.repo_root, capture_output=True, check=True)
 
@@ -439,13 +448,30 @@ Subtask goal for {task_id}
         state = self.scheduler.load_state()
         t_info = state["task_states"]["st-01"]
         self.assertEqual(t_info["integration_status"], "NEEDS_REVIEW")
+        merge_head = subprocess.run(
+            ["git", "rev-parse", "--verify", "MERGE_HEAD"],
+            cwd=self.repo_root,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(merge_head.returncode, 0)
+        self.assertTrue(Path(t_info["worktree_path"]).exists())
+        self.assertTrue(
+            subprocess.run(
+                ["git", "show-ref", "--verify", f"refs/heads/{t_info['worktree_branch']}"],
+                cwd=self.repo_root,
+                capture_output=True,
+            ).returncode == 0
+        )
 
     def test_09_run_integration_cycle(self):
         """9. Executes full integration cycle and produces structured report."""
         self._setup_and_commit_worker_subtask("st-01", "target1.txt")
 
         runner = CoordinatorIntegrationRunner(scheduler=self.scheduler)
-        report = runner.run_integration_cycle()
+        fake_cmd = self._create_fake_gradle_script(exit_code=0)
+        verifier = CoordinatorVerifier(repo_root=self.repo_root, override_commands=[fake_cmd])
+        report = runner.run_integration_cycle(verifier=verifier)
 
         self.assertIsInstance(report, CoordinatorIntegrationReport)
         self.assertEqual(len(report.candidates_integrated), 1)
@@ -474,13 +500,12 @@ Subtask goal for {task_id}
         """11. Merged commit passes post-integration verification (exit 0) -> VERIFIED_INTEGRATED."""
         self._setup_and_commit_worker_subtask("st-01", "target1.txt")
         runner = CoordinatorIntegrationRunner(scheduler=self.scheduler)
-        runner.integrate_candidate("st-01")
-
         fake_cmd = self._create_fake_gradle_script(exit_code=0)
         verifier = CoordinatorVerifier(repo_root=self.repo_root, override_commands=[fake_cmd])
 
-        res = runner.verify_integrated_candidate("st-01", verifier=verifier)
+        res = runner.integrate_candidate("st-01", verifier=verifier)
         self.assertTrue(res["success"])
+        self.assertEqual(res["post_integration_verification_status"], "VERIFIED_INTEGRATED")
         self.assertEqual(res["post_integration_verification_status"], "VERIFIED_INTEGRATED")
 
         state = self.scheduler.load_state()
@@ -489,72 +514,100 @@ Subtask goal for {task_id}
         self.assertEqual(t_info["post_integration_verification_status"], "VERIFIED_INTEGRATED")
         self.assertEqual(t_info["internal_state"], "VERIFIED_INTEGRATED")
         self.assertEqual(state.get("coordinator_verified_head"), self.scheduler.get_coordinator_head())
+        head_parents = subprocess.run(
+            ["git", "rev-list", "--parents", "-n", "1", "HEAD"],
+            cwd=self.repo_root,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.split()
+        self.assertEqual(len(head_parents), 3)
 
-    def test_12_post_integration_verification_failed_preserves_git_integrated_status(self):
-        """12. Failed verification command (exit != 0) preserves integration_status==INTEGRATED, sets VERIFICATION_FAILED & NEEDS_REVIEW."""
+    def test_12_post_integration_verification_failed_aborts_merge(self):
+        """12. Failed verification aborts the merge and preserves the worker workspace."""
         self._setup_and_commit_worker_subtask("st-01", "target1.txt")
         runner = CoordinatorIntegrationRunner(scheduler=self.scheduler)
-        runner.integrate_candidate("st-01")
-
         fake_cmd = self._create_fake_gradle_script(exit_code=1)
         verifier = CoordinatorVerifier(repo_root=self.repo_root, override_commands=[fake_cmd])
 
-        res = runner.verify_integrated_candidate("st-01", verifier=verifier)
+        head_before = self.scheduler.get_coordinator_head()
+        res = runner.integrate_candidate("st-01", verifier=verifier)
         self.assertFalse(res["success"])
         self.assertEqual(res["post_integration_verification_status"], "VERIFICATION_FAILED")
 
         state = self.scheduler.load_state()
         t_info = state["task_states"]["st-01"]
-        self.assertEqual(t_info["integration_status"], "INTEGRATED")  # MUST preserve Git merge truth!
+        self.assertEqual(t_info["integration_status"], "NEEDS_REVIEW")
         self.assertEqual(t_info["post_integration_verification_status"], "VERIFICATION_FAILED")
         self.assertEqual(t_info["internal_state"], "NEEDS_REVIEW")
+        self.assertEqual(self.scheduler.get_coordinator_head(), head_before)
+        self.assertTrue(Path(t_info["worktree_path"]).exists())
+        self.assertNotEqual(
+            subprocess.run(
+                ["git", "rev-parse", "--verify", "MERGE_HEAD"],
+                cwd=self.repo_root,
+                capture_output=True,
+            ).returncode,
+            0,
+        )
 
     def test_13_post_integration_verification_timeout(self):
         """13. Process timeout sets VERIFICATION_TIMEOUT & NEEDS_REVIEW and kills process tree."""
         self._setup_and_commit_worker_subtask("st-01", "target1.txt")
         runner = CoordinatorIntegrationRunner(scheduler=self.scheduler)
-        runner.integrate_candidate("st-01")
-
         fake_cmd = self._create_fake_gradle_script(exit_code=0, sleep_seconds=5)
         verifier = CoordinatorVerifier(repo_root=self.repo_root, override_commands=[fake_cmd], timeout_seconds=1)
 
-        res = runner.verify_integrated_candidate("st-01", verifier=verifier)
+        head_before = self.scheduler.get_coordinator_head()
+        res = runner.integrate_candidate("st-01", verifier=verifier)
         self.assertFalse(res["success"])
         self.assertEqual(res["post_integration_verification_status"], "VERIFICATION_TIMEOUT")
 
         state = self.scheduler.load_state()
         t_info = state["task_states"]["st-01"]
-        self.assertEqual(t_info["integration_status"], "INTEGRATED")
+        self.assertEqual(t_info["integration_status"], "NEEDS_REVIEW")
         self.assertEqual(t_info["post_integration_verification_status"], "VERIFICATION_TIMEOUT")
         self.assertEqual(t_info["internal_state"], "NEEDS_REVIEW")
+        self.assertEqual(self.scheduler.get_coordinator_head(), head_before)
 
     def test_14_post_integration_verification_head_drift(self):
         """14. Head drift during verification fails closed with ERR_COORDINATOR_HEAD_DRIFT."""
         self._setup_and_commit_worker_subtask("st-01", "target1.txt")
         runner = CoordinatorIntegrationRunner(scheduler=self.scheduler)
         runner.integrate_candidate("st-01")
-
         fake_cmd = self._create_fake_gradle_script(exit_code=0)
         verifier = CoordinatorVerifier(repo_root=self.repo_root, override_commands=[fake_cmd])
 
-        res = runner.verify_integrated_candidate("st-01", verifier=verifier, pre_captured_head="0000000000000000000000000000000000000000")
+        res = runner.verify_integrated_candidate(
+            "st-01",
+            verifier=verifier,
+            pre_captured_head="0000000000000000000000000000000000000000",
+        )
         self.assertFalse(res["success"])
-        self.assertEqual(res["post_integration_verification_status"], "VERIFICATION_ERROR")
         self.assertIn("ERR_COORDINATOR_HEAD_DRIFT", res["error"])
+        state = self.scheduler.load_state()
+        self.assertEqual(state["task_states"]["st-01"]["integration_status"], "NEEDS_REVIEW")
+        self.assertNotEqual(
+            subprocess.run(
+                ["git", "rev-parse", "--verify", "MERGE_HEAD"],
+                cwd=self.repo_root,
+                capture_output=True,
+            ).returncode,
+            0,
+        )
 
     def test_15_post_integration_verification_missing_config(self):
         """15. Missing/empty verification configuration fails closed (ERR_PROJECT_CONFIG_MISSING / ERR_VERIFICATION_COMMANDS_MISSING)."""
         self._setup_and_commit_worker_subtask("st-01", "target1.txt")
         runner = CoordinatorIntegrationRunner(scheduler=self.scheduler)
-        runner.integrate_candidate("st-01")
-
         verifier_empty = CoordinatorVerifier(repo_root=self.repo_root, override_commands=[])
-        res_empty = runner.verify_integrated_candidate("st-01", verifier=verifier_empty)
+        res_empty = runner.integrate_candidate("st-01", verifier=verifier_empty)
         self.assertFalse(res_empty["success"])
         self.assertIn("ERR_VERIFICATION_COMMANDS_MISSING", res_empty["error"])
 
+        self._setup_and_commit_worker_subtask("st-02", "target2.txt")
         verifier_no_cfg = CoordinatorVerifier(repo_root=self.repo_root)
-        res_no_cfg = runner.verify_integrated_candidate("st-01", verifier=verifier_no_cfg)
+        res_no_cfg = runner.integrate_candidate("st-02", verifier=verifier_no_cfg)
         self.assertFalse(res_no_cfg["success"])
         self.assertIn("ERR_PROJECT_CONFIG_MISSING", res_no_cfg["error"])
 
@@ -562,12 +615,10 @@ Subtask goal for {task_id}
         """16. Already VERIFIED_INTEGRATED task returns no-op success."""
         self._setup_and_commit_worker_subtask("st-01", "target1.txt")
         runner = CoordinatorIntegrationRunner(scheduler=self.scheduler)
-        runner.integrate_candidate("st-01")
-
         fake_cmd = self._create_fake_gradle_script(exit_code=0)
         verifier = CoordinatorVerifier(repo_root=self.repo_root, override_commands=[fake_cmd])
 
-        res1 = runner.verify_integrated_candidate("st-01", verifier=verifier)
+        res1 = runner.integrate_candidate("st-01", verifier=verifier)
         self.assertTrue(res1["success"])
 
         res2 = runner.verify_integrated_candidate("st-01", verifier=verifier)
@@ -592,7 +643,7 @@ Subtask goal for {task_id}
         # Now verify st-01
         fake_cmd = self._create_fake_gradle_script(exit_code=0)
         verifier = CoordinatorVerifier(repo_root=self.repo_root, override_commands=[fake_cmd])
-        runner.verify_integrated_candidate("st-01", verifier=verifier)
+        runner.integrate_candidate("st-01", verifier=verifier)
 
         # Now st-03 becomes READY for scheduling!
         state2 = self.scheduler.schedule_next_wave()
@@ -617,15 +668,11 @@ Subtask goal for {task_id}
         # Step 1: Integrate st-01
         self._setup_and_commit_worker_subtask("st-01", "target1.txt")
         runner = CoordinatorIntegrationRunner(scheduler=self.scheduler)
-        runner.integrate_candidate("st-01")
-
-        head_A = self.scheduler.get_coordinator_head()
-
-        # Step 2: Verify HEAD A for st-01
         fake_cmd = self._create_fake_gradle_script(exit_code=0)
         verifier = CoordinatorVerifier(repo_root=self.repo_root, override_commands=[fake_cmd])
-        res_v1 = runner.verify_integrated_candidate("st-01", verifier=verifier)
+        res_v1 = runner.integrate_candidate("st-01", verifier=verifier)
         self.assertTrue(res_v1["success"])
+        head_A = self.scheduler.get_coordinator_head()
 
         # Step 3: Confirm Task st-01 historical status is VERIFIED_INTEGRATED and coordinator_verified_head == head_A
         state_A = self.scheduler.load_state()
@@ -636,8 +683,8 @@ Subtask goal for {task_id}
         self.scheduler.schedule_next_wave()
         self._setup_and_commit_worker_subtask("st-02", "target2.txt")
         runner.integrate_candidate("st-02")
-        head_B = self.scheduler.get_coordinator_head()
-        self.assertNotEqual(head_A, head_B)
+        head_B_pending = self.scheduler.get_coordinator_head()
+        self.assertEqual(head_A, head_B_pending)
 
         # Step 5: Confirm st-01 historical status remains intact
         state_B = self.scheduler.load_state()
@@ -649,8 +696,10 @@ Subtask goal for {task_id}
         self.assertNotEqual(st03_info.get("internal_state"), "READY", "st-03 MUST be blocked when coordinator HEAD B is unverified!")
 
         # Step 8: Verify HEAD B (by verifying st-02 or running verification on current HEAD B)
-        res_v2 = runner.verify_integrated_candidate("st-02", verifier=verifier)
+        res_v2 = runner.integrate_candidate("st-02", verifier=verifier)
         self.assertTrue(res_v2["success"])
+        head_B = self.scheduler.get_coordinator_head()
+        self.assertNotEqual(head_A, head_B)
 
         state_B2 = self.scheduler.load_state()
         self.assertEqual(state_B2.get("coordinator_verified_head"), head_B)

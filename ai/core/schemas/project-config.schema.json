@@ -307,6 +307,18 @@
         }
       }
     },
+    "worker": {
+      "type": "object",
+      "description": "Optional default implementation-capable worker command configuration.",
+      "additionalProperties": false,
+      "properties": {
+        "worker_cmd": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "description": "Default worker argv command array for subtask implementation execution."
+        }
+      }
+    },
     "worktree": {
       "type": "object",
       "description": "Workspace isolation policy for parallel/governed subtask execution.",

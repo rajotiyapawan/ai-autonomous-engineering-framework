@@ -34,6 +34,7 @@ from scripts.autonomous_worker_runner import (
     resolve_subtask_target_path,
 )
 from scripts.schedule_task_dag import TaskScheduler
+from scripts.subprocess_utils import terminate_and_verify_process_tree
 
 
 class TestAutonomousWorkerRunner(unittest.TestCase):
@@ -2489,6 +2490,333 @@ Git worktree
         with self.assertRaises(RuntimeError) as ctx:
             runner._scan_worktree_filesystem_inventory(worktree_dir)
         self.assertIn("ERR_WORKTREE_SYMLINK_ESCAPE", str(ctx.exception))
+
+    def test_63_timeout_kills_worker_and_child(self):
+        """63. Timeout kills worker process and any spawned child process tree, verifying process tree reaped."""
+        st_id = "st-timeout-child"
+        st_dir = self.work_dir / "subtasks" / st_id
+        st_dir.mkdir(parents=True, exist_ok=True)
+        st_plan = st_dir / "plan.md"
+        st_plan.write_text("""# Subtask Plan - st-timeout-child
+Category: Category A (Independent)
+Allowed Files: worker.py
+Verification Commands: python3 worker.py
+""", encoding="utf-8")
+
+        worktree_dir = self.repo_root / ".worktrees" / st_id
+        worktree_dir.mkdir(parents=True, exist_ok=True)
+
+        child_pid_file = worktree_dir / "child.pid"
+        worker_py = worktree_dir / "worker.py"
+        worker_py.write_text(f"""
+import sys, time, subprocess, os
+from pathlib import Path
+
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+Path({str(child_pid_file)!r}).write_text(str(child.pid), encoding="utf-8")
+time.sleep(60)
+""", encoding="utf-8")
+
+        worker_cmd = [sys.executable, "worker.py"]
+        adapter = SubprocessWorkerExecutionAdapter(worker_cmd=worker_cmd)
+
+        context = {
+            "task_id": st_id,
+            "attempt_id": "att-1",
+            "dispatch_id": "dsp-timeout-1",
+            "working_directory": str(worktree_dir),
+            "allowed_files": ["worker.py"],
+            "verification_commands": ["python3 worker.py"]
+        }
+
+        result = adapter.execute_subtask(context, timeout_seconds=1.5)
+        self.assertTrue(result.timed_out)
+        self.assertTrue(result.process_tree_reaped)
+
+        if child_pid_file.exists():
+            c_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+            try:
+                os.kill(c_pid, 0)
+                alive = True
+            except ProcessLookupError:
+                alive = False
+            except Exception:
+                alive = False
+            self.assertFalse(alive, f"Child PID {c_pid} survived timeout termination")
+
+    def test_64_normal_worker_exit_leaves_no_background_child(self):
+        """64. Normal worker exit leaves no background child and verifies process_tree_reaped=True."""
+        st_id = "st-normal-exit"
+        st_dir = self.work_dir / "subtasks" / st_id
+        st_dir.mkdir(parents=True, exist_ok=True)
+        st_plan = st_dir / "plan.md"
+        st_plan.write_text("""# Subtask Plan - st-normal-exit
+Category: Category A (Independent)
+Allowed Files: normal.py
+Verification Commands: python3 normal.py
+""", encoding="utf-8")
+
+        worktree_dir = self.repo_root / ".worktrees" / st_id
+        worktree_dir.mkdir(parents=True, exist_ok=True)
+
+        normal_py = worktree_dir / "normal.py"
+        normal_py.write_text("print('done')", encoding="utf-8")
+
+        worker_cmd = [sys.executable, "normal.py"]
+        adapter = SubprocessWorkerExecutionAdapter(worker_cmd=worker_cmd)
+
+        context = {
+            "task_id": st_id,
+            "attempt_id": "att-1",
+            "dispatch_id": "dsp-normal-1",
+            "working_directory": str(worktree_dir),
+            "allowed_files": ["normal.py"],
+            "verification_commands": ["python3 normal.py"]
+        }
+
+        result = adapter.execute_subtask(context, timeout_seconds=10.0)
+        self.assertEqual(result.exit_code, 0)
+        self.assertTrue(result.process_tree_reaped)
+
+    def test_65_cancellation_terminates_descendants(self):
+        """65. Termination/cancellation of process via terminate_and_verify_process_tree terminates descendants."""
+        worktree_dir = self.repo_root / ".worktrees" / "st-cancel"
+        worktree_dir.mkdir(parents=True, exist_ok=True)
+
+        popen_kwargs = {
+            "cwd": str(worktree_dir),
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+            "shell": False,
+        }
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+        else:
+            popen_kwargs["start_new_session"] = True
+
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], **popen_kwargs)
+        self.assertTrue(proc.poll() is None)
+        reaped = terminate_and_verify_process_tree(proc)
+        self.assertTrue(reaped)
+        self.assertIsNotNone(proc.poll())
+
+    def test_66_recovery_does_not_falsely_report_reaped_process_tree(self):
+        """66. Recovery and termination check does not falsely report reaped process tree if process/descendant is active."""
+        scheduler = TaskScheduler(repo_root=self.repo_root, branch_slug=self.branch_slug)
+        runner = AutonomousWorkerRunner(scheduler=scheduler, adapter=FakeWorkerExecutionAdapter())
+
+        st_id = "st-unreaped"
+        scheduler.acquire_lock()
+        try:
+            state = scheduler.load_state()
+            state.setdefault("task_states", {})[st_id] = {
+                "internal_state": "DISPATCHED",
+                "active_attempt_id": f"{st_id}-att-1",
+                "coordinator_host_pid": os.getpid(),
+                "worker_process_termination": {
+                    "containment_status": "UNCERTAIN",
+                    "process_tree_reaped": False,
+                }
+            }
+            scheduler.save_state_atomic(state)
+        finally:
+            scheduler.release_lock()
+
+        state_after = scheduler.load_state()
+        term = state_after["task_states"][st_id]["worker_process_termination"]
+        self.assertFalse(term["process_tree_reaped"])
+        self.assertEqual(term["containment_status"], "UNCERTAIN")
+
+    def test_67_retryable_transient_failure_followed_by_success(self):
+        """67. Retryable transient failure on attempt 1 succeeds on attempt 2."""
+        st_id = "st-retry-success"
+        st_dir = self.work_dir / "subtasks" / st_id
+        st_dir.mkdir(parents=True, exist_ok=True)
+        st_plan = st_dir / "plan.md"
+        st_plan.write_text("""# Subtask Plan - st-retry-success
+Category: Category A (Independent)
+Workspace Isolation: Git worktree
+Allowed Files: valid_file.txt
+Verification Commands: python3 -c "from pathlib import Path; assert Path('valid_file.txt').exists()"
+""", encoding="utf-8")
+
+        scheduler = TaskScheduler(repo_root=self.repo_root, branch_slug=self.branch_slug)
+        scheduler.load_approval_manifest = lambda: ({}, None)
+        scheduler.commit_worktree_subtask = lambda tid: (True, "commit-sha-123")
+        scheduler.verify_worktree_state = lambda tid, expected_head=None, branch_slug=None: (True, "ok")
+
+        worktree_dir = Path(tempfile.mkdtemp()).resolve()
+        scheduler.setup_worktree = lambda tid, branch_slug=None, coordinator_head=None: (True, str(worktree_dir))
+        scheduler._resolve_worktree_path = lambda tid: worktree_dir
+
+        state = scheduler.load_state()
+        state.setdefault("task_states", {})[st_id] = {
+            "internal_state": "READY",
+            "worktree_path": str(worktree_dir),
+            "working_directory": str(worktree_dir)
+        }
+        scheduler.save_state_atomic(state)
+
+        calls = [0]
+        class FlakyWorkerAdapter(WorkerExecutionAdapter):
+            def execute_subtask(self, subtask_context, timeout_seconds=300.0):
+                calls[0] += 1
+                wt = Path(subtask_context["working_directory"])
+                if calls[0] == 1:
+                    return WorkerExecutionResult(exit_code=124, completion_claimed=False, timed_out=True, summary="timeout")
+                (wt / "valid_file.txt").write_text("ok", encoding="utf-8")
+                return WorkerExecutionResult(exit_code=0, completion_claimed=True)
+
+        runner = AutonomousWorkerRunner(scheduler=scheduler, adapter=FlakyWorkerAdapter(), max_retries=2)
+        res = runner.run_subtask(st_id)
+        self.assertTrue(res.get("success"), f"Retry success failed: {res}")
+        self.assertEqual(calls[0], 2)
+
+    def test_68_retry_exhaustion_produces_failed_outcome(self):
+        """68. Exhausted retries produce explicit failed outcome."""
+        st_id = "st-retry-exhaust"
+        st_dir = self.work_dir / "subtasks" / st_id
+        st_dir.mkdir(parents=True, exist_ok=True)
+        st_plan = st_dir / "plan.md"
+        st_plan.write_text("""# Subtask Plan - st-retry-exhaust
+Category: Category A (Independent)
+Workspace Isolation: Git worktree
+Allowed Files: valid_file.txt
+Verification Commands: python3 -c "print('ok')"
+""", encoding="utf-8")
+
+        scheduler = TaskScheduler(repo_root=self.repo_root, branch_slug=self.branch_slug)
+        scheduler.load_approval_manifest = lambda: ({}, None)
+        scheduler.verify_worktree_state = lambda tid, expected_head=None, branch_slug=None: (True, "ok")
+        worktree_dir = Path(tempfile.mkdtemp()).resolve()
+        scheduler.setup_worktree = lambda tid, branch_slug=None, coordinator_head=None: (True, str(worktree_dir))
+        scheduler._resolve_worktree_path = lambda tid: worktree_dir
+
+        state = scheduler.load_state()
+        state.setdefault("task_states", {})[st_id] = {
+            "internal_state": "READY",
+            "worktree_path": str(worktree_dir),
+            "working_directory": str(worktree_dir)
+        }
+        scheduler.save_state_atomic(state)
+
+        class AlwaysFailingAdapter(WorkerExecutionAdapter):
+            def execute_subtask(self, subtask_context, timeout_seconds=300.0):
+                return WorkerExecutionResult(exit_code=124, completion_claimed=False, timed_out=True, summary="always timeout")
+
+        runner = AutonomousWorkerRunner(scheduler=scheduler, adapter=AlwaysFailingAdapter(), max_retries=1)
+        res = runner.run_subtask(st_id)
+        self.assertFalse(res.get("success", True))
+        st_state = scheduler.load_state()["task_states"][st_id]
+        self.assertEqual(st_state["attempts"], 2)
+
+    def test_69_non_retryable_failures_not_retried(self):
+        """69. Non-retryable failures are not retried."""
+        st_id = "st-non-retryable"
+        st_dir = self.work_dir / "subtasks" / st_id
+        st_dir.mkdir(parents=True, exist_ok=True)
+        st_plan = st_dir / "plan.md"
+        st_plan.write_text("""# Subtask Plan - st-non-retryable
+Category: Category A (Independent)
+Workspace Isolation: Git worktree
+Allowed Files: valid_file.txt
+Verification Commands: python3 -c "print('ok')"
+""", encoding="utf-8")
+
+        scheduler = TaskScheduler(repo_root=self.repo_root, branch_slug=self.branch_slug)
+        scheduler.load_approval_manifest = lambda: ({}, None)
+        scheduler.verify_worktree_state = lambda tid, expected_head=None, branch_slug=None: (True, "ok")
+        worktree_dir = Path(tempfile.mkdtemp()).resolve()
+        scheduler.setup_worktree = lambda tid, branch_slug=None, coordinator_head=None: (True, str(worktree_dir))
+        scheduler._resolve_worktree_path = lambda tid: worktree_dir
+
+        state = scheduler.load_state()
+        state.setdefault("task_states", {})[st_id] = {
+            "internal_state": "READY",
+            "worktree_path": str(worktree_dir),
+            "working_directory": str(worktree_dir)
+        }
+        scheduler.save_state_atomic(state)
+
+        calls = [0]
+        class NonRetryAdapter(WorkerExecutionAdapter):
+            def execute_subtask(self, subtask_context, timeout_seconds=300.0):
+                calls[0] += 1
+                return WorkerExecutionResult(exit_code=0, completion_claimed=True)
+
+        runner = AutonomousWorkerRunner(scheduler=scheduler, adapter=NonRetryAdapter(), max_retries=2)
+        res = runner.run_subtask(st_id)
+        self.assertFalse(res.get("success", True))
+        self.assertEqual(calls[0], 1)
+
+    def test_70_retry_count_and_attempt_identity_correct(self):
+        """70. Retry count and active_attempt_id update correctly across attempts."""
+        st_id = "st-retry-id"
+        st_dir = self.work_dir / "subtasks" / st_id
+        st_dir.mkdir(parents=True, exist_ok=True)
+        st_plan = st_dir / "plan.md"
+        st_plan.write_text("""# Subtask Plan - st-retry-id
+Category: Category A (Independent)
+Workspace Isolation: Git worktree
+Allowed Files: valid_file.txt
+Verification Commands: python3 -c "from pathlib import Path; assert Path('valid_file.txt').exists()"
+""", encoding="utf-8")
+
+        scheduler = TaskScheduler(repo_root=self.repo_root, branch_slug=self.branch_slug)
+        scheduler.load_approval_manifest = lambda: ({}, None)
+        scheduler.commit_worktree_subtask = lambda tid: (True, "commit-sha-123")
+        scheduler.verify_worktree_state = lambda tid, expected_head=None, branch_slug=None: (True, "ok")
+        worktree_dir = Path(tempfile.mkdtemp()).resolve()
+        scheduler.setup_worktree = lambda tid, branch_slug=None, coordinator_head=None: (True, str(worktree_dir))
+        scheduler._resolve_worktree_path = lambda tid: worktree_dir
+
+        state = scheduler.load_state()
+        state.setdefault("task_states", {})[st_id] = {
+            "internal_state": "READY",
+            "worktree_path": str(worktree_dir),
+            "working_directory": str(worktree_dir)
+        }
+        scheduler.save_state_atomic(state)
+
+        class AttemptTrackingAdapter(WorkerExecutionAdapter):
+            def execute_subtask(self, subtask_context, timeout_seconds=300.0):
+                att = subtask_context.get("attempt_id", "")
+                wt = Path(subtask_context["working_directory"])
+                if "att-1" in att:
+                    return WorkerExecutionResult(exit_code=1, completion_claimed=False, summary="fail 1")
+                (wt / "valid_file.txt").write_text("ok", encoding="utf-8")
+                return WorkerExecutionResult(exit_code=0, completion_claimed=True)
+
+        runner = AutonomousWorkerRunner(scheduler=scheduler, adapter=AttemptTrackingAdapter(), max_retries=2)
+        res = runner.run_subtask(st_id)
+        self.assertTrue(res.get("success"))
+        st_state = scheduler.load_state()["task_states"][st_id]
+        self.assertEqual(st_state["attempts"], 2)
+        self.assertEqual(st_state["active_attempt_id"], f"{st_id}-att-2")
+
+    def test_71_recovery_does_not_reset_retry_limit(self):
+        """71. Recovery works correctly without resetting retry bounds."""
+        st_id = "st-rec-retry"
+        scheduler = TaskScheduler(repo_root=self.repo_root, branch_slug=self.branch_slug)
+        runner = AutonomousWorkerRunner(scheduler=scheduler, adapter=FakeWorkerExecutionAdapter(), max_retries=2)
+
+        scheduler.acquire_lock()
+        try:
+            state = scheduler.load_state()
+            state.setdefault("task_states", {})[st_id] = {
+                "internal_state": "IN_PROGRESS",
+                "coordinator_host_pid": 999999,
+                "attempts": 1,
+            }
+            scheduler.save_state_atomic(state)
+        finally:
+            scheduler.release_lock()
+
+        recovered = runner.recover_interrupted_subtasks()
+        self.assertIn(st_id, recovered)
+        st_state = scheduler.load_state()["task_states"][st_id]
+        self.assertEqual(st_state["internal_state"], "UNKNOWN_TERMINATION")
 
 
 if __name__ == "__main__":

@@ -43,6 +43,7 @@ from scripts.subprocess_utils import (
     needs_shell_execution,
     run_sanitized_subprocess_run,
     split_command_args,
+    terminate_and_verify_process_tree,
 )
 from scripts.validate_platform_state import compute_file_content_signature, get_porcelain_z_status
 
@@ -206,6 +207,8 @@ class WorkerExecutionResult:
         terminated_uncertain: bool = False,
         terminated_confirmed: bool = True,
         artifacts_modified: Optional[List[str]] = None,
+        worker_subprocess_pid: Optional[int] = None,
+        process_tree_reaped: bool = True,
     ):
         self.exit_code = exit_code
         self.completion_claimed = completion_claimed
@@ -215,6 +218,8 @@ class WorkerExecutionResult:
         self.terminated_uncertain = terminated_uncertain
         self.terminated_confirmed = terminated_confirmed
         self.artifacts_modified = artifacts_modified or []
+        self.worker_subprocess_pid = worker_subprocess_pid
+        self.process_tree_reaped = process_tree_reaped
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -226,6 +231,8 @@ class WorkerExecutionResult:
             "terminated_uncertain": self.terminated_uncertain,
             "terminated_confirmed": self.terminated_confirmed,
             "artifacts_modified": self.artifacts_modified,
+            "worker_subprocess_pid": self.worker_subprocess_pid,
+            "process_tree_reaped": self.process_tree_reaped,
         }
 
 
@@ -327,56 +334,60 @@ class SubprocessWorkerExecutionAdapter(WorkerExecutionAdapter):
 
         proc = None
         try:
-            proc = subprocess.Popen(
-                cmd,
-                cwd=working_dir,
-                env=safe_env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                shell=False,
-            )
+            popen_kwargs: Dict[str, Any] = {
+                "cwd": working_dir,
+                "env": safe_env,
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.PIPE,
+                "text": True,
+                "shell": False,
+            }
+            if os.name == "nt":
+                popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+            else:
+                popen_kwargs["start_new_session"] = True
+
+            proc = subprocess.Popen(cmd, **popen_kwargs)
             stdout, stderr = proc.communicate(timeout=timeout_seconds)
             exit_code = proc.returncode
             summary = stdout.strip() or "Worker process completed"
             err_msg = stderr.strip() if exit_code != 0 else None
+
+            reaped = terminate_and_verify_process_tree(proc)
+
             return WorkerExecutionResult(
                 exit_code=exit_code,
                 completion_claimed=(exit_code == 0),
                 summary=summary,
                 error_message=err_msg,
                 terminated_confirmed=True,
+                worker_subprocess_pid=proc.pid,
+                process_tree_reaped=reaped,
             )
         except subprocess.TimeoutExpired:
-            if proc:
-                try:
-                    proc.kill()
-                    proc.communicate()
-                    terminated_confirmed = True
-                    terminated_uncertain = False
-                except Exception:
-                    terminated_confirmed = False
-                    terminated_uncertain = True
-            else:
-                terminated_confirmed = True
-                terminated_uncertain = False
-
+            reaped = terminate_and_verify_process_tree(proc) if proc else True
             return WorkerExecutionResult(
                 exit_code=124,
                 completion_claimed=False,
                 summary="Worker process timed out",
                 error_message=f"Process exceeded timeout threshold ({timeout_seconds}s)",
                 timed_out=True,
-                terminated_uncertain=terminated_uncertain,
-                terminated_confirmed=terminated_confirmed,
+                terminated_uncertain=not reaped,
+                terminated_confirmed=reaped,
+                worker_subprocess_pid=proc.pid if proc else None,
+                process_tree_reaped=reaped,
             )
         except Exception as e:
+            reaped = terminate_and_verify_process_tree(proc) if proc else True
             return WorkerExecutionResult(
                 exit_code=1,
                 completion_claimed=False,
                 summary="Subprocess execution exception",
                 error_message=str(e),
-                terminated_confirmed=True,
+                terminated_confirmed=reaped,
+                terminated_uncertain=not reaped,
+                worker_subprocess_pid=proc.pid if proc else None,
+                process_tree_reaped=reaped,
             )
 
 
@@ -397,11 +408,13 @@ class AutonomousWorkerRunner:
         adapter: WorkerExecutionAdapter,
         worker_id: str = "worker-01",
         default_timeout_seconds: float = 300.0,
+        max_retries: int = 2,
     ):
         self.scheduler = scheduler
         self.adapter = adapter
         self.worker_id = worker_id
         self.default_timeout_seconds = default_timeout_seconds
+        self.max_retries = max_retries
 
     def _ingest_runner_event(
         self,
@@ -1115,22 +1128,22 @@ class AutonomousWorkerRunner:
         containment_status: str,
         process_tree_reaped: bool,
         provenance: str = "HOST_OBSERVED",
+        worker_subprocess_pid: Optional[int] = None,
     ) -> None:
-        self.scheduler.acquire_lock()
-        try:
-            state_term = self.scheduler.load_state()
-            t_info_term = state_term.setdefault("task_states", {}).setdefault(task_id, {})
-            t_info_term["worker_process_termination"] = {
-                "attempt_id": attempt_id,
-                "pid": os.getpid(),
-                "exit_code": exit_code,
-                "containment_status": containment_status,
-                "process_tree_reaped": process_tree_reaped,
-                "provenance": provenance,
-            }
-            self.scheduler.save_state_atomic(state_term)
-        finally:
-            self.scheduler.release_lock()
+        state_term = self.scheduler.load_state()
+        t_info_term = state_term.setdefault("task_states", {}).setdefault(task_id, {})
+        term_dict = {
+            "attempt_id": attempt_id,
+            "pid": worker_subprocess_pid or os.getpid(),
+            "exit_code": exit_code,
+            "containment_status": containment_status,
+            "process_tree_reaped": process_tree_reaped,
+            "provenance": provenance,
+        }
+        if worker_subprocess_pid is not None:
+            term_dict["worker_subprocess_pid"] = worker_subprocess_pid
+        t_info_term["worker_process_termination"] = term_dict
+        self.scheduler.save_state_atomic(state_term)
 
     def recover_interrupted_subtasks(self) -> List[str]:
         """
@@ -1206,9 +1219,75 @@ class AutonomousWorkerRunner:
         finally:
             self.scheduler.release_lock()
 
+    def _is_retryable_failure(self, res: Dict[str, Any]) -> bool:
+        if res.get("timed_out") is True or res.get("exit_code") == 124:
+            return True
+        err_str = str(res.get("error", "")).upper()
+        non_retryable_keywords = [
+            "IMPLEMENTATION_ABSENT",
+            "UNAUTHORIZED_FILE",
+            "LEAKAGE",
+            "PATH_ESCAPE",
+            "APPROVAL_MANIFEST",
+            "APPROVAL_REJECTED",
+            "PREFLIGHT_BASELINE_DIRTY",
+            "VERIFICATION_FAILED",
+            "VERIFICATION",
+            "CMD_INVALID",
+            "CMD_MISSING",
+        ]
+        for kw in non_retryable_keywords:
+            if kw in err_str:
+                return False
+        exit_code = res.get("exit_code")
+        if exit_code is not None and exit_code != 0:
+            return True
+        return False
+
     def run_subtask(self, task_id: str, timeout_seconds: Optional[float] = None) -> Dict[str, Any]:
         """
-        Executes an end-to-end worker execution workflow for task_id:
+        Executes worker execution workflow with bounded retries for transient failures.
+        """
+        max_attempts = self.max_retries + 1
+        attempt = 0
+        last_res = None
+
+        while attempt < max_attempts:
+            attempt += 1
+            if attempt > 1:
+                self.scheduler.acquire_lock()
+                try:
+                    state = self.scheduler.load_state()
+                    t_info = state.setdefault("task_states", {}).setdefault(task_id, {})
+                    t_info["active_attempt_id"] = f"{task_id}-att-{attempt}"
+                    t_info["internal_state"] = "READY"
+                    self.scheduler.save_state_atomic(state)
+                finally:
+                    self.scheduler.release_lock()
+
+            res = self._run_subtask_single_attempt(task_id, timeout_seconds=timeout_seconds, is_retry=(attempt > 1))
+
+            self.scheduler.acquire_lock()
+            try:
+                state = self.scheduler.load_state()
+                t_info = state.setdefault("task_states", {}).setdefault(task_id, {})
+                t_info["attempts"] = attempt
+                self.scheduler.save_state_atomic(state)
+            finally:
+                self.scheduler.release_lock()
+
+            if res.get("success", False):
+                return res
+
+            last_res = res
+            if not self._is_retryable_failure(res):
+                break
+
+        return last_res
+
+    def _run_subtask_single_attempt(self, task_id: str, timeout_seconds: Optional[float] = None, is_retry: bool = False) -> Dict[str, Any]:
+        """
+        Executes an end-to-end single worker execution attempt for task_id:
         1. Claims task if ready.
         2. Validates worktree state.
         3. Ingests WORKER_START event.
@@ -1357,13 +1436,14 @@ class AutonomousWorkerRunner:
                     },
                 },
             )
-            is_contained = bool(result.terminated_confirmed and not result.terminated_uncertain)
+            is_contained = bool(result.terminated_confirmed and not result.terminated_uncertain and result.process_tree_reaped)
             self._record_worker_process_termination(
                 task_id=task_id,
                 attempt_id=attempt_id,
                 exit_code=result.exit_code or 124,
                 containment_status="CONTAINED" if is_contained else "UNCERTAIN",
-                process_tree_reaped=is_contained,
+                process_tree_reaped=result.process_tree_reaped,
+                worker_subprocess_pid=result.worker_subprocess_pid,
             )
             return {
                 "success": False,
@@ -1399,7 +1479,8 @@ class AutonomousWorkerRunner:
                 attempt_id=attempt_id,
                 exit_code=result.exit_code or -1,
                 containment_status="UNCERTAIN",
-                process_tree_reaped=False,
+                process_tree_reaped=result.process_tree_reaped,
+                worker_subprocess_pid=result.worker_subprocess_pid,
             )
             return {
                 "success": False,
@@ -1429,13 +1510,14 @@ class AutonomousWorkerRunner:
                     },
                 },
             )
-            is_contained = bool(result.terminated_confirmed and not result.terminated_uncertain)
+            is_contained = bool(result.terminated_confirmed and not result.terminated_uncertain and result.process_tree_reaped)
             self._record_worker_process_termination(
                 task_id=task_id,
                 attempt_id=attempt_id,
                 exit_code=result.exit_code,
                 containment_status="CONTAINED" if is_contained else "UNCERTAIN",
-                process_tree_reaped=is_contained,
+                process_tree_reaped=result.process_tree_reaped,
+                worker_subprocess_pid=result.worker_subprocess_pid,
             )
             return {
                 "success": False,
@@ -1641,25 +1723,19 @@ class AutonomousWorkerRunner:
                 },
             )
 
-            # Record process termination evidence
-            self.scheduler.acquire_lock()
-            try:
-                state_term = self.scheduler.load_state()
-                t_info_term = state_term.setdefault("task_states", {}).setdefault(task_id, {})
-                t_info_term["worker_process_termination"] = {
-                    "attempt_id": attempt_id,
-                    "pid": os.getpid(),
-                    "exit_code": result.exit_code,
-                    "containment_status": "CONTAINED" if result.terminated_confirmed else "UNCERTAIN",
-                    "process_tree_reaped": True,
-                    "provenance": "HOST_OBSERVED"
-                }
-                self.scheduler.save_state_atomic(state_term)
-            finally:
-                self.scheduler.release_lock()
-
             # Invoke worker commit handoff
             commit_ok, commit_sha_or_err = self.scheduler.commit_worktree_subtask(task_id)
+
+            is_contained = bool(result.terminated_confirmed and not result.terminated_uncertain and result.process_tree_reaped)
+            self._record_worker_process_termination(
+                task_id=task_id,
+                attempt_id=attempt_id,
+                exit_code=result.exit_code,
+                containment_status="CONTAINED" if is_contained else "UNCERTAIN",
+                process_tree_reaped=result.process_tree_reaped,
+                worker_subprocess_pid=result.worker_subprocess_pid,
+            )
+
             state = self.scheduler.load_state()
             task_commit_sha = state.get("task_states", {}).get(task_id, {}).get("task_commit_sha")
 
@@ -1698,13 +1774,14 @@ class AutonomousWorkerRunner:
                     },
                 },
             )
-            is_contained = bool(result.terminated_confirmed and not result.terminated_uncertain)
+            is_contained = bool(result.terminated_confirmed and not result.terminated_uncertain and result.process_tree_reaped)
             self._record_worker_process_termination(
                 task_id=task_id,
                 attempt_id=attempt_id,
                 exit_code=ver_exit,
                 containment_status="CONTAINED" if is_contained else "UNCERTAIN",
-                process_tree_reaped=is_contained,
+                process_tree_reaped=result.process_tree_reaped,
+                worker_subprocess_pid=result.worker_subprocess_pid,
             )
             return {
                 "success": False,

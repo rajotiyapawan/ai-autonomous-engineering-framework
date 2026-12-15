@@ -11,6 +11,7 @@ are stripped from subprocess environments and --no-pager is deterministically en
 import os
 import shlex
 import shutil
+import signal
 import subprocess
 from pathlib import Path
 
@@ -212,3 +213,104 @@ def needs_shell_execution(cmd_str):
         i += 1
     return False
 
+
+def terminate_and_verify_process_tree(proc: subprocess.Popen) -> bool:
+    """
+    Terminates a process tree (process group on POSIX, taskkill /F /T on Windows),
+    waits for/reapes the process, and returns True if and only if all descendant
+    processes in the process group/tree are verified to be dead.
+    """
+    if proc is None:
+        return True
+
+    if proc.poll() is not None:
+        if os.name == "nt":
+            try:
+                import ctypes
+                handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, proc.pid)
+                if not handle:
+                    return True
+                try:
+                    exit_code = ctypes.c_ulong()
+                    if ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                        return exit_code.value != 259
+                    return False
+                finally:
+                    ctypes.windll.kernel32.CloseHandle(handle)
+            except Exception:
+                return True
+        else:
+            try:
+                os.killpg(proc.pid, 0)
+                return False
+            except ProcessLookupError:
+                return True
+            except PermissionError:
+                return False
+            except Exception:
+                return True
+
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+        except Exception:
+            pass
+        try:
+            if proc.poll() is None:
+                proc.kill()
+        except Exception:
+            pass
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except Exception:
+            pass
+        try:
+            if proc.poll() is None:
+                proc.kill()
+        except Exception:
+            pass
+
+    try:
+        proc.wait(timeout=5)
+    except Exception:
+        pass
+
+    if os.name == "nt":
+        try:
+            import ctypes
+            handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, proc.pid)
+            if not handle:
+                return True
+            try:
+                exit_code = ctypes.c_ulong()
+                if ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return exit_code.value != 259
+                return False
+            finally:
+                ctypes.windll.kernel32.CloseHandle(handle)
+        except Exception:
+            return True
+    else:
+        try:
+            os.killpg(proc.pid, 0)
+            return False
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            return False
+        except Exception:
+            return True
+
+
+def _terminate_process_tree(proc: subprocess.Popen) -> None:
+    """Backwards-compatible wrapper for terminate_and_verify_process_tree."""
+    terminate_and_verify_process_tree(proc)

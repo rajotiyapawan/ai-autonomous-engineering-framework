@@ -3739,6 +3739,14 @@ class TaskScheduler:
         dirty = False
         for tid, task_info in t_states.items():
             if task_info.get("integration_status") == "INTEGRATION_IN_PROGRESS":
+                merge_head = run_governed_git_cmd(
+                    ["git", "rev-parse", "--verify", "MERGE_HEAD"],
+                    cwd=self.repo_root,
+                    capture_output=True,
+                    text=True,
+                )
+                if merge_head.returncode == 0 and merge_head.stdout.strip():
+                    continue
                 has_integrated_event = any(
                     evt.get("event_type") == "COORDINATOR_INTEGRATED" and evt.get("task_id") == tid
                     for evt in state.get("event_log", [])
@@ -5594,15 +5602,119 @@ class TaskScheduler:
         slug = branch_slug or self.branch_slug
         branch_name = self._get_expected_branch_name(task_id, branch_slug=slug)
 
-        cmd = ["git", "merge", "--no-ff", branch_name, "-m", f"Integrate completed subtask {task_id}"]
+        cmd = ["git", "merge", "--no-ff", "--no-commit", branch_name]
         try:
             res = run_governed_git_cmd(cmd, cwd=self.repo_root, capture_output=True, text=True)
             if res.returncode != 0:
                 stderr_text = (res.stderr or res.stdout or "").strip()
+                merge_head = run_governed_git_cmd(
+                    ["git", "rev-parse", "--verify", "MERGE_HEAD"],
+                    cwd=self.repo_root,
+                    capture_output=True,
+                    text=True,
+                )
+                if merge_head.returncode == 0:
+                    run_governed_git_cmd(
+                        ["git", "merge", "--abort"],
+                        cwd=self.repo_root,
+                        capture_output=True,
+                        text=True,
+                    )
                 return False, f"NEEDS_REVIEW: Merge conflict or error integrating subtask '{task_id}'; worktree preserved on disk: {stderr_text}"
             return True, f"Subtask '{task_id}' integrated successfully"
         except Exception as e:
             return False, f"NEEDS_REVIEW: Exception during merge integration of subtask '{task_id}': {e}"
+
+    def abort_coordinator_integration(self, task_id, branch_slug=None):
+        """Aborts an in-progress no-commit merge without touching the worker branch/worktree."""
+        try:
+            res = run_governed_git_cmd(
+                ["git", "merge", "--abort"],
+                cwd=self.repo_root,
+                capture_output=True,
+                text=True,
+            )
+            if res.returncode != 0:
+                return False, f"ERR_INTEGRATION_ABORT_FAILED: {res.stderr.strip()}"
+            return True, f"Coordinator integration for '{task_id}' aborted"
+        except Exception as e:
+            return False, f"ERR_INTEGRATION_ABORT_FAILED: {e}"
+
+    def finalize_coordinator_integration(self, task_id, branch_slug=None):
+        """Commits an already verified no-commit merge and records the integrated HEAD."""
+        self.acquire_lock()
+        try:
+            state = self.load_state()
+            task_info = state.get("task_states", {}).get(task_id, {})
+            if task_info.get("integration_status") != "INTEGRATION_IN_PROGRESS":
+                return False, f"ERR_INTEGRATION_NOT_PENDING: '{task_id}' has no pending coordinator merge"
+
+            merge_head = run_governed_git_cmd(
+                ["git", "rev-parse", "--verify", "MERGE_HEAD"],
+                cwd=self.repo_root,
+                capture_output=True,
+                text=True,
+            )
+            if merge_head.returncode != 0:
+                return False, "ERR_INTEGRATION_MERGE_HEAD_MISSING: No pending merge to finalize"
+
+            pre_merge = task_info.get("coordinator_head_pre_merge")
+            if not pre_merge:
+                return False, "ERR_INTEGRATION_PRE_MERGE_HEAD_MISSING: Pending merge lacks original coordinator HEAD"
+
+            task_commit_sha = task_info.get("task_commit_sha")
+            ancestry = run_governed_git_cmd(
+                ["git", "merge-base", "--is-ancestor", task_commit_sha, "MERGE_HEAD"],
+                cwd=self.repo_root,
+                capture_output=True,
+                text=True,
+            )
+            if ancestry.returncode != 0:
+                aborted, abort_error = self.abort_coordinator_integration(task_id, branch_slug)
+                if not aborted:
+                    return False, f"ERR_INTEGRATION_ANCESTRY_FAILED: {abort_error}"
+                return False, "ERR_INTEGRATION_ANCESTRY_FAILED: Task commit is not part of pending merge"
+
+            commit_res = run_governed_git_cmd(
+                ["git", "commit", "-m", f"Integrate completed subtask {task_id}"],
+                cwd=self.repo_root,
+                capture_output=True,
+                text=True,
+            )
+            if commit_res.returncode != 0:
+                return False, f"ERR_INTEGRATION_FINALIZE_FAILED: {commit_res.stderr.strip()}"
+
+            post_merge = self.get_coordinator_head()
+            if post_merge == pre_merge:
+                return False, "ERR_INTEGRATION_NO_HEAD_ADVANCE: Final merge commit did not advance coordinator HEAD"
+
+            task_info["integration_status"] = "INTEGRATED"
+            task_info["internal_state"] = "INTEGRATED"
+            task_info["integration_completed_utc"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+            task_info["coordinator_head_post_merge"] = post_merge
+            task_info["cleanup_status"] = "CLEANUP_PENDING"
+
+            integ_event = {
+                "domain": "ENGINEERING_PLATFORM_V2",
+                "protocol_version": "v2.0.0",
+                "event_type": "COORDINATOR_INTEGRATED",
+                "run_id": state.get("run_id"),
+                "task_id": task_id,
+                "attempt_id": task_info.get("active_attempt_id"),
+                "payload": {
+                    "dispatch_id": task_info.get("dispatch_id"),
+                    "integration_completed_utc": task_info["integration_completed_utc"],
+                    "target_branch": branch_slug or self.branch_slug,
+                    "task_commit_sha": task_commit_sha,
+                    "coordinator_head_pre_merge": pre_merge,
+                    "coordinator_head_post_merge": post_merge,
+                },
+            }
+            self._append_event_to_ledger_sync(state, integ_event)
+            self.save_state_atomic(state)
+            return True, f"Subtask '{task_id}' integrated successfully"
+        finally:
+            self.release_lock()
 
     def remove_worktree(self, task_id, branch_slug=None):
         """
@@ -5904,6 +6016,8 @@ class TaskScheduler:
             task_info = state.get("task_states", {}).get(task_id, {})
 
             # Idempotent Check: Already integrated
+            if task_info.get("integration_status") == "INTEGRATION_IN_PROGRESS":
+                return True, f"Subtask '{task_id}' has a pending coordinator merge"
             if task_info.get("integration_status") == "INTEGRATED" or (task_info.get("internal_state") == "SUCCEEDED" and task_info.get("integration_completed_utc")):
                 can_clean, clean_reason = self.can_cleanup_worktree(task_id, state)
                 if can_clean:
@@ -6467,115 +6581,39 @@ class TaskScheduler:
                 self.save_state_atomic(state)
                 return False, merge_msg
 
-            # Capture coordinator HEAD after merge
-            try:
-                coord_head_after = self.get_coordinator_head()
-            except Exception as e:
-                task_info["integration_status"] = "NEEDS_REVIEW"
-                err_msg = f"ERR_INTEGRATION_HEAD_RESOLUTION_FAILED: Failed to resolve post-merge coordinator HEAD: {e}"
-                task_info["integration_error_summary"] = err_msg
-                self._transition_task_state(state, "NEEDS_REVIEW", task_id)
-                failed_event = {
-                    "domain": "ENGINEERING_PLATFORM_V2",
-                    "protocol_version": "v2.0.0",
-                    "event_type": "INTEGRATION_FAILED",
-                    "run_id": state.get("run_id"),
-                    "task_id": task_id,
-                    "attempt_id": task_info.get("active_attempt_id"),
-                    "payload": {
-                        "dispatch_id": task_info.get("dispatch_id"),
-                        "error_summary": err_msg,
-                        "target_branch": slug
-                    }
-                }
-                self._append_event_to_ledger_sync(state, failed_event)
-                self.save_state_atomic(state)
-                return False, err_msg
-
-            # Verify HEAD advancement vs already-up-to-date no-op
-            if coord_head_before == coord_head_after:
-                res_prior = run_governed_git_cmd(
+            merge_head = run_governed_git_cmd(
+                ["git", "rev-parse", "--verify", "MERGE_HEAD"],
+                cwd=self.repo_root,
+                capture_output=True,
+                text=True,
+            )
+            if merge_head.returncode != 0:
+                ancestry = run_governed_git_cmd(
                     ["git", "merge-base", "--is-ancestor", task_commit_sha, coord_head_before],
                     cwd=self.repo_root,
                     capture_output=True,
-                    text=True
+                    text=True,
                 )
-                if res_prior.returncode != 0:
-                    task_info["integration_status"] = "NEEDS_REVIEW"
-                    err_msg = f"ERR_INTEGRATION_NOOP_UNMERGED: Coordinator HEAD did not advance ('{coord_head_before}') and task commit '{task_commit_sha}' was not already merged"
-                    task_info["integration_error_summary"] = err_msg
-                    self._transition_task_state(state, "NEEDS_REVIEW", task_id)
-                    failed_event = {
-                        "domain": "ENGINEERING_PLATFORM_V2",
-                        "protocol_version": "v2.0.0",
-                        "event_type": "INTEGRATION_FAILED",
-                        "run_id": state.get("run_id"),
-                        "task_id": task_id,
-                        "attempt_id": task_info.get("active_attempt_id"),
-                        "payload": {
-                            "dispatch_id": task_info.get("dispatch_id"),
-                            "error_summary": err_msg,
-                            "target_branch": slug
-                        }
-                    }
-                    self._append_event_to_ledger_sync(state, failed_event)
+                if ancestry.returncode == 0:
+                    task_info["integration_status"] = "INTEGRATED"
+                    task_info["internal_state"] = "INTEGRATED"
+                    task_info["integration_completed_utc"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                    task_info["coordinator_head_pre_merge"] = coord_head_before
+                    task_info["coordinator_head_post_merge"] = coord_head_before
+                    task_info["cleanup_status"] = "CLEANUP_PENDING"
                     self.save_state_atomic(state)
-                    return False, err_msg
+                    return True, f"Subtask '{task_id}' was already integrated"
 
-            # Post-merge ancestry verification: task_commit_sha MUST be an ancestor of coord_head_after
-            res_ancestor = run_governed_git_cmd(
-                ["git", "merge-base", "--is-ancestor", task_commit_sha, coord_head_after],
-                cwd=self.repo_root,
-                capture_output=True,
-                text=True
-            )
-            if res_ancestor.returncode != 0:
                 task_info["integration_status"] = "NEEDS_REVIEW"
-                err_msg = f"ERR_INTEGRATION_ANCESTRY_FAILED: Task commit '{task_commit_sha}' is not an ancestor of post-merge coordinator HEAD '{coord_head_after}'"
+                err_msg = f"ERR_INTEGRATION_NOOP_UNMERGED: Coordinator HEAD did not advance ('{coord_head_before}') and task commit '{task_commit_sha}' was not already merged"
                 task_info["integration_error_summary"] = err_msg
                 self._transition_task_state(state, "NEEDS_REVIEW", task_id)
-                failed_event = {
-                    "domain": "ENGINEERING_PLATFORM_V2",
-                    "protocol_version": "v2.0.0",
-                    "event_type": "INTEGRATION_FAILED",
-                    "run_id": state.get("run_id"),
-                    "task_id": task_id,
-                    "attempt_id": task_info.get("active_attempt_id"),
-                    "payload": {
-                        "dispatch_id": task_info.get("dispatch_id"),
-                        "error_summary": err_msg,
-                        "target_branch": slug
-                    }
-                }
-                self._append_event_to_ledger_sync(state, failed_event)
                 self.save_state_atomic(state)
                 return False, err_msg
 
-            # Integration Succeeded!
-            task_info["integration_status"] = "INTEGRATED"
-            task_info["integration_completed_utc"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+            task_info["integration_status"] = "INTEGRATION_IN_PROGRESS"
+            task_info["internal_state"] = "INTEGRATION_IN_PROGRESS"
             task_info["coordinator_head_pre_merge"] = coord_head_before
-            task_info["coordinator_head_post_merge"] = coord_head_after
-
-            integ_event = {
-                "domain": "ENGINEERING_PLATFORM_V2",
-                "protocol_version": "v2.0.0",
-                "event_type": "COORDINATOR_INTEGRATED",
-                "run_id": state.get("run_id"),
-                "task_id": task_id,
-                "attempt_id": task_info.get("active_attempt_id"),
-                "payload": {
-                    "dispatch_id": task_info.get("dispatch_id"),
-                    "integration_completed_utc": task_info["integration_completed_utc"],
-                    "target_branch": slug,
-                    "task_commit_sha": task_commit_sha,
-                    "coordinator_head_pre_merge": coord_head_before,
-                    "coordinator_head_post_merge": coord_head_after
-                }
-            }
-            self._append_event_to_ledger_sync(state, integ_event)
-
-            task_info["cleanup_status"] = "CLEANUP_PENDING"
             self.save_state_atomic(state)
             return True, merge_msg
         finally:
@@ -6968,9 +7006,20 @@ class TaskScheduler:
                 tid for tid, info in t_states.items()
                 if info.get("internal_state") in ["DISPATCHED", "IN_PROGRESS", "COMPLETED_PENDING_VERIFICATION"]
             ]
+            pending_integration = any(
+                info.get("integration_status") == "INTEGRATION_IN_PROGRESS"
+                for info in t_states.values()
+            )
+            if pending_integration:
+                state["ready_queue"] = []
+                for info in t_states.values():
+                    if info.get("internal_state") == "READY":
+                        info["internal_state"] = "PENDING"
 
             coord_head = None
             for tid, prereqs in graph.items():
+                if pending_integration:
+                    continue
                 curr = t_states[tid].get("internal_state")
                 if curr == "PENDING":
                     prereqs_ok = True
@@ -7040,6 +7089,8 @@ class TaskScheduler:
             active_and_queued_ids = list(active_ids)
 
             for tid, info in sorted(t_states.items(), key=lambda x: str(x[0])):
+                if pending_integration:
+                    continue
                 if info.get("internal_state") == "READY":
                     prereqs = graph.get(tid, [])
                     meta = subtask_metas.get(tid, {})

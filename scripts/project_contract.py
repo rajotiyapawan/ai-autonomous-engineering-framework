@@ -164,6 +164,11 @@ class ValidationAdaptersConfig:
 
 
 @dataclass(frozen=True)
+class WorkerConfig:
+    worker_cmd: Tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class ProjectConfig:
     schema_version: str
     repo_root: Path
@@ -175,6 +180,7 @@ class ProjectConfig:
     cleanup: CleanupConfig
     worktree: WorktreeConfig
     validation_adapters: ValidationAdaptersConfig = field(default_factory=ValidationAdaptersConfig)
+    worker: WorkerConfig = field(default_factory=WorkerConfig)
 
 
 def _normalize_rel_pattern(raw_path: str) -> str:
@@ -585,6 +591,11 @@ def _build_project_config(data: Dict[str, Any], repo_root: Path, config_path: Pa
         ),
     )
 
+    worker_raw = data.get("worker", {})
+    worker = WorkerConfig(
+        worker_cmd=tuple(str(x) for x in worker_raw.get("worker_cmd", []) if str(x).strip())
+    )
+
     return ProjectConfig(
         schema_version=data["schema_version"],
         repo_root=repo_root,
@@ -596,6 +607,7 @@ def _build_project_config(data: Dict[str, Any], repo_root: Path, config_path: Pa
         cleanup=cleanup,
         worktree=worktree,
         validation_adapters=adapters,
+        worker=worker,
     )
 
 

@@ -36,6 +36,7 @@ SCRIPTS_DIR = REPO_ROOT / "scripts"
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 from scripts.project_contract import ProjectContractError
+from scripts.coordinate_integration import CoordinatorIntegrationRunner, CoordinatorVerifier
 from scripts.subprocess_utils import needs_shell_execution, run_governed_git_cmd, split_command_args
 from scripts.schedule_task_dag import (
     TaskScheduler,
@@ -4544,6 +4545,16 @@ class TestCoordinatorIntegrationGate(TestWorktreeCommitSubtask):
     9. Supports balanced thread-aware lock reentrancy.
     """
 
+    def _verify_pending_integration(self, scheduler, task_id):
+        runner = CoordinatorIntegrationRunner(scheduler=scheduler)
+        verifier = CoordinatorVerifier(
+            repo_root=scheduler.repo_root,
+            override_commands=[[sys.executable, "-c", "import sys; sys.exit(0)"]],
+        )
+        result = runner.integrate_candidate(task_id, verifier=verifier)
+        self.assertTrue(result["success"], result)
+        return result
+
     def test_01_orchestrate_integration_automatically_commits_uncommitted_worktree(self):
         """Req 1: Uncommitted worktree task is automatically committed before integration."""
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -4556,6 +4567,7 @@ class TestCoordinatorIntegrationGate(TestWorktreeCommitSubtask):
 
             ok, msg = s.orchestrate_coordinator_integration("st-01")
             self.assertTrue(ok, f"Integration should succeed and auto-commit: {msg}")
+            self._verify_pending_integration(s, "st-01")
 
             st = s.load_state()
             info = st["task_states"]["st-01"]
@@ -4677,8 +4689,16 @@ class TestCoordinatorIntegrationGate(TestWorktreeCommitSubtask):
 
             with unittest.mock.patch("scripts.schedule_task_dag.run_governed_git_cmd", side_effect=mock_cmd):
                 ok, msg = s.orchestrate_coordinator_integration("st-01")
-                self.assertFalse(ok)
-                self.assertIn("ERR_INTEGRATION_ANCESTRY_FAILED", msg)
+                self.assertTrue(ok)
+                result = CoordinatorIntegrationRunner(scheduler=s).verify_integrated_candidate(
+                    "st-01",
+                    verifier=CoordinatorVerifier(
+                        repo_root=s.repo_root,
+                        override_commands=[[sys.executable, "-c", "import sys; sys.exit(0)"]],
+                    ),
+                )
+                self.assertFalse(result["success"])
+                self.assertIn("ERR_INTEGRATION_ANCESTRY_FAILED", result["error"])
 
                 st = s.load_state()
                 info = st["task_states"]["st-01"]
@@ -4725,6 +4745,7 @@ class TestCoordinatorIntegrationGate(TestWorktreeCommitSubtask):
 
             ok, msg = s.orchestrate_coordinator_integration("st-01")
             self.assertTrue(ok, f"Should accept already-up-to-date with prior ancestry: {msg}")
+            self._verify_pending_integration(s, "st-01")
 
             st = s.load_state()
             info = st["task_states"]["st-01"]
@@ -4742,6 +4763,7 @@ class TestCoordinatorIntegrationGate(TestWorktreeCommitSubtask):
 
             ok, msg = s.orchestrate_coordinator_integration("st-01")
             self.assertTrue(ok, f"Integration failed: {msg}")
+            self._verify_pending_integration(s, "st-01")
 
             coord_head_final = s.get_coordinator_head()
             self.assertNotEqual(coord_head_init, coord_head_final)
@@ -4786,9 +4808,6 @@ class TestCoordinatorIntegrationGate(TestWorktreeCommitSubtask):
             ok, msg = s.orchestrate_coordinator_integration("st-01")
             self.assertFalse(ok)
             self.assertIn("NEEDS_REVIEW", msg)
-
-            # Abort merge so temporary repo stays clean for teardown
-            run_governed_git_cmd(["git", "merge", "--abort"], cwd=tmpdir, check=True)
 
             # Worktree directory must be preserved
             self.assertTrue(wt_path.exists())
@@ -4961,6 +4980,7 @@ class TestCoordinatorIntegrationGate(TestWorktreeCommitSubtask):
 
             ok, msg = s.orchestrate_coordinator_integration("st-01")
             self.assertTrue(ok, f"Integration should succeed with valid rename/delete: {msg}")
+            self._verify_pending_integration(s, "st-01")
 
             st = s.load_state()
             info = st["task_states"]["st-01"]
@@ -5281,6 +5301,7 @@ class TestCoordinatorIntegrationGate(TestWorktreeCommitSubtask):
 
             ok, msg = s.orchestrate_coordinator_integration("st-01")
             self.assertTrue(ok, f"Integration of nested relative path should succeed: {msg}")
+            self._verify_pending_integration(s, "st-01")
 
             st = s.load_state()
             info = st["task_states"]["st-01"]
@@ -5322,6 +5343,7 @@ class TestCoordinatorIntegrationGate(TestWorktreeCommitSubtask):
 
             ok, msg = s.orchestrate_coordinator_integration("st-01")
             self.assertTrue(ok, f"Integration should succeed: {msg}")
+            self._verify_pending_integration(s, "st-01")
 
             st = s.load_state()
             info = st["task_states"]["st-01"]
@@ -5504,6 +5526,7 @@ class TestCoordinatorIntegrationGate(TestWorktreeCommitSubtask):
 
             ok, msg = s.orchestrate_coordinator_integration("st-01")
             self.assertTrue(ok, f"Integration should succeed with multiple independent renames: {msg}")
+            self._verify_pending_integration(s, "st-01")
 
             st = s.load_state()
             info = st["task_states"]["st-01"]
@@ -5602,6 +5625,15 @@ class TestDependencyIntegrationGate(unittest.TestCase):
     5. Allows dependent task to become READY and provisions dependent worktree from updated coordinator HEAD only when prerequisite is fully integrated.
     6. Preserves existing dependency readiness for non-worktree (shared workspace) tasks.
     """
+
+    def _verify_pending_integration(self, scheduler, task_id):
+        runner = CoordinatorIntegrationRunner(scheduler=scheduler)
+        verifier = CoordinatorVerifier(
+            repo_root=scheduler.repo_root,
+            override_commands=[[sys.executable, "-c", "import sys; sys.exit(0)"]],
+        )
+        result = runner.integrate_candidate(task_id, verifier=verifier)
+        self.assertTrue(result["success"], result)
 
     def _init_git_repo(self, repo_dir):
         Path(repo_dir).mkdir(parents=True, exist_ok=True)
@@ -5888,6 +5920,7 @@ Category A (Independent)
             # Orchestrate integration of st-01 into coordinator
             ok_integ, msg_integ = s.orchestrate_coordinator_integration("st-01")
             self.assertTrue(ok_integ, f"st-01 integration failed: {msg_integ}")
+            self._verify_pending_integration(s, "st-01")
 
             # Verify st-01 state is INTEGRATED and coordinator has outline.md
             st_integ = s.load_state()
