@@ -695,6 +695,14 @@ class WorkspaceCleaner:
                     result_dict["branch_retirement_message"] = b_msg
                 return result_dict
 
+            if t_info.get("internal_state") == "SUCCEEDED" and t_info.get("integration_status") != "INTEGRATED":
+                return {
+                    "success": True,
+                    "skipped_pending_integration": True,
+                    "task_id": task_id,
+                    "cleanup_status": t_info.get("cleanup_status") or "NOT_REQUIRED",
+                }
+
             can_clean, reason = self.evaluator.can_cleanup_worktree(
                 task_id, state=state, require_operator_auth=effective_require_auth
             )

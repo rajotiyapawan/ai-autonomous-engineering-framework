@@ -1085,6 +1085,76 @@ Subtask goal for {task_id}
         ref3 = subprocess.run(["git", "show-ref", "--verify", f"refs/heads/{br3}"], cwd=self.repo_root, capture_output=True)
         self.assertEqual(ref3.returncode, 0, "Non-integrated branch MUST NOT be retired!")
 
+    def test_35_pre_integration_succeeded_task_defers_cleanup_and_preserves_worktree(self):
+        """35. Tasks in SUCCEEDED state with pending integration skip cleanup and preserve worktree."""
+        ok_wt, wt_path = self.scheduler.setup_worktree("st-01")
+        self.assertTrue(ok_wt)
+        wt_dir = Path(wt_path)
+
+        (wt_dir / "__pycache__").mkdir(parents=True, exist_ok=True)
+        (wt_dir / "__pycache__" / "test.pyc").write_bytes(b"compiled")
+
+        state = self.scheduler.load_state()
+        t_info = state.setdefault("task_states", {}).setdefault("st-01", {})
+        t_info["internal_state"] = "SUCCEEDED"
+        t_info["integration_status"] = "NOT_STARTED"
+        t_info["worktree_path"] = wt_path
+        t_info["worker_process_termination"] = {
+            "containment_status": "CONTAINED",
+            "process_tree_reaped": True,
+            "exit_code": 0,
+        }
+        self.scheduler.save_state_atomic(state)
+
+        cleaner = WorkspaceCleaner(scheduler=self.scheduler)
+        res = cleaner.cleanup_or_quarantine_terminal_worktree("st-01", require_operator_auth=False)
+
+        self.assertTrue(res["success"])
+        self.assertTrue(res.get("skipped_pending_integration"))
+        self.assertTrue(wt_dir.exists())
+
+    def test_36_integration_failure_quarantines_and_preserves_worktree(self):
+        """36. Tasks with failed integration transition to CLEANUP_NEEDS_REVIEW and preserve worktree."""
+        ok_wt, wt_path = self.scheduler.setup_worktree("st-01")
+        self.assertTrue(ok_wt)
+        wt_dir = Path(wt_path)
+
+        state = self.scheduler.load_state()
+        t_info = state.setdefault("task_states", {}).setdefault("st-01", {})
+        t_info["internal_state"] = "NEEDS_REVIEW"
+        t_info["integration_status"] = "NEEDS_REVIEW"
+        t_info["worktree_path"] = wt_path
+        t_info["worker_process_termination"] = {
+            "containment_status": "CONTAINED",
+            "process_tree_reaped": True,
+            "exit_code": 1,
+        }
+        self.scheduler.save_state_atomic(state)
+
+        cleaner = WorkspaceCleaner(scheduler=self.scheduler)
+        res = cleaner.cleanup_or_quarantine_terminal_worktree("st-01", require_operator_auth=False)
+
+        self.assertFalse(res["success"])
+        self.assertTrue(res.get("quarantined"))
+        self.assertEqual(res["cleanup_status"], "CLEANUP_NEEDS_REVIEW")
+        self.assertTrue(wt_dir.exists())
+
+    def test_37_repeated_cleanup_is_idempotent(self):
+        """37. Repeated cleanup requests on CLEANUP_COMPLETED tasks return idempotent success."""
+        state = self.scheduler.load_state()
+        state.setdefault("task_states", {}).setdefault("st-01", {})["cleanup_status"] = "CLEANUP_COMPLETED"
+        state["task_states"]["st-01"]["internal_state"] = "VERIFIED_INTEGRATED"
+        self.scheduler.save_state_atomic(state)
+
+        cleaner = WorkspaceCleaner(scheduler=self.scheduler)
+        res1 = cleaner.cleanup_or_quarantine_terminal_worktree("st-01", require_operator_auth=False)
+        res2 = cleaner.cleanup_or_quarantine_terminal_worktree("st-01", require_operator_auth=False)
+
+        self.assertTrue(res1["success"])
+        self.assertTrue(res1.get("already_cleaned"))
+        self.assertTrue(res2["success"])
+        self.assertTrue(res2.get("already_cleaned"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -124,6 +124,15 @@ class AutonomousOrchestrationEngine:
             if internal_st not in terminal_or_review_states:
                 continue
 
+            if internal_st == "SUCCEEDED" and t_info.get("integration_status") != "INTEGRATED":
+                summary["results"][tid] = {
+                    "success": True,
+                    "skipped_pending_integration": True,
+                    "task_id": tid,
+                    "cleanup_status": t_info.get("cleanup_status") or "NOT_REQUIRED",
+                }
+                continue
+
             c_status = t_info.get("cleanup_status")
             b_status = t_info.get("branch_retirement_status")
             needs_branch_retirement_only = (
