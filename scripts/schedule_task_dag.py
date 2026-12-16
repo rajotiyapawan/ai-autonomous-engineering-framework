@@ -1613,7 +1613,9 @@ def _validate_windows_approval_key_acl(fd, key_path):
     try:
         h_token = wintypes.HANDLE()
         if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), TOKEN_QUERY, ctypes.byref(h_token)):
-            raise ValueError(f"ERR_APPROVAL_KEY_INSECURE: Cannot open process token for '{key_path}'")
+            err_code = ctypes.get_last_error()
+            err_msg = ctypes.FormatError(err_code)
+            raise ValueError(f"ERR_APPROVAL_KEY_INSECURE: Cannot open process token for '{key_path}' (Win32 Error {err_code}: {err_msg})")
 
         try:
             cb = wintypes.DWORD(0)

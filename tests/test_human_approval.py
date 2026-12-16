@@ -1312,13 +1312,83 @@ Shared
 
             h_proc = kernel32.GetCurrentProcess()
             self.assertIsNotNone(h_proc)
-            h_token = wintypes.HANDLE()
-            success = advapi32.OpenProcessToken(h_proc, 0x0008, ctypes.byref(h_token))
-            if success:
-                kernel32.CloseHandle(h_token)
-            else:
-                err = ctypes.get_last_error()
-                self.assertIn(err, (0, 5, 87))
+    def test_55_windows_open_process_token_diagnostic_error_reporting(self):
+        """Proves that OpenProcessToken failure captures and reports Win32 error code and FormatError message."""
+        if os.name == "nt":
+            import ctypes
+            from unittest.mock import patch
+            with tempfile.TemporaryDirectory() as tmpdir:
+                s = self._setup_workspace(tmpdir, user_secret=None)
+                key_path = _approval_key_path(s.repo_root)
+                key_path.write_bytes(secrets.token_bytes(32))
+                with open(key_path, "rb") as f:
+                    fd = f.fileno()
+
+                    class FakeFunc:
+                        def __init__(self, ret=0):
+                            self.ret = ret
+                            self.argtypes = None
+                            self.restype = None
+                        def __call__(self, *args, **kwargs):
+                            return self.ret
+
+                    class GetSecurityInfoFakeFunc(FakeFunc):
+                        def __call__(self, *args, **kwargs):
+                            if len(args) >= 4 and args[3] is not None:
+                                args[3]._obj.value = 1000
+                            if len(args) >= 6 and args[5] is not None:
+                                args[5]._obj.value = 2000
+                            if len(args) >= 8 and args[7] is not None:
+                                args[7]._obj.value = 3000
+                            return self.ret
+
+                    call_order = []
+
+                    class OpenProcessTokenFakeFunc(FakeFunc):
+                        def __call__(self, *args, **kwargs):
+                            call_order.append("open_process_token")
+                            return self.ret
+
+                    class ExplicitMockDLL:
+                        def __init__(self, funcs):
+                            for k, v in funcs.items():
+                                setattr(self, k, v)
+
+                    mock_kernel32 = ExplicitMockDLL({
+                        "_get_osfhandle": lambda d: 123,
+                        "GetCurrentProcess": FakeFunc(0),
+                        "LocalFree": FakeFunc(0),
+                        "CloseHandle": FakeFunc(True),
+                    })
+
+                    mock_advapi32 = ExplicitMockDLL({
+                        "GetSecurityInfo": GetSecurityInfoFakeFunc(0),
+                        "OpenProcessToken": OpenProcessTokenFakeFunc(0), # returns 0 (FALSE)
+                    })
+
+                    def mock_get_last_error():
+                        call_order.append("get_last_error")
+                        return 5
+
+                    def mock_format_error(code):
+                        call_order.append("format_error")
+                        return f"Access is denied. (code {code})"
+
+                    def mock_windll(name, **kwargs):
+                        if "kernel" in name.lower():
+                            return mock_kernel32
+                        return mock_advapi32
+
+                    with patch("ctypes.WinDLL", side_effect=mock_windll), \
+                         patch("ctypes.get_last_error", side_effect=mock_get_last_error), \
+                         patch("ctypes.FormatError", side_effect=mock_format_error):
+                        with self.assertRaises(ValueError) as err_ctx:
+                            _validate_windows_approval_key_acl(fd, key_path)
+
+                        ex_msg = str(err_ctx.exception)
+                        self.assertIn("Win32 Error 5", ex_msg)
+                        self.assertIn("Access is denied.", ex_msg)
+                        self.assertEqual(call_order, ["open_process_token", "get_last_error", "format_error"])
         else:
             self.assertTrue(True)
 
