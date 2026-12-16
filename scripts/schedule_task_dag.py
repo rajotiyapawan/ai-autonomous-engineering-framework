@@ -1590,6 +1590,8 @@ def _validate_windows_approval_key_acl(fd, key_path):
     kernel32.GetCurrentProcess.restype = wintypes.HANDLE
     advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.PHANDLE]
     advapi32.OpenProcessToken.restype = wintypes.BOOL
+    advapi32.EqualSid.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    advapi32.EqualSid.restype = wintypes.BOOL
 
     h_file = msvcrt.get_osfhandle(fd) if hasattr(msvcrt, "get_osfhandle") else kernel32._get_osfhandle(fd)
 

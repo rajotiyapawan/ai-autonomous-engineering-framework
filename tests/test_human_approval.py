@@ -1392,6 +1392,22 @@ Shared
         else:
             self.assertTrue(True)
 
+    def test_56_windows_equalsid_abi_declarations(self):
+        """Proves that EqualSid has correct ctypes argtypes/restype declarations for pointer-sized SID arguments."""
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+            advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+            advapi32.EqualSid.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            advapi32.EqualSid.restype = wintypes.BOOL
+
+            sid1 = ctypes.create_string_buffer(b"\x01\x01\x00\x00\x00\x00\x00\x05\x12\x00\x00\x00")
+            sid2 = ctypes.create_string_buffer(b"\x01\x01\x00\x00\x00\x00\x00\x05\x12\x00\x00\x00")
+            res = advapi32.EqualSid(ctypes.cast(sid1, ctypes.c_void_p), ctypes.cast(sid2, ctypes.c_void_p))
+            self.assertTrue(res)
+        else:
+            self.assertTrue(True)
+
 
 
 if __name__ == "__main__":

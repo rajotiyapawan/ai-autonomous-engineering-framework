@@ -2492,7 +2492,7 @@ Git worktree
         self.assertIn("ERR_WORKTREE_SYMLINK_ESCAPE", str(ctx.exception))
 
     def test_63_timeout_kills_worker_and_child(self):
-        """63. Timeout kills worker process and any spawned child process tree, verifying process tree reaped."""
+        """63. Timeout kills worker process and any spawned child/grandchild process tree, verifying process tree reaped."""
         st_id = "st-timeout-child"
         st_dir = self.work_dir / "subtasks" / st_id
         st_dir.mkdir(parents=True, exist_ok=True)
@@ -2507,12 +2507,13 @@ Verification Commands: python3 worker.py
         worktree_dir.mkdir(parents=True, exist_ok=True)
 
         child_pid_file = worktree_dir / "child.pid"
+        grandchild_pid_file = worktree_dir / "grandchild.pid"
         worker_py = worktree_dir / "worker.py"
         worker_py.write_text(f"""
 import sys, time, subprocess, os
 from pathlib import Path
 
-child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+child = subprocess.Popen([sys.executable, "-c", "import sys, time, subprocess; g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); Path({str(grandchild_pid_file)!r}).write_text(str(g.pid), encoding='utf-8'); time.sleep(60)"])
 Path({str(child_pid_file)!r}).write_text(str(child.pid), encoding="utf-8")
 time.sleep(60)
 """, encoding="utf-8")
@@ -2543,6 +2544,22 @@ time.sleep(60)
             except Exception:
                 alive = False
             self.assertFalse(alive, f"Child PID {c_pid} survived timeout termination")
+
+        if grandchild_pid_file.exists():
+            g_pid = int(grandchild_pid_file.read_text(encoding="utf-8").strip())
+            try:
+                os.kill(g_pid, 0)
+                g_alive = True
+            except ProcessLookupError:
+                g_alive = False
+            except Exception:
+                g_alive = False
+            self.assertFalse(g_alive, f"Grandchild PID {g_pid} survived timeout termination")
+
+    def test_63b_has_live_processes_in_group_helpers(self):
+        """Tests _has_live_processes_in_group behavior with invalid or non-existent group IDs."""
+        from scripts.subprocess_utils import _has_live_processes_in_group
+        self.assertFalse(_has_live_processes_in_group(999999))
 
     def test_64_normal_worker_exit_leaves_no_background_child(self):
         """64. Normal worker exit leaves no background child and verifies process_tree_reaped=True."""

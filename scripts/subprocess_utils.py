@@ -240,15 +240,7 @@ def terminate_and_verify_process_tree(proc: subprocess.Popen) -> bool:
             except Exception:
                 return True
         else:
-            try:
-                os.killpg(proc.pid, 0)
-                return False
-            except ProcessLookupError:
-                return True
-            except PermissionError:
-                return False
-            except Exception:
-                return True
+            return not _has_live_processes_in_group(proc.pid)
 
     if os.name == "nt":
         try:
@@ -300,15 +292,37 @@ def terminate_and_verify_process_tree(proc: subprocess.Popen) -> bool:
         except Exception:
             return True
     else:
-        try:
-            os.killpg(proc.pid, 0)
-            return False
-        except ProcessLookupError:
-            return True
-        except PermissionError:
-            return False
-        except Exception:
-            return True
+        return not _has_live_processes_in_group(proc.pid)
+
+
+def _has_live_processes_in_group(pgid: int) -> bool:
+    """Return True if the process group contains any non-zombie process.
+    Fail closed if process enumeration or parsing fails.
+    """
+    try:
+        result = subprocess.run(
+            ["ps", "-axo", "pid=,pgid=,stat="],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        for line in result.stdout.splitlines():
+            fields = line.split()
+            if len(fields) != 3:
+                return True
+            try:
+                process_pgid = int(fields[1])
+            except ValueError:
+                return True
+            if process_pgid != pgid:
+                continue
+            process_state = fields[2]
+            # A zombie cannot execute or retain live descendants.
+            if "Z" not in process_state:
+                return True
+        return False
+    except (OSError, subprocess.SubprocessError):
+        return True
 
 
 def _terminate_process_tree(proc: subprocess.Popen) -> None:
