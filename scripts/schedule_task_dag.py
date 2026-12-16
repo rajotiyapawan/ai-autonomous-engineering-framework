@@ -1574,6 +1574,110 @@ def _is_symlink_or_reparse_point(path):
     return False
 
 
+def _validate_windows_approval_key_acl(fd, key_path):
+    import ctypes
+    from ctypes import wintypes
+
+    SE_FILE_OBJECT = 1
+    DACL_SECURITY_INFORMATION = 0x00000004
+    OWNER_SECURITY_INFORMATION = 0x00000001
+    TokenUser = 1
+    TOKEN_QUERY = 0x0008
+
+    advapi32 = ctypes.windll.advapi32
+    kernel32 = ctypes.windll.kernel32
+
+    h_file = msvcrt.get_osfhandle(fd) if hasattr(msvcrt, "get_osfhandle") else kernel32._get_osfhandle(fd)
+
+    pSidOwner = ctypes.c_void_p()
+    pDacl = ctypes.c_void_p()
+    pSecurityDescriptor = ctypes.c_void_p()
+
+    res = advapi32.GetSecurityInfo(
+        wintypes.HANDLE(h_file),
+        SE_FILE_OBJECT,
+        OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+        ctypes.byref(pSidOwner),
+        None,
+        ctypes.byref(pDacl),
+        None,
+        ctypes.byref(pSecurityDescriptor)
+    )
+    if res != 0 or not pSidOwner.value:
+        raise ValueError(f"ERR_APPROVAL_KEY_INSECURE: Cannot query security descriptor for '{key_path}' (error {res})")
+
+    try:
+        h_token = wintypes.HANDLE()
+        if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), TOKEN_QUERY, ctypes.byref(h_token)):
+            raise ValueError(f"ERR_APPROVAL_KEY_INSECURE: Cannot open process token for '{key_path}'")
+
+        try:
+            cb = wintypes.DWORD(0)
+            advapi32.GetTokenInformation(h_token, TokenUser, None, 0, ctypes.byref(cb))
+            buf = ctypes.create_string_buffer(cb.value)
+            if not advapi32.GetTokenInformation(h_token, TokenUser, buf, cb, ctypes.byref(cb)):
+                raise ValueError(f"ERR_APPROVAL_KEY_INSECURE: Cannot retrieve token user information for '{key_path}'")
+
+            token_user_sid = ctypes.cast(buf, ctypes.POINTER(wintypes.LPVOID)).contents.value
+
+            if not advapi32.EqualSid(pSidOwner, token_user_sid):
+                raise ValueError(f"ERR_APPROVAL_KEY_INSECURE: Approval key '{key_path}' owner does not match current user.")
+        finally:
+            kernel32.CloseHandle(h_token)
+
+        if not pDacl.value:
+            raise ValueError(f"ERR_APPROVAL_KEY_INSECURE: Approval key '{key_path}' has a NULL DACL (insecure).")
+
+        class ACL(ctypes.Structure):
+            _fields_ = [
+                ("AclRevision", wintypes.BYTE),
+                ("Sbz1", wintypes.BYTE),
+                ("AclSize", wintypes.WORD),
+                ("AceCount", wintypes.WORD),
+                ("Sbz2", wintypes.WORD),
+            ]
+
+        class ACCESS_ALLOWED_ACE(ctypes.Structure):
+            _fields_ = [
+                ("AceType", wintypes.BYTE),
+                ("AceFlags", wintypes.BYTE),
+                ("AceSize", wintypes.WORD),
+                ("Mask", wintypes.DWORD),
+            ]
+
+        class GENERIC_MAPPING(ctypes.Structure):
+            _fields_ = [
+                ("GenericRead", wintypes.DWORD),
+                ("GenericWrite", wintypes.DWORD),
+                ("GenericExecute", wintypes.DWORD),
+                ("GenericAll", wintypes.DWORD),
+            ]
+
+        gm = GENERIC_MAPPING(0x120089, 0x120116, 0x1200A0, 0x1F01FF)
+
+        acl_ptr = ctypes.cast(pDacl, ctypes.POINTER(ACL))
+        ace_count = acl_ptr.contents.AceCount
+
+        write_rights = 0x10000000 | 0x40000000 | 0x0002 | 0x0004 | 0x0008 | 0x0010 | 0x0100 | 0x00040000 | 0x00080000 | 0x00010000 | 0x1F01FF
+
+        pAce = ctypes.c_void_p()
+        for i in range(ace_count):
+            if advapi32.GetAce(pDacl, i, ctypes.byref(pAce)):
+                ace_type = ctypes.cast(pAce, ctypes.POINTER(wintypes.BYTE)).contents.value
+                if ace_type not in (1, 2, 3, 6, 7, 8, 10, 12):
+                    ace = ctypes.cast(pAce, ctypes.POINTER(ACCESS_ALLOWED_ACE)).contents
+                    mapped_mask = wintypes.DWORD(ace.Mask)
+                    advapi32.MapGenericMask(ctypes.byref(mapped_mask), ctypes.byref(gm))
+
+                    if (mapped_mask.value & write_rights) != 0:
+                        sid_ptr = ctypes.addressof(ace) + ctypes.sizeof(ACCESS_ALLOWED_ACE)
+                        if not advapi32.EqualSid(sid_ptr, token_user_sid):
+                            raise ValueError(f"ERR_APPROVAL_KEY_INSECURE: Approval key '{key_path}' grants write-capable access to non-owner principal.")
+    finally:
+        if pSecurityDescriptor.value:
+            kernel32.LocalFree(pSecurityDescriptor)
+
+
 def _validate_approval_key_fd(fd, key_path):
     key_stat = os.fstat(fd)
     if not stat.S_ISREG(key_stat.st_mode):
@@ -1594,6 +1698,8 @@ def _validate_approval_key_fd(fd, key_path):
             raise ValueError(
                 f"ERR_APPROVAL_KEY_INSECURE: Approval key '{key_path}' must have exactly 0600 permissions."
             )
+    else:
+        _validate_windows_approval_key_acl(fd, key_path)
 
 
 def _read_secure_approval_key(key_path):

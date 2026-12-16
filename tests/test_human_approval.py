@@ -1118,9 +1118,31 @@ Shared
 
             key_path = s.repo_root / ".git" / "approval.key"
             self.assertEqual(key_path.read_bytes().__len__(), 32)
-            self.assertEqual(stat.S_IMODE(key_path.stat().st_mode), 0o600)
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE(key_path.stat().st_mode), 0o600)
 
-            key_path.chmod(0o644)
+            if os.name == "nt":
+                import ctypes
+                from ctypes import wintypes
+                pSD = ctypes.c_void_p()
+                advapi32 = ctypes.windll.advapi32
+                if advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    "D:(A;;GA;;;WD)", 1, ctypes.byref(pSD), None
+                ):
+                    try:
+                        pDacl = ctypes.c_void_p()
+                        lPresent = wintypes.BOOL(False)
+                        defaulted = wintypes.BOOL(False)
+                        advapi32.GetSecurityDescriptorDacl(pSD, ctypes.byref(lPresent), ctypes.byref(pDacl), ctypes.byref(defaulted))
+                        if lPresent.value and pDacl.value:
+                            advapi32.SetNamedSecurityInfoW(
+                                str(key_path), 1, 0x00000004, None, None, pDacl, None
+                            )
+                    finally:
+                        ctypes.windll.kernel32.LocalFree(pSD)
+            else:
+                key_path.chmod(0o644)
+
             manifest, err = s.load_approval_manifest()
             self.assertIsNone(manifest)
             self.assertIn("ERR_APPROVAL_KEY_INSECURE", err)

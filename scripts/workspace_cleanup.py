@@ -256,6 +256,13 @@ class WorkspaceCleanupEvaluator:
                         continue
 
                     if xy == "??":
+                        if (
+                            "__pycache__" in rel_p.split("/")
+                            or ".pytest_cache" in rel_p.split("/")
+                            or rel_p.endswith((".pyc", ".pyo", ".pytest_cache"))
+                            or is_coordinator_exempt(rel_p, self.scheduler.branch_slug)
+                        ):
+                            continue
                         unpreserved.append(rel_p)
                     else:
                         dirty_tracked.append(f"{xy.strip() or 'M'}:{rel_p}")

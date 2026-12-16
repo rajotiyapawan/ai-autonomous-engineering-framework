@@ -584,7 +584,27 @@ class TestUnifiedOrchestratorBridge(unittest.TestCase):
         plan_file = self._create_sample_plan()
         self._approve_plan(plan_file, "run_insecure_key")
         key_path = self.repo_root / ".git" / "approval.key"
-        key_path.chmod(0o644)
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+            pSD = ctypes.c_void_p()
+            advapi32 = ctypes.windll.advapi32
+            if advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                "D:(A;;GA;;;WD)", 1, ctypes.byref(pSD), None
+            ):
+                try:
+                    pDacl = ctypes.c_void_p()
+                    lPresent = wintypes.BOOL(False)
+                    defaulted = wintypes.BOOL(False)
+                    advapi32.GetSecurityDescriptorDacl(pSD, ctypes.byref(lPresent), ctypes.byref(pDacl), ctypes.byref(defaulted))
+                    if lPresent.value and pDacl.value:
+                        advapi32.SetNamedSecurityInfoW(
+                            str(key_path), 1, 0x00000004, None, None, pDacl, None
+                        )
+                finally:
+                    ctypes.windll.kernel32.LocalFree(pSD)
+        else:
+            key_path.chmod(0o644)
 
         res = run_orchestrated_plan(
             plan_file=plan_file,
