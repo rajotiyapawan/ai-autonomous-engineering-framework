@@ -899,6 +899,14 @@ class WorkspaceCleaner:
                         "error": f"ERR_CLEANUP_UNAUTHORIZED: Operator cleanup authorization missing or not granted for '{task_id}'",
                     }
 
+            if curr_internal == "SUCCEEDED" and t_info.get("integration_status") != "INTEGRATED":
+                return {
+                    "success": True,
+                    "skipped_pending_integration": True,
+                    "task_id": task_id,
+                    "cleanup_status": curr_cleanup or "NOT_REQUIRED",
+                }
+
             is_success_terminal = curr_internal in ("VERIFIED_INTEGRATED", "SUCCEEDED")
         finally:
             self.scheduler.release_lock()
@@ -1068,7 +1076,7 @@ class WorkspaceCleaner:
                     rel_p = line[3:].strip()
                     if rel_p.startswith('"') and rel_p.endswith('"') and len(rel_p) >= 2:
                         rel_p = rel_p[1:-1]
-                    if not is_coordinator_exempt(rel_p, self.branch_slug):
+                    if not is_coordinator_exempt(rel_p, self.scheduler.branch_slug):
                         dirty_entries.append(rel_p)
                 if dirty_entries:
                     return self._quarantine_non_integrated_worktree(
