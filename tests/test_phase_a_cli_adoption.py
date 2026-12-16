@@ -73,7 +73,7 @@ def _init_test_git_repo(repo_dir):
     (repo_p / "src").mkdir(parents=True, exist_ok=True)
     (repo_p / "src" / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
     (repo_p / "tests").mkdir(parents=True, exist_ok=True)
-    (repo_p / "tests" / "test_calc.py").write_text("from src.calc import add\n\ndef test_add():\n    assert add(1, 2) == 3\n", encoding="utf-8")
+    (repo_p / "tests" / "test_calc.py").write_text("import unittest\nfrom src.calc import add\n\nclass TestCalc(unittest.TestCase):\n    def test_add(self):\n        self.assertEqual(add(1, 2), 3)\n", encoding="utf-8")
 
     _run_git(["add", "."], cwd=repo_p)
     _run_git(["commit", "-m", "Initial commit"], cwd=repo_p)
@@ -474,7 +474,7 @@ if subtask_id == "st-01":
     calc_path.write_text("def add(a, b):\\n    return a + b\\n\\ndef multiply(a, b):\\n    return a * b\\n", encoding="utf-8")
 elif subtask_id == "st-02":
     test_path = wt_path / "tests" / "test_calc.py"
-    test_path.write_text("from src.calc import add, multiply\\n\\ndef test_add():\\n    assert add(1, 2) == 3\\n\\ndef test_multiply():\\n    assert multiply(3, 4) == 12\\n", encoding="utf-8")
+    test_path.write_text("import unittest\\nfrom src.calc import add, multiply\\n\\nclass TestCalc(unittest.TestCase):\\n    def test_add(self):\\n        self.assertEqual(add(1, 2), 3)\\n    def test_multiply(self):\\n        self.assertEqual(multiply(3, 4), 12)\\n", encoding="utf-8")
 
 print(f"E2E Worker completed subtask {subtask_id}")
 sys.exit(0)

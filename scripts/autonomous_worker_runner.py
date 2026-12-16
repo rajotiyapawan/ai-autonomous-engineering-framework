@@ -669,7 +669,10 @@ class AutonomousWorkerRunner:
         Preserves strict rejection of arbitrary .tmp or developer files outside exact framework locations.
         """
         p_parts = Path(norm_p).parts
-        if norm_p in KNOWN_SCHEDULER_RUNTIME_FILES:
+        if norm_p in KNOWN_SCHEDULER_RUNTIME_FILES or any(
+            norm_p.startswith(f + ".") or norm_p.endswith(f"/{f}") or f"/{f}." in norm_p
+            for f in KNOWN_SCHEDULER_RUNTIME_FILES
+        ):
             return True
         if include_prep_state and (norm_p == ".preparation_state.json" or norm_p.endswith("/.preparation_state.json")):
             return True
