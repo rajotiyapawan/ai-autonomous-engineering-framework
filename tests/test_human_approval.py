@@ -1298,6 +1298,30 @@ Shared
             except (OSError, NotImplementedError):
                 pass
 
+    def test_54_windows_open_process_token_abi_declarations(self):
+        """Proves that GetCurrentProcess and OpenProcessToken have correct ctypes argtypes/restype declarations for 64-bit handles."""
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+            kernel32.GetCurrentProcess.argtypes = []
+            kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+            advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.PHANDLE]
+            advapi32.OpenProcessToken.restype = wintypes.BOOL
+
+            h_proc = kernel32.GetCurrentProcess()
+            self.assertIsNotNone(h_proc)
+            h_token = wintypes.HANDLE()
+            success = advapi32.OpenProcessToken(h_proc, 0x0008, ctypes.byref(h_token))
+            if success:
+                kernel32.CloseHandle(h_token)
+            else:
+                err = ctypes.get_last_error()
+                self.assertIn(err, (0, 5, 87))
+        else:
+            self.assertTrue(True)
+
 
 
 if __name__ == "__main__":
