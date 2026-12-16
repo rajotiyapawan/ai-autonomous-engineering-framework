@@ -1134,7 +1134,7 @@ class AutonomousWorkerRunner:
         t_info_term = state_term.setdefault("task_states", {}).setdefault(task_id, {})
         term_dict = {
             "attempt_id": attempt_id,
-            "pid": worker_subprocess_pid or os.getpid(),
+            "pid": worker_subprocess_pid,
             "exit_code": exit_code,
             "containment_status": containment_status,
             "process_tree_reaped": process_tree_reaped,
@@ -1418,6 +1418,18 @@ class AutonomousWorkerRunner:
 
         # Handle Timeout
         if result.timed_out:
+            is_contained = bool(result.terminated_confirmed and not result.terminated_uncertain and result.process_tree_reaped)
+            term_payload = {
+                "attempt_id": attempt_id,
+                "pid": result.worker_subprocess_pid,
+                "exit_code": result.exit_code or 124,
+                "containment_status": "CONTAINED" if is_contained else "UNCERTAIN",
+                "process_tree_reaped": result.process_tree_reaped,
+                "provenance": "HOST_OBSERVED",
+            }
+            if result.worker_subprocess_pid is not None:
+                term_payload["worker_subprocess_pid"] = result.worker_subprocess_pid
+
             self._ingest_runner_event(
                 event_type="WORKER_FAILED",
                 task_id=task_id,
@@ -1434,9 +1446,9 @@ class AutonomousWorkerRunner:
                         "exit_code": result.exit_code or 124,
                         "error_log_summary": result.error_message or f"Worker execution timed out after {timeout}s",
                     },
+                    "worker_process_termination": term_payload,
                 },
             )
-            is_contained = bool(result.terminated_confirmed and not result.terminated_uncertain and result.process_tree_reaped)
             self._record_worker_process_termination(
                 task_id=task_id,
                 attempt_id=attempt_id,
@@ -1456,6 +1468,17 @@ class AutonomousWorkerRunner:
 
         # Handle Uncertain Termination
         if result.terminated_uncertain:
+            term_payload = {
+                "attempt_id": attempt_id,
+                "pid": result.worker_subprocess_pid,
+                "exit_code": result.exit_code or -1,
+                "containment_status": "UNCERTAIN",
+                "process_tree_reaped": result.process_tree_reaped,
+                "provenance": "HOST_OBSERVED",
+            }
+            if result.worker_subprocess_pid is not None:
+                term_payload["worker_subprocess_pid"] = result.worker_subprocess_pid
+
             self._ingest_runner_event(
                 event_type="WORKER_FAILED",
                 task_id=task_id,
@@ -1472,6 +1495,7 @@ class AutonomousWorkerRunner:
                         "exit_code": result.exit_code or -1,
                         "error_log_summary": "Uncertain process termination state",
                     },
+                    "worker_process_termination": term_payload,
                 },
             )
             self._record_worker_process_termination(
@@ -1492,6 +1516,18 @@ class AutonomousWorkerRunner:
 
         # Handle Execution Failure
         if result.exit_code != 0 or not result.completion_claimed:
+            is_contained = bool(result.terminated_confirmed and not result.terminated_uncertain and result.process_tree_reaped)
+            term_payload = {
+                "attempt_id": attempt_id,
+                "pid": result.worker_subprocess_pid,
+                "exit_code": result.exit_code,
+                "containment_status": "CONTAINED" if is_contained else "UNCERTAIN",
+                "process_tree_reaped": result.process_tree_reaped,
+                "provenance": "HOST_OBSERVED",
+            }
+            if result.worker_subprocess_pid is not None:
+                term_payload["worker_subprocess_pid"] = result.worker_subprocess_pid
+
             self._ingest_runner_event(
                 event_type="WORKER_FAILED",
                 task_id=task_id,
@@ -1508,6 +1544,7 @@ class AutonomousWorkerRunner:
                         "exit_code": result.exit_code,
                         "error_log_summary": result.error_message or f"Process exit code {result.exit_code}",
                     },
+                    "worker_process_termination": term_payload,
                 },
             )
             is_contained = bool(result.terminated_confirmed and not result.terminated_uncertain and result.process_tree_reaped)
@@ -1702,6 +1739,18 @@ class AutonomousWorkerRunner:
         ver_exit = ver_res.get("exit_code", 1)
 
         if ver_passed:
+            is_contained = bool(result.terminated_confirmed and not result.terminated_uncertain and result.process_tree_reaped)
+            term_payload = {
+                "attempt_id": attempt_id,
+                "pid": result.worker_subprocess_pid,
+                "exit_code": result.exit_code,
+                "containment_status": "CONTAINED" if is_contained else "UNCERTAIN",
+                "process_tree_reaped": result.process_tree_reaped,
+                "provenance": "HOST_OBSERVED",
+            }
+            if result.worker_subprocess_pid is not None:
+                term_payload["worker_subprocess_pid"] = result.worker_subprocess_pid
+
             self._ingest_runner_event(
                 event_type="WORKER_COMPLETED",
                 task_id=task_id,
@@ -1720,6 +1769,7 @@ class AutonomousWorkerRunner:
                         "executed_commands": ver_res.get("executed_commands", []),
                         "execution_directory": ver_res.get("execution_directory"),
                     },
+                    "worker_process_termination": term_payload,
                 },
             )
 

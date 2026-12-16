@@ -4351,12 +4351,20 @@ class TaskScheduler:
         serialized = json.dumps(sorted_payload, indent=2, sort_keys=True, ensure_ascii=True)
 
         self.work_dir.mkdir(parents=True, exist_ok=True)
-        with open(str(self.state_tmp), "w", encoding="utf-8") as f:
-            f.write(serialized)
-            f.flush()
-            os.fsync(f.fileno())
+        unique_tmp = Path(f"{self.state_file}.tmp.{uuid.uuid4().hex}")
+        try:
+            with open(str(unique_tmp), "w", encoding="utf-8") as f:
+                f.write(serialized)
+                f.flush()
+                os.fsync(f.fileno())
 
-        os.replace(str(self.state_tmp), str(self.state_file))
+            os.replace(str(unique_tmp), str(self.state_file))
+        finally:
+            if unique_tmp.exists():
+                try:
+                    unique_tmp.unlink()
+                except Exception:
+                    pass
 
         try:
             with open(str(self.state_bak), "w", encoding="utf-8") as bf:
@@ -4571,6 +4579,9 @@ class TaskScheduler:
                 runtime_obs["observed_timestamp_utc"] = event.get("timestamp_utc")
             task_info["agent_reported"] = agent_rep
             task_info["runtime_observed"] = runtime_obs
+            proc_term = payload.get("worker_process_termination")
+            if proc_term and isinstance(proc_term, dict):
+                task_info["worker_process_termination"] = proc_term
 
             if task_info.get("start_timestamp_utc") and task_info.get("end_timestamp_utc"):
                 state.setdefault("observed_intervals", []).append({
@@ -4646,6 +4657,21 @@ class TaskScheduler:
         elif event_type == "CANCEL_TASK":
             self._transition_task_state(state, "CANCELLED", task_id)
             self._block_downstream_dependents(state, task_id)
+
+        elif event_type == "WORKSPACE_CLEANUP_START":
+            task_info["cleanup_status"] = "CLEANUP_IN_PROGRESS"
+            if payload.get("attempt_id"):
+                task_info["cleanup_attempt_id"] = payload.get("attempt_id")
+
+        elif event_type == "WORKSPACE_CLEANUP_COMPLETED":
+            task_info["cleanup_status"] = "CLEANUP_COMPLETED"
+            if event.get("timestamp_utc"):
+                task_info["cleanup_completed_utc"] = event.get("timestamp_utc")
+
+        elif event_type == "WORKSPACE_CLEANUP_FAILED":
+            task_info["cleanup_status"] = "CLEANUP_NEEDS_REVIEW"
+            if payload.get("error"):
+                task_info["cleanup_error_summary"] = payload.get("error")
 
         elif event_type == "SCHEDULER_SESSION_STARTED":
             state["session_started"] = True
@@ -6999,8 +7025,10 @@ class TaskScheduler:
             for st_id in graph.keys():
                 st_plan = self.subtasks_dir / st_id / "plan.md"
                 subtask_metas[st_id] = parse_subtask_plan_metadata_full(st_plan)
-                if st_id not in t_states:
-                    t_states[st_id] = {"internal_state": "PENDING", "attempts": 0}
+                if st_id not in t_states or "internal_state" not in t_states[st_id]:
+                    st_entry = t_states.setdefault(st_id, {})
+                    st_entry.setdefault("internal_state", "PENDING")
+                    st_entry.setdefault("attempts", 0)
 
             active_ids = [
                 tid for tid, info in t_states.items()

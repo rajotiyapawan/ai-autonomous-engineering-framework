@@ -60,7 +60,7 @@ class WorkspaceCleanupEvaluator:
         self.scheduler.acquire_lock()
         try:
             state = self.scheduler.load_state()
-            t_info = state.get("task_states", {}).get(task_id, {})
+            t_info = state.setdefault("task_states", {}).setdefault(task_id, {})
             auth_rec = {
                 "status": "AUTHORIZED",
                 "authorizer": authorizer,
@@ -68,7 +68,8 @@ class WorkspaceCleanupEvaluator:
                 "authorization_nonce": uuid.uuid4().hex,
             }
             t_info["operator_cleanup_authorization"] = auth_rec
-            t_info["cleanup_status"] = "CLEANUP_PENDING"
+            if t_info.get("internal_state") in ("VERIFIED_INTEGRATED", "SUCCEEDED", "FAILED", "CANCELLED", "UNKNOWN_TERMINATION", "NEEDS_REVIEW"):
+                t_info["cleanup_status"] = "CLEANUP_PENDING"
             self.scheduler.save_state_atomic(state)
             return auth_rec
         finally:
@@ -134,7 +135,8 @@ class WorkspaceCleanupEvaluator:
 
         # Condition 4: Post-Integration Verification Passed (when configured)
         p_ver_st = t_info.get("post_integration_verification_status")
-        if effective_require_auth and p_ver_st != "VERIFIED_INTEGRATED":
+        has_post_cmds = bool(self.config and self.config.verification and self.config.verification.post_integration_commands)
+        if (has_post_cmds or p_ver_st is not None) and p_ver_st != "VERIFIED_INTEGRATED":
             return False, f"Condition 4 Violation: Post-integration verification status is '{p_ver_st}'"
 
         # Condition 5: Completion Gates 1-4 Passed
@@ -423,6 +425,10 @@ class WorkspaceCleaner:
         self.evaluator = WorkspaceCleanupEvaluator(scheduler, config=config)
         self.config = self.evaluator.config
         self.fake_fail_removal = fake_fail_removal
+
+    def grant_operator_authorization(self, task_id: str, authorizer: str = "Operator") -> Dict[str, Any]:
+        """Delegates explicit operator cleanup authorization grant to the evaluator."""
+        return self.evaluator.grant_operator_authorization(task_id, authorizer=authorizer)
 
     def _effective_require_auth(self, require_operator_auth: Optional[bool]) -> bool:
         if require_operator_auth is not None:
@@ -1043,7 +1049,22 @@ class WorkspaceCleaner:
                     capture_output=True,
                     text=True,
                 )
-                if res_status.returncode != 0 or res_status.stdout.strip():
+                if res_status.returncode != 0:
+                    return self._quarantine_non_integrated_worktree(
+                        task_id,
+                        f"ERR_WORKTREE_QUARANTINED_CLEAN_CHECK_FAILED: {res_status.stderr}",
+                        attempt_id=att_id,
+                    )
+                dirty_entries = []
+                for line in res_status.stdout.splitlines():
+                    if not line or len(line) < 4:
+                        continue
+                    rel_p = line[3:].strip()
+                    if rel_p.startswith('"') and rel_p.endswith('"') and len(rel_p) >= 2:
+                        rel_p = rel_p[1:-1]
+                    if not is_coordinator_exempt(rel_p, self.branch_slug):
+                        dirty_entries.append(rel_p)
+                if dirty_entries:
                     return self._quarantine_non_integrated_worktree(
                         task_id,
                         f"ERR_WORKTREE_QUARANTINED_DIRTY: Worktree has uncommitted or untracked files preserved for review",

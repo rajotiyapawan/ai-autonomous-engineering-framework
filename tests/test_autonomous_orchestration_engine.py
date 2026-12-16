@@ -1403,7 +1403,6 @@ Git worktree
         """78. Crashed IN_PROGRESS task with dead host PID recovers to UNKNOWN_TERMINATION, blocks dependents, and quarantines dirty worktree."""
         with tempfile.TemporaryDirectory() as tmpdir:
             self._init_git_repo(tmpdir)
-            self._update_worktree_config(tmpdir, {"cleanup_require_operator_auth": False})
             scheduler = self._setup_subtask(tmpdir, "st-01", "outline1.md")
 
             st_dir2 = scheduler.subtasks_dir / "st-02"
@@ -1472,6 +1471,7 @@ Git worktree
             adapter = FakeWorkerExecutionAdapter()
             verifier = CoordinatorVerifier(repo_root=Path(tmpdir), override_commands=[[sys.executable, "-c", "import sys; sys.exit(0)"]])
             engine = AutonomousOrchestrationEngine(scheduler=scheduler, worker_adapter=adapter, verifier=verifier)
+            engine.cleaner.grant_operator_authorization("st-01")
 
             res = engine.run_orchestration_cycle(max_waves=5)
             self.assertFalse(res["success"])
@@ -1489,7 +1489,6 @@ Git worktree
         import subprocess
         with tempfile.TemporaryDirectory() as tmpdir:
             self._init_git_repo(tmpdir)
-            self._update_worktree_config(tmpdir, {"cleanup_require_operator_auth": False})
             scheduler = self._setup_subtask(tmpdir, "st-01", "outline.md")
             exp_branch = scheduler._get_expected_branch_name("st-01")
 
@@ -1502,6 +1501,7 @@ Git worktree
             adapter = FakeWorkerExecutionAdapter(behavior_map={"st-01": fake_worker})
             verifier = CoordinatorVerifier(repo_root=Path(tmpdir), override_commands=[[sys.executable, "-c", "import sys; sys.exit(1)"]])
             engine = AutonomousOrchestrationEngine(scheduler=scheduler, worker_adapter=adapter, verifier=verifier)
+            engine.cleaner.grant_operator_authorization("st-01")
 
             res = engine.run_orchestration_cycle(max_waves=5)
             self.assertFalse(res["success"])
@@ -1524,7 +1524,10 @@ Git worktree
         import subprocess
         with tempfile.TemporaryDirectory() as tmpdir:
             self._init_git_repo(tmpdir)
-            self._update_worktree_config(tmpdir, {"cleanup_require_operator_auth": False})
+            self._update_worktree_config(
+                tmpdir,
+                {"auto_cleanup_on_completion": True, "retire_integrated_branches": True},
+            )
             scheduler = self._setup_subtask(tmpdir, "st-01", "outline1.md")
 
             st_dir2 = scheduler.subtasks_dir / "st-02"
@@ -1593,6 +1596,8 @@ Git worktree
             adapter = FakeWorkerExecutionAdapter(behavior_map={"st-01": fake_worker, "st-02": fake_worker})
             verifier = CoordinatorVerifier(repo_root=Path(tmpdir), override_commands=[[sys.executable, "-c", "import sys; sys.exit(0)"]])
             engine = AutonomousOrchestrationEngine(scheduler=scheduler, worker_adapter=adapter, verifier=verifier)
+            engine.cleaner.grant_operator_authorization("st-01")
+            engine.cleaner.grant_operator_authorization("st-02")
 
             with self.assertRaises(RuntimeError) as ctx_err:
                 engine.run_orchestration_cycle(max_waves=5)
@@ -1627,7 +1632,6 @@ Git worktree
         import subprocess
         with tempfile.TemporaryDirectory() as tmpdir:
             self._init_git_repo(tmpdir)
-            self._update_worktree_config(tmpdir, {"cleanup_require_operator_auth": False})
             scheduler = self._setup_subtask(tmpdir, "st-01", "outline.md")
             exp_branch = scheduler._get_expected_branch_name("st-01")
 
@@ -1640,6 +1644,7 @@ Git worktree
             adapter = FakeWorkerExecutionAdapter()
             verifier = CoordinatorVerifier(repo_root=Path(tmpdir), override_commands=[[sys.executable, "-c", "import sys; sys.exit(0)"]])
             engine = AutonomousOrchestrationEngine(scheduler=scheduler, worker_adapter=adapter, verifier=verifier)
+            engine.cleaner.grant_operator_authorization("st-01")
 
             def crash_mid_run_cycle():
                 st_doc = scheduler.load_state()
@@ -1731,7 +1736,7 @@ Git worktree
         import subprocess
         with tempfile.TemporaryDirectory() as tmpdir:
             self._init_git_repo(tmpdir)
-            self._update_worktree_config(tmpdir, {"cleanup_require_operator_auth": False})
+            self._update_worktree_config(tmpdir, {"auto_cleanup_on_completion": True})
             scheduler = self._setup_subtask(tmpdir, "st-01", "outline1.md")
 
             st_dir2 = scheduler.subtasks_dir / "st-02"
@@ -1773,6 +1778,8 @@ Git worktree
             adapter = FakeWorkerExecutionAdapter()
             verifier = CoordinatorVerifier(repo_root=Path(tmpdir), override_commands=[[sys.executable, "-c", "import sys; sys.exit(0)"]])
             engine = AutonomousOrchestrationEngine(scheduler=scheduler, worker_adapter=adapter, verifier=verifier)
+            engine.cleaner.grant_operator_authorization("st-01")
+            engine.cleaner.grant_operator_authorization("st-02")
 
             res = engine.run_orchestration_cycle(max_waves=5)
             self.assertFalse(res["success"])
@@ -1803,7 +1810,7 @@ Git worktree
         import subprocess
         with tempfile.TemporaryDirectory() as tmpdir:
             self._init_git_repo(tmpdir)
-            self._update_worktree_config(tmpdir, {"cleanup_require_operator_auth": False, "max_workers": 3})
+            self._update_worktree_config(tmpdir, {"auto_cleanup_on_completion": True, "max_workers": 3})
             scheduler = self._setup_subtask(tmpdir, "st-01", "outline1.md")
 
             for tid, deps, af in (
@@ -1868,6 +1875,8 @@ Git worktree
             })
             verifier = CoordinatorVerifier(repo_root=Path(tmpdir), override_commands=[[sys.executable, "-c", "import sys; sys.exit(0)"]])
             engine = AutonomousOrchestrationEngine(scheduler=scheduler, worker_adapter=adapter, verifier=verifier)
+            for tid in ("st-01", "st-02", "st-03", "st-04"):
+                engine.cleaner.grant_operator_authorization(tid)
 
             res = engine.run_orchestration_cycle(max_waves=5)
             self.assertFalse(res["success"])
@@ -1908,7 +1917,10 @@ Git worktree
         import threading
         with tempfile.TemporaryDirectory() as tmpdir:
             self._init_git_repo(tmpdir)
-            self._update_worktree_config(tmpdir, {"cleanup_require_operator_auth": False, "max_workers": 2})
+            self._update_worktree_config(
+                tmpdir,
+                {"auto_cleanup_on_completion": True, "retire_integrated_branches": True, "max_workers": 2},
+            )
             scheduler = self._setup_subtask(tmpdir, "st-01", "outline1.md")
 
             st_dir2 = scheduler.subtasks_dir / "st-02"
@@ -1942,6 +1954,8 @@ Git worktree
             adapter = FakeWorkerExecutionAdapter(behavior_map={"st-01": parallel_worker, "st-02": parallel_worker})
             verifier = CoordinatorVerifier(repo_root=Path(tmpdir), override_commands=[[sys.executable, "-c", "import sys; sys.exit(0)"]])
             engine = AutonomousOrchestrationEngine(scheduler=scheduler, worker_adapter=adapter, verifier=verifier)
+            engine.cleaner.grant_operator_authorization("st-01")
+            engine.cleaner.grant_operator_authorization("st-02")
 
             res = engine.run_orchestration_cycle(max_waves=5)
             self.assertTrue(res["success"])
@@ -1971,7 +1985,7 @@ Git worktree
             self._init_git_repo(tmpdir)
             self._update_worktree_config(
                 tmpdir,
-                {"cleanup_require_operator_auth": False, "auto_cleanup_on_completion": True, "max_workers": 3},
+                {"auto_cleanup_on_completion": True, "retire_integrated_branches": True, "max_workers": 3},
             )
             scheduler = self._setup_subtask(tmpdir, "st-01", "outline1.md")
 
@@ -2033,6 +2047,10 @@ Git worktree
             scheduler2 = TaskScheduler(repo_root=tmpdir, branch_slug="test-slug", run_id=scheduler.run_id)
             scheduler2._test_user_secret = DEFAULT_TEST_SECRET
             engine2 = AutonomousOrchestrationEngine(scheduler=scheduler2, worker_adapter=adapter, verifier=verifier)
+
+            for tid in ("st-01", "st-02", "st-03"):
+                engine2.cleaner.grant_operator_authorization(tid)
+
             res2 = engine2.run_orchestration_cycle(max_waves=5)
             self.assertTrue(res2["success"])
 
@@ -2047,3 +2065,88 @@ Git worktree
             self.assertEqual(t3["branch_retirement_status"], "BRANCH_RETIRED")
             self.assertFalse(wt3.exists())
 
+    def test_operator_cleanup_authorization_contract(self):
+        """Regression test: Production policy defaults to cleanup_require_operator_auth=True; unauthorized cleanup is blocked and authorized cleanup succeeds."""
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmpdir:
+            self._init_git_repo(tmpdir)
+            self._update_worktree_config(tmpdir, {"auto_cleanup_on_completion": True, "retire_integrated_branches": True})
+            scheduler = self._setup_subtask(tmpdir, "st-01", "outline.md")
+
+            # Verify production policy default is enabled
+            self.assertTrue(scheduler.project_config.worktree.cleanup_require_operator_auth)
+
+            def ok_worker(ctx, timeout):
+                wt = Path(ctx["working_directory"])
+                (wt / "outline.md").write_text("# Authorized Cleanup Test\n", encoding="utf-8")
+                return WorkerExecutionResult(exit_code=0, completion_claimed=True)
+
+            adapter = FakeWorkerExecutionAdapter(behavior_map={"st-01": ok_worker})
+            verifier = CoordinatorVerifier(repo_root=Path(tmpdir), override_commands=[[sys.executable, "-c", "import sys; sys.exit(0)"]])
+            engine = AutonomousOrchestrationEngine(scheduler=scheduler, worker_adapter=adapter, verifier=verifier)
+
+            # Cycle 1: Unauthorized -> Cleanup blocked in CLEANUP_PENDING
+            res1 = engine.run_orchestration_cycle(max_waves=5)
+            self.assertTrue(res1["success"])
+            t1 = res1["task_states"]["st-01"]
+            self.assertEqual(t1["cleanup_status"], "CLEANUP_PENDING")
+            self.assertTrue(Path(t1["worktree_path"]).exists())
+
+            # Grant explicit operator authorization
+            auth_rec = engine.cleaner.grant_operator_authorization("st-01")
+            self.assertEqual(auth_rec["status"], "AUTHORIZED")
+
+            # Cycle 2: Authorized -> Cleanup succeeds and retires branch
+            cln_res = engine.cleaner.cleanup_or_quarantine_terminal_worktree("st-01")
+            self.assertTrue(cln_res["success"])
+            self.assertEqual(cln_res["cleanup_status"], "CLEANUP_COMPLETED")
+            self.assertFalse(Path(t1["worktree_path"]).exists())
+
+    def test_post_integration_verification_status_strict_gate(self):
+        """Regression test: Cleanup is strictly rejected unless post_integration_verification_status is exactly 'VERIFIED_INTEGRATED'."""
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmpdir:
+            self._init_git_repo(tmpdir)
+            scheduler = self._setup_subtask(tmpdir, "st-01", "outline.md")
+            ok_wt, wt_path = scheduler.setup_worktree("st-01")
+            self.assertTrue(ok_wt)
+
+            (Path(tmpdir) / "outline.md").write_text("# Outline\n", encoding="utf-8")
+            subprocess.run(["git", "add", "outline.md"], cwd=tmpdir, check=True)
+            subprocess.run(["git", "commit", "-m", "add outline"], cwd=tmpdir, check=True)
+            coord_head, _ = _get_repo_head(Path(tmpdir))
+            state = scheduler.load_state()
+            state["coordinator_verified_head"] = coord_head
+            t_info = state.setdefault("task_states", {}).setdefault("st-01", {})
+            t_info["internal_state"] = "VERIFIED_INTEGRATED"
+            t_info["integration_status"] = "INTEGRATED"
+            t_info["task_commit_sha"] = coord_head
+            t_info["verification_passed"] = True
+            t_info["coordinator_verified_head"] = coord_head
+            t_info["worktree_path"] = wt_path
+            t_info["operator_cleanup_authorization"] = {"status": "AUTHORIZED"}
+            t_info["dispatch_timestamp_utc"] = "2026-12-15T12:00:00.000000+00:00"
+            t_info["task_commit_files"] = ["outline.md"]
+            h = hashlib.sha256((Path(tmpdir) / "outline.md").read_bytes()).hexdigest()
+            t_info["task_commit_output_hashes"] = {"outline.md": h}
+            t_info["agent_reported"] = {"completion_claimed": True}
+            t_info["runtime_observed"] = {"verification_passed": True, "exit_code": 0}
+            t_info["worker_process_termination"] = {
+                "containment_status": "CONTAINED",
+                "process_tree_reaped": True,
+                "exit_code": 0,
+            }
+
+            from scripts.workspace_cleanup import WorkspaceCleanupEvaluator
+            cleaner_eval = WorkspaceCleanupEvaluator(scheduler=scheduler)
+
+            invalid_statuses = [None, "NOT_STARTED", "VERIFICATION_IN_PROGRESS", "SKIPPED", "VERIFICATION_FAILED", "VERIFICATION_ERROR", "UNKNOWN"]
+            for st in invalid_statuses:
+                t_info["post_integration_verification_status"] = st
+                can_clean, reason = cleaner_eval.can_cleanup_worktree("st-01", state=state, require_operator_auth=True)
+                self.assertFalse(can_clean, f"Cleanup should be rejected for post_integration_verification_status='{st}'")
+                self.assertIn("Condition 4 Violation", reason)
+
+            t_info["post_integration_verification_status"] = "VERIFIED_INTEGRATED"
+            can_clean, reason = cleaner_eval.can_cleanup_worktree("st-01", state=state, require_operator_auth=True)
+            self.assertTrue(can_clean, f"Cleanup should be allowed for VERIFIED_INTEGRATED: {reason}")
