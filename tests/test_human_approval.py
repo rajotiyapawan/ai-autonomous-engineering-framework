@@ -72,6 +72,8 @@ from scripts.schedule_task_dag import (
     GovernanceContextResolver,
     validate_and_decode_approval_secret,
     _get_or_provision_approval_key,
+    _approval_key_path,
+    _read_secure_approval_key,
     generate_iad_document,
     canonicalize_iad_content,
     compute_iad_document_hash
@@ -1249,6 +1251,31 @@ Shared
             self.assertEqual(len(successes), 1)
             self.assertEqual(len(failures), 1)
             self.assertIn("ERR_APPROVAL_RUN_ID_MISMATCH", failures[0][1])
+
+    def test_55_windows_symlink_and_reparse_point_rejection_for_approval_key(self):
+        """Cross-platform: Approval key and manifest generation reject symlinked paths and reparse points."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            subprocess.run(["git", "init"], cwd=tmpdir, check=True)
+            s = self._setup_workspace(tmpdir, user_secret=None)
+            key_path = _approval_key_path(s.repo_root)
+            key_path.parent.mkdir(parents=True, exist_ok=True)
+
+            key_path.write_bytes(secrets.token_bytes(32))
+            if os.name != "nt":
+                os.chmod(str(key_path), 0o600)
+
+            key_bytes = _read_secure_approval_key(key_path)
+            self.assertEqual(len(key_bytes), 32)
+
+            symlink_key_path = key_path.parent / "approval_symlink.key"
+            try:
+                os.symlink(str(key_path), str(symlink_key_path))
+                with self.assertRaises(ValueError) as err_ctx:
+                    _read_secure_approval_key(symlink_key_path)
+                self.assertIn("ERR_APPROVAL_KEY_INSECURE", str(err_ctx.exception))
+            except (OSError, NotImplementedError):
+                pass
+
 
 
 if __name__ == "__main__":

@@ -30,6 +30,7 @@ from scripts.project_contract import (
     is_allowlisted_cleanup_path,
     load_project_config,
 )
+from scripts.validate_platform_state import is_coordinator_exempt
 from scripts.schedule_task_dag import (
     TaskScheduler,
     compute_event_id,

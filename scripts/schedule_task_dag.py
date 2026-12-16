@@ -1555,35 +1555,67 @@ def _approval_key_path(repo_root):
     return Path(repo_root).resolve() / ".git" / APPROVAL_KEY_FILENAME
 
 
-def _validate_approval_key_fd(fd, key_path):
-    if not HAS_FCNTL:
-        raise ValueError(
-            "ERR_APPROVAL_KEY_SECURE_PERMISSIONS_UNAVAILABLE: "
-            "Secure approval-key ownership and permission verification is unavailable on this platform."
-        )
+def _is_symlink_or_reparse_point(path):
+    p = Path(path)
+    if p.is_symlink():
+        return True
+    if os.path.islink(str(path)):
+        return True
+    try:
+        st = os.lstat(str(path))
+        if stat.S_ISLNK(st.st_mode):
+            return True
+        attrs = getattr(st, "st_file_attributes", 0)
+        FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+        if attrs and (attrs & FILE_ATTRIBUTE_REPARSE_POINT):
+            return True
+    except (OSError, ValueError):
+        pass
+    return False
 
+
+def _validate_approval_key_fd(fd, key_path):
     key_stat = os.fstat(fd)
     if not stat.S_ISREG(key_stat.st_mode):
         raise ValueError(f"ERR_APPROVAL_KEY_INSECURE: Approval key '{key_path}' is not a regular file.")
-    if key_stat.st_uid != os.geteuid():
-        raise ValueError(f"ERR_APPROVAL_KEY_INSECURE: Approval key '{key_path}' is not owned by the current user.")
-    if stat.S_IMODE(key_stat.st_mode) != 0o600:
-        raise ValueError(
-            f"ERR_APPROVAL_KEY_INSECURE: Approval key '{key_path}' must have exactly 0600 permissions."
-        )
+
+    if _is_symlink_or_reparse_point(key_path):
+        raise ValueError(f"ERR_APPROVAL_KEY_INSECURE: Approval key '{key_path}' must not be a symlink or reparse point.")
+
+    if os.name != "nt":
+        if not HAS_FCNTL:
+            raise ValueError(
+                "ERR_APPROVAL_KEY_SECURE_PERMISSIONS_UNAVAILABLE: "
+                "Secure approval-key ownership and permission verification is unavailable on this platform."
+            )
+        if key_stat.st_uid != os.geteuid():
+            raise ValueError(f"ERR_APPROVAL_KEY_INSECURE: Approval key '{key_path}' is not owned by the current user.")
+        if stat.S_IMODE(key_stat.st_mode) != 0o600:
+            raise ValueError(
+                f"ERR_APPROVAL_KEY_INSECURE: Approval key '{key_path}' must have exactly 0600 permissions."
+            )
 
 
 def _read_secure_approval_key(key_path):
+    if _is_symlink_or_reparse_point(key_path):
+        raise ValueError(f"ERR_APPROVAL_KEY_INSECURE: Approval key '{key_path}' must not be a symlink.")
+
     no_follow = getattr(os, "O_NOFOLLOW", 0)
-    if not no_follow:
+    if not no_follow and os.name != "nt":
         raise ValueError(
             "ERR_APPROVAL_KEY_SECURE_PERMISSIONS_UNAVAILABLE: "
             "The platform cannot safely reject symlinked approval keys."
         )
 
+    o_flags = os.O_RDONLY
+    if hasattr(os, "O_BINARY"):
+        o_flags |= os.O_BINARY
+    if no_follow:
+        o_flags |= no_follow
+
     fd = None
     try:
-        fd = os.open(str(key_path), os.O_RDONLY | no_follow)
+        fd = os.open(str(key_path), o_flags)
         _validate_approval_key_fd(fd, key_path)
         raw = os.read(fd, 33)
         if len(raw) != 32:
@@ -1594,7 +1626,7 @@ def _read_secure_approval_key(key_path):
     except (FileNotFoundError, NotADirectoryError):
         return None
     except OSError as exc:
-        if getattr(exc, "errno", None) == errno.ELOOP:
+        if getattr(exc, "errno", None) == errno.ELOOP or "ERR_APPROVAL_KEY_INSECURE" in str(exc):
             raise ValueError(f"ERR_APPROVAL_KEY_INSECURE: Approval key '{key_path}' must not be a symlink.") from exc
         raise ValueError(f"ERR_APPROVAL_KEY_UNREADABLE: Cannot securely read approval key '{key_path}': {exc}") from exc
     finally:
@@ -1625,7 +1657,7 @@ def _get_or_provision_approval_key(repo_root=None, create_if_missing=False):
         raise ValueError(f"ERR_APPROVAL_KEY_PARENT_UNAVAILABLE: Git directory '{key_path.parent}' is unavailable.")
 
     no_follow = getattr(os, "O_NOFOLLOW", 0)
-    if not no_follow:
+    if not no_follow and os.name != "nt":
         raise ValueError(
             "ERR_APPROVAL_KEY_SECURE_PERMISSIONS_UNAVAILABLE: "
             "The platform cannot safely create a non-symlink approval key."
@@ -1634,14 +1666,21 @@ def _get_or_provision_approval_key(repo_root=None, create_if_missing=False):
     new_key = secrets.token_bytes(32)
     fd = None
     created = False
+    o_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_BINARY"):
+        o_flags |= os.O_BINARY
+    if no_follow:
+        o_flags |= no_follow
+
     try:
         fd = os.open(
             str(key_path),
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL | no_follow,
+            o_flags,
             0o600,
         )
         created = True
-        os.fchmod(fd, 0o600)
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
         _validate_approval_key_fd(fd, key_path)
         written = 0
         while written < len(new_key):
@@ -1971,18 +2010,29 @@ def sign_manifest_with_user_confirmation(
     payload = serialized_manifest.encode("utf-8")
     fd = None
     try:
+        if _is_symlink_or_reparse_point(temp_manifest):
+            raise ValueError(f"ERR_APPROVAL_MANIFEST_INSECURE: Temporary manifest '{temp_manifest}' must not be a symlink or reparse point.")
+
         no_follow = getattr(os, "O_NOFOLLOW", 0)
-        if not no_follow:
+        if not no_follow and os.name != "nt":
             raise ValueError(
                 "ERR_APPROVAL_MANIFEST_SECURE_PERMISSIONS_UNAVAILABLE: "
                 "The platform cannot safely create a non-symlink manifest."
             )
+
+        o_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_BINARY"):
+            o_flags |= os.O_BINARY
+        if no_follow:
+            o_flags |= no_follow
+
         fd = os.open(
             str(temp_manifest),
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL | no_follow,
+            o_flags,
             0o600,
         )
-        os.fchmod(fd, 0o600)
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
         _validate_approval_key_fd(fd, temp_manifest)
         written = 0
         while written < len(payload):
@@ -2000,9 +2050,19 @@ def sign_manifest_with_user_confirmation(
             os.close(fd)
 
     temp_manifest.replace(manifest_path)
+
+    if _is_symlink_or_reparse_point(manifest_path):
+        raise ValueError(f"ERR_APPROVAL_MANIFEST_INSECURE: Manifest '{manifest_path}' must not be a symlink or reparse point.")
+
+    o_ver_flags = os.O_RDONLY
+    if hasattr(os, "O_BINARY"):
+        o_ver_flags |= os.O_BINARY
+    if no_follow:
+        o_ver_flags |= no_follow
+
     verify_fd = os.open(
         str(manifest_path),
-        os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+        o_ver_flags,
     )
     try:
         _validate_approval_key_fd(verify_fd, manifest_path)
