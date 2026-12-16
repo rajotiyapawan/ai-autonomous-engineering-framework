@@ -5140,6 +5140,8 @@ class TaskScheduler:
             paths_to_stage = []
             for entry in z_entries:
                 p = entry['path']
+                if "__pycache__" in p.split("/") or p.endswith((".pyc", ".pyo", ".pytest_cache")):
+                    continue
                 norm_p, p_valid = normalize_and_check_path(p, wt_dir)
                 if not p_valid:
                     return False, f"ERR_WORKTREE_COMMIT_INVALID_PATH: Invalid path traversal in worktree change: '{p}'"
@@ -5775,10 +5777,12 @@ class TaskScheduler:
                 return False, "ERR_INTEGRATION_NO_HEAD_ADVANCE: Final merge commit did not advance coordinator HEAD"
 
             task_info["integration_status"] = "INTEGRATED"
-            task_info["internal_state"] = "INTEGRATED"
+            task_info["internal_state"] = "VERIFIED_INTEGRATED"
             task_info["integration_completed_utc"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
             task_info["coordinator_head_post_merge"] = post_merge
             task_info["cleanup_status"] = "CLEANUP_PENDING"
+            state["coordinator_verified_head"] = post_merge
+            state["coordinator_verified_head_utc"] = task_info["integration_completed_utc"]
 
             integ_event = {
                 "domain": "ENGINEERING_PLATFORM_V2",

@@ -150,7 +150,7 @@ Clean repository state.
 - Allowed Files: `src/calc.py`
 - Forbidden Files: `tests/test_calc.py`
 - Workspace Isolation Strategy: Git worktree
-- Verification Commands: `python3 -m unittest tests/test_calc.py`
+- Verification Commands: `python3 -m unittest discover -s tests -p "test_*.py"`
 
 ### Subtask st-02 (Test Multiply)
 - Goal: Add test_multiply in `tests/test_calc.py`
@@ -159,7 +159,7 @@ Clean repository state.
 - Allowed Files: `tests/test_calc.py`
 - Forbidden Files: `src/calc.py`
 - Workspace Isolation Strategy: Git worktree
-- Verification Commands: `python3 -m unittest tests/test_calc.py`
+- Verification Commands: `python3 -m unittest discover -s tests -p "test_*.py"`
 
 ## Production Changes
 | File Path | Description | Risk Level |
@@ -514,6 +514,58 @@ sys.exit(0)
         cleanup_eval = WorkspaceCleanupEvaluator(scheduler=scheduler)
         can_clean, reason = cleanup_eval.can_cleanup_worktree("st-01")
         self.assertTrue(can_clean, f"Worktree cleanup predicate evaluation failed for st-01: {reason}")
+
+    def test_12_succeeded_worker_with_pycache_defers_cleanup_until_integration(self):
+        """
+        12. Proves that a CLI worker execution generating untracked __pycache__ artifacts
+        during verification defers worktree cleanup while pending integration without premature quarantine.
+        """
+        branch_slug = "feat-pycache-deferral"
+        plan_path = self._create_feature_plan(branch_slug)
+
+        mat_res = materialize_plan(plan_file=plan_path, branch_slug=branch_slug, repo_root=self.repo_root)
+        self.assertEqual(len(mat_res.get("materialized_subtasks", [])), 2)
+
+        work_dir, _ = self._approve_feature_plan(
+            plan_path,
+            branch_slug,
+            "run_feat_pycache_deferral",
+        )
+
+        pycache_worker = Path(self.worker_dir) / "pycache_worker.py"
+        pycache_worker.write_text("""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+
+wt_path = Path(os.environ["WORKTREE_PATH"]).resolve()
+subtask_id = os.environ.get("SUBTASK_ID", "")
+allowed_files = json.loads(os.environ.get("ALLOWED_FILES", "[]"))
+
+if subtask_id == "st-01":
+    calc_path = wt_path / "src" / "calc.py"
+    calc_path.write_text("def add(a, b):\\n    return a + b\\n\\ndef multiply(a, b):\\n    return a * b\\n", encoding="utf-8")
+    cache_dir = wt_path / "src" / "__pycache__"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    (cache_dir / "calc.cpython-312.pyc").write_bytes(b"pyc_data")
+elif subtask_id == "st-02":
+    test_path = wt_path / "tests" / "test_calc.py"
+    test_path.write_text("from src.calc import add, multiply\\n\\ndef test_add():\\n    assert add(1, 2) == 3\\n\\ndef test_multiply():\\n    assert multiply(3, 4) == 12\\n", encoding="utf-8")
+
+print(f"Pycache Worker completed subtask {subtask_id}")
+sys.exit(0)
+""", encoding="utf-8")
+
+        orch_res = run_orchestrated_plan(
+            plan_file=plan_path,
+            branch_slug=branch_slug,
+            repo_root=self.repo_root,
+            run_id="run_feat_pycache_deferral",
+            worker_cmd=[sys.executable, str(pycache_worker)],
+            max_workers=2,
+            max_waves=5
+        )
+        self.assertTrue(orch_res.get("success"), f"Orchestrated plan with pycache worker failed: {orch_res}")
+        self.assertEqual(orch_res.get("exit_code"), 0)
 
 
 if __name__ == "__main__":

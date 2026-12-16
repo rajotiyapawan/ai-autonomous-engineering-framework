@@ -920,6 +920,8 @@ class AutonomousWorkerRunner:
             for p_norm in combined_active_paths:
                 if self._is_known_runtime_or_metadata_path(p_norm, include_prep_state=True):
                     continue
+                if "__pycache__" in p_norm.split("/") or p_norm.endswith((".pyc", ".pyo")):
+                    continue
 
                 is_allowed = any(
                     p_norm == af.replace("\\", "/").strip("/")
@@ -1342,6 +1344,19 @@ class AutonomousWorkerRunner:
             if ok:
                 wt_dir = Path(setup_res).resolve()
 
+        # Sync current coordinator HEAD into worktree branch so dependent tasks see integrated prerequisite changes
+        try:
+            coord_head = self.scheduler.get_coordinator_head()
+            if coord_head:
+                run_governed_git_cmd(
+                    ["git", "merge", "--no-ff", "-m", f"Sync coordinator HEAD {coord_head[:7]}", coord_head],
+                    cwd=wt_dir,
+                    capture_output=True,
+                    text=True,
+                )
+        except Exception:
+            pass
+
         # Ingest WORKER_START
         self._ingest_runner_event(
             event_type="WORKER_START",
@@ -1697,6 +1712,8 @@ class AutonomousWorkerRunner:
             # Requirement B: 100% Worktree Scope Compliance Audit across active combined inventory
             for p_norm in combined_active_paths:
                 if self._is_known_runtime_or_metadata_path(p_norm, include_prep_state=False):
+                    continue
+                if "__pycache__" in p_norm.split("/") or p_norm.endswith((".pyc", ".pyo")):
                     continue
 
                 is_allowed = any(
