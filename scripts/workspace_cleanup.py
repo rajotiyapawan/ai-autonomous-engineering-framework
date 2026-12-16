@@ -17,8 +17,13 @@ import os
 import shutil
 import tempfile
 import uuid
+import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+REPO_PKG_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_PKG_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_PKG_ROOT))
 
 from scripts.project_contract import (
     ProjectConfig,
