@@ -2109,14 +2109,28 @@ def _read_secure_approval_key(key_path):
                     raise ValueError(f"ERR_APPROVAL_KEY_UNREADABLE: Cannot securely close approval key file descriptor for '{key_path}': {close_exc}") from close_exc
 
 
-def _set_windows_file_owner_to_token_user(fd, key_path):
+def _safe_create_secure_file(path_obj):
+    path_str = str(path_obj)
     if os.name != "nt":
-        return
+        no_follow = getattr(os, "O_NOFOLLOW", 0)
+        o_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_BINARY"):
+            o_flags |= os.O_BINARY
+        if no_follow:
+            o_flags |= no_follow
+        fd = os.open(path_str, o_flags, 0o600)
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        return fd
+
     import ctypes
     from ctypes import wintypes
+    import msvcrt
 
-    SE_FILE_OBJECT = 1
-    OWNER_SECURITY_INFORMATION = 0x00000001
+    GENERIC_WRITE = 0x40000000
+    WRITE_OWNER = 0x00040000
+    CREATE_NEW = 1
+    FILE_ATTRIBUTE_NORMAL = 0x80
     TokenUser = 1
     TOKEN_QUERY = 0x0008
 
@@ -2127,52 +2141,113 @@ def _set_windows_file_owner_to_token_user(fd, key_path):
     kernel32.GetCurrentProcess.restype = wintypes.HANDLE
     kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     kernel32.CloseHandle.restype = wintypes.BOOL
+
     advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.PHANDLE]
     advapi32.OpenProcessToken.restype = wintypes.BOOL
     advapi32.GetTokenInformation.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD, wintypes.PDWORD]
     advapi32.GetTokenInformation.restype = wintypes.BOOL
-    advapi32.SetSecurityInfo.argtypes = [
-        wintypes.HANDLE,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-    ]
-    advapi32.SetSecurityInfo.restype = wintypes.DWORD
 
-    h_file = msvcrt.get_osfhandle(fd) if hasattr(msvcrt, "get_osfhandle") else kernel32._get_osfhandle(fd)
+    advapi32.InitializeSecurityDescriptor.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+    advapi32.InitializeSecurityDescriptor.restype = wintypes.BOOL
+
+    advapi32.SetSecurityDescriptorOwner.argtypes = [ctypes.c_void_p, ctypes.c_void_p, wintypes.BOOL]
+    advapi32.SetSecurityDescriptorOwner.restype = wintypes.BOOL
+
+    advapi32.SetSecurityDescriptorDacl.argtypes = [ctypes.c_void_p, wintypes.BOOL, ctypes.c_void_p, wintypes.BOOL]
+    advapi32.SetSecurityDescriptorDacl.restype = wintypes.BOOL
+
+    advapi32.InitializeAcl.argtypes = [ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD]
+    advapi32.InitializeAcl.restype = wintypes.BOOL
+
+    advapi32.AddAccessAllowedAce.argtypes = [ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p]
+    advapi32.AddAccessAllowedAce.restype = wintypes.BOOL
+
+    kernel32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE
+    ]
+    kernel32.CreateFileW.restype = wintypes.HANDLE
 
     h_token = wintypes.HANDLE()
     if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), TOKEN_QUERY, ctypes.byref(h_token)):
-        err_code = ctypes.get_last_error()
-        err_msg = ctypes.FormatError(err_code)
-        raise ValueError(f"ERR_APPROVAL_KEY_SECURE_PERMISSIONS_UNAVAILABLE: Cannot open process token to set owner for '{key_path}' (Win32 Error {err_code}: {err_msg})")
+        err = ctypes.get_last_error()
+        raise ValueError(f"ERR_APPROVAL_KEY_SECURE_PERMISSIONS_UNAVAILABLE: Cannot open process token (Win32 Error {err})")
 
     try:
         cb = wintypes.DWORD(0)
         advapi32.GetTokenInformation(h_token, TokenUser, None, 0, ctypes.byref(cb))
         buf = ctypes.create_string_buffer(cb.value)
         if not advapi32.GetTokenInformation(h_token, TokenUser, buf, cb, ctypes.byref(cb)):
-            err_code = ctypes.get_last_error()
-            err_msg = ctypes.FormatError(err_code)
-            raise ValueError(f"ERR_APPROVAL_KEY_SECURE_PERMISSIONS_UNAVAILABLE: Cannot retrieve token user information to set owner for '{key_path}' (Win32 Error {err_code}: {err_msg})")
+            err = ctypes.get_last_error()
+            raise ValueError(f"ERR_APPROVAL_KEY_SECURE_PERMISSIONS_UNAVAILABLE: Cannot retrieve TokenUser (Win32 Error {err})")
 
         token_user_sid = ctypes.cast(buf, ctypes.POINTER(wintypes.LPVOID)).contents.value
 
-        res = advapi32.SetSecurityInfo(
-            wintypes.HANDLE(h_file),
-            SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION,
-            token_user_sid,
-            None,
-            None,
+        class SECURITY_DESCRIPTOR(ctypes.Structure):
+            _fields_ = [
+                ("Revision", wintypes.BYTE),
+                ("Sbz1", wintypes.BYTE),
+                ("Control", wintypes.WORD),
+                ("Owner", ctypes.c_void_p),
+                ("Group", ctypes.c_void_p),
+                ("Dacl", ctypes.c_void_p),
+                ("Sacl", ctypes.c_void_p),
+            ]
+
+        sd = SECURITY_DESCRIPTOR()
+        if not advapi32.InitializeSecurityDescriptor(ctypes.byref(sd), 1):
+            err = ctypes.get_last_error()
+            raise ValueError(f"ERR_APPROVAL_KEY_SECURE_PERMISSIONS_UNAVAILABLE: InitializeSecurityDescriptor failed (Win32 Error {err})")
+
+        if not advapi32.SetSecurityDescriptorOwner(ctypes.byref(sd), token_user_sid, False):
+            err = ctypes.get_last_error()
+            raise ValueError(f"ERR_APPROVAL_KEY_SECURE_PERMISSIONS_UNAVAILABLE: SetSecurityDescriptorOwner failed (Win32 Error {err})")
+
+        acl_buf = ctypes.create_string_buffer(1024)
+        if not advapi32.InitializeAcl(acl_buf, 1024, 2):
+            err = ctypes.get_last_error()
+            raise ValueError(f"ERR_APPROVAL_KEY_SECURE_PERMISSIONS_UNAVAILABLE: InitializeAcl failed (Win32 Error {err})")
+
+        if not advapi32.AddAccessAllowedAce(acl_buf, 2, 0x1F01FF, token_user_sid):
+            err = ctypes.get_last_error()
+            raise ValueError(f"ERR_APPROVAL_KEY_SECURE_PERMISSIONS_UNAVAILABLE: AddAccessAllowedAce failed (Win32 Error {err})")
+
+        if not advapi32.SetSecurityDescriptorDacl(ctypes.byref(sd), True, acl_buf, False):
+            err = ctypes.get_last_error()
+            raise ValueError(f"ERR_APPROVAL_KEY_SECURE_PERMISSIONS_UNAVAILABLE: SetSecurityDescriptorDacl failed (Win32 Error {err})")
+
+        class SECURITY_ATTRIBUTES(ctypes.Structure):
+            _fields_ = [
+                ("nLength", wintypes.DWORD),
+                ("lpSecurityDescriptor", ctypes.c_void_p),
+                ("bInheritHandle", wintypes.BOOL),
+            ]
+
+        sa = SECURITY_ATTRIBUTES(ctypes.sizeof(SECURITY_ATTRIBUTES), ctypes.addressof(sd), False)
+
+        h_file = kernel32.CreateFileW(
+            path_str,
+            GENERIC_WRITE | WRITE_OWNER,
+            0,
+            ctypes.byref(sa),
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
             None
         )
-        if res != 0:
-            err_msg = ctypes.FormatError(res)
-            raise ValueError(f"ERR_APPROVAL_KEY_SECURE_PERMISSIONS_UNAVAILABLE: Cannot set file owner to token user for '{key_path}' (Win32 Error {res}: {err_msg})")
+
+        if h_file == wintypes.HANDLE(-1).value or h_file is None or h_file == -1:
+            err = ctypes.get_last_error()
+            if err == 80:
+                raise FileExistsError(f"File already exists: {path_str}")
+            raise OSError(f"CreateFileW failed (Win32 Error {err})")
+
+        fd = msvcrt.open_osfhandle(h_file, os.O_WRONLY | os.O_BINARY)
+        return fd
     finally:
         try:
             kernel32.CloseHandle(h_token)
@@ -2212,23 +2287,12 @@ def _get_or_provision_approval_key(repo_root=None, create_if_missing=False):
     new_key = secrets.token_bytes(32)
     fd = None
     created = False
-    o_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-    if hasattr(os, "O_BINARY"):
-        o_flags |= os.O_BINARY
-    if no_follow:
-        o_flags |= no_follow
 
     try:
-        fd = os.open(
-            str(key_path),
-            o_flags,
-            0o600,
-        )
+        fd = _safe_create_secure_file(key_path)
         created = True
-        if hasattr(os, "fchmod"):
+        if hasattr(os, "fchmod") and os.name != "nt":
             os.fchmod(fd, 0o600)
-        if os.name == "nt":
-            _set_windows_file_owner_to_token_user(fd, key_path)
         _validate_approval_key_fd(fd, key_path)
         written = 0
         while written < len(new_key):
