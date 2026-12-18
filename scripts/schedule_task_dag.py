@@ -2109,6 +2109,77 @@ def _read_secure_approval_key(key_path):
                     raise ValueError(f"ERR_APPROVAL_KEY_UNREADABLE: Cannot securely close approval key file descriptor for '{key_path}': {close_exc}") from close_exc
 
 
+def _set_windows_file_owner_to_token_user(fd, key_path):
+    if os.name != "nt":
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    SE_FILE_OBJECT = 1
+    OWNER_SECURITY_INFORMATION = 0x00000001
+    TokenUser = 1
+    TOKEN_QUERY = 0x0008
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+
+    kernel32.GetCurrentProcess.argtypes = []
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.PHANDLE]
+    advapi32.OpenProcessToken.restype = wintypes.BOOL
+    advapi32.GetTokenInformation.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD, wintypes.PDWORD]
+    advapi32.GetTokenInformation.restype = wintypes.BOOL
+    advapi32.SetSecurityInfo.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    advapi32.SetSecurityInfo.restype = wintypes.DWORD
+
+    h_file = msvcrt.get_osfhandle(fd) if hasattr(msvcrt, "get_osfhandle") else kernel32._get_osfhandle(fd)
+
+    h_token = wintypes.HANDLE()
+    if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), TOKEN_QUERY, ctypes.byref(h_token)):
+        err_code = ctypes.get_last_error()
+        err_msg = ctypes.FormatError(err_code)
+        raise ValueError(f"ERR_APPROVAL_KEY_SECURE_PERMISSIONS_UNAVAILABLE: Cannot open process token to set owner for '{key_path}' (Win32 Error {err_code}: {err_msg})")
+
+    try:
+        cb = wintypes.DWORD(0)
+        advapi32.GetTokenInformation(h_token, TokenUser, None, 0, ctypes.byref(cb))
+        buf = ctypes.create_string_buffer(cb.value)
+        if not advapi32.GetTokenInformation(h_token, TokenUser, buf, cb, ctypes.byref(cb)):
+            err_code = ctypes.get_last_error()
+            err_msg = ctypes.FormatError(err_code)
+            raise ValueError(f"ERR_APPROVAL_KEY_SECURE_PERMISSIONS_UNAVAILABLE: Cannot retrieve token user information to set owner for '{key_path}' (Win32 Error {err_code}: {err_msg})")
+
+        token_user_sid = ctypes.cast(buf, ctypes.POINTER(wintypes.LPVOID)).contents.value
+
+        res = advapi32.SetSecurityInfo(
+            wintypes.HANDLE(h_file),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            token_user_sid,
+            None,
+            None,
+            None
+        )
+        if res != 0:
+            err_msg = ctypes.FormatError(res)
+            raise ValueError(f"ERR_APPROVAL_KEY_SECURE_PERMISSIONS_UNAVAILABLE: Cannot set file owner to token user for '{key_path}' (Win32 Error {res}: {err_msg})")
+    finally:
+        try:
+            kernel32.CloseHandle(h_token)
+        except Exception:
+            pass
+
+
 def _get_or_provision_approval_key(repo_root=None, create_if_missing=False):
     if repo_root is None:
         try:
@@ -2156,6 +2227,8 @@ def _get_or_provision_approval_key(repo_root=None, create_if_missing=False):
         created = True
         if hasattr(os, "fchmod"):
             os.fchmod(fd, 0o600)
+        if os.name == "nt":
+            _set_windows_file_owner_to_token_user(fd, key_path)
         _validate_approval_key_fd(fd, key_path)
         written = 0
         while written < len(new_key):
@@ -2508,6 +2581,8 @@ def sign_manifest_with_user_confirmation(
         )
         if hasattr(os, "fchmod"):
             os.fchmod(fd, 0o600)
+        if os.name == "nt":
+            _set_windows_file_owner_to_token_user(fd, temp_manifest)
         _validate_approval_key_fd(fd, temp_manifest)
         written = 0
         while written < len(payload):
