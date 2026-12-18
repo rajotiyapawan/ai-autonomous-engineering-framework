@@ -2632,21 +2632,9 @@ def sign_manifest_with_user_confirmation(
                 "The platform cannot safely create a non-symlink manifest."
             )
 
-        o_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-        if hasattr(os, "O_BINARY"):
-            o_flags |= os.O_BINARY
-        if no_follow:
-            o_flags |= no_follow
-
-        fd = os.open(
-            str(temp_manifest),
-            o_flags,
-            0o600,
-        )
-        if hasattr(os, "fchmod"):
+        fd = _safe_create_secure_file(temp_manifest)
+        if hasattr(os, "fchmod") and os.name != "nt":
             os.fchmod(fd, 0o600)
-        if os.name == "nt":
-            _set_windows_file_owner_to_token_user(fd, temp_manifest)
         _validate_approval_key_fd(fd, temp_manifest)
         written = 0
         while written < len(payload):
