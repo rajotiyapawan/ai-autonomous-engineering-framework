@@ -43,12 +43,14 @@ Tests security hardening requirements:
 
 import argparse
 import concurrent.futures
+import contextlib
 import datetime
 import hashlib
 import hmac
 import io
 import json
 import os
+import pathlib
 import secrets
 import subprocess
 import sys
@@ -57,6 +59,22 @@ import time
 import unittest
 import uuid
 from pathlib import Path
+from unittest.mock import patch
+
+def _mock_path_new(cls, *args, **kwargs):
+    if cls is Path:
+        cls = pathlib.PosixPath
+    return cls._from_parts(args)
+
+@contextlib.contextmanager
+def _mock_win32_os_context():
+    patches = [patch("os.name", "nt")]
+    if os.name != "nt":
+        patches.append(patch.object(Path, "__new__", _mock_path_new))
+    with contextlib.ExitStack() as stack:
+        for p in patches:
+            stack.enter_context(p)
+        yield
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = REPO_ROOT / "scripts"
@@ -99,6 +117,14 @@ class _ApprovalChallengeInput:
 
 
 class TestTrustedHumanApproval(unittest.TestCase):
+
+    def setUp(self):
+        super().setUp()
+        self._orig_os_name = os.name
+
+    def tearDown(self):
+        os.name = self._orig_os_name
+        super().tearDown()
 
     def _setup_workspace(self, tmpdir, task_id="ST-01", branch_slug="test-branch", user_secret=DEFAULT_HEX_SECRET):
         repo_root = Path(tmpdir)
@@ -2081,7 +2107,7 @@ Shared
         def mock_windll_reparse(name, **kwargs):
             return FakeKernel32Reparse()
 
-        with patch("os.name", "nt"), \
+        with _mock_win32_os_context(), \
              patch("pathlib.Path.is_symlink", return_value=False), \
              patch("os.path.islink", return_value=False), \
              patch("os.lstat", return_value=MockStat(stat.S_IFREG | 0o600)), \
@@ -2102,7 +2128,7 @@ Shared
         def mock_windll_normal(name, **kwargs):
             return FakeKernel32Normal()
 
-        with patch("os.name", "nt"), \
+        with _mock_win32_os_context(), \
              patch("pathlib.Path.is_symlink", return_value=False), \
              patch("os.path.islink", return_value=False), \
              patch("os.lstat", return_value=MockStat(stat.S_IFREG | 0o600)), \
@@ -2123,7 +2149,7 @@ Shared
         def mock_windll_invalid(name, **kwargs):
             return FakeKernel32Invalid()
 
-        with patch("os.name", "nt"), \
+        with _mock_win32_os_context(), \
              patch("pathlib.Path.is_symlink", return_value=False), \
              patch("os.path.islink", return_value=False), \
              patch("os.lstat", return_value=MockStat(stat.S_IFREG | 0o600)), \
@@ -2143,7 +2169,7 @@ Shared
         def mock_windll_fault(name, **kwargs):
             return FakeKernel32Fault()
 
-        with patch("os.name", "nt"), \
+        with _mock_win32_os_context(), \
              patch("pathlib.Path.is_symlink", return_value=False), \
              patch("os.path.islink", return_value=False), \
              patch("os.lstat", return_value=MockStat(stat.S_IFREG | 0o600)), \
@@ -2297,7 +2323,7 @@ Shared
         # 1. Successful enablement, CreateFileW success, privilege restoration, token cleanup
         ker_ok = MockKernel32()
         adv_ok = MockAdvApi32(ker_ok)
-        with patch("os.name", "nt"), \
+        with _mock_win32_os_context(), \
              patch("ctypes.WinDLL", side_effect=lambda name, **kw: adv_ok if "advapi" in name.lower() else ker_ok, create=True), \
              patch.dict("sys.modules", {"msvcrt": MockMsvcrt()}):
             fd = _safe_create_secure_file("test_key.key")
@@ -2308,7 +2334,7 @@ Shared
         # 2. Immediate ERROR_NOT_ALL_ASSIGNED handling
         ker_naa = MockKernel32()
         adv_naa = MockAdvApi32(ker_naa, not_all_assigned=True)
-        with patch("os.name", "nt"), \
+        with _mock_win32_os_context(), \
              patch("ctypes.WinDLL", side_effect=lambda name, **kw: adv_naa if "advapi" in name.lower() else ker_naa, create=True), \
              patch.dict("sys.modules", {"msvcrt": MockMsvcrt()}):
             with self.assertRaises(ValueError) as ctx:
@@ -2319,7 +2345,7 @@ Shared
         # 3. Privilege restoration when CreateFileW fails
         ker_cfail = MockKernel32(create_fail=True)
         adv_cfail = MockAdvApi32(ker_cfail)
-        with patch("os.name", "nt"), \
+        with _mock_win32_os_context(), \
              patch("ctypes.WinDLL", side_effect=lambda name, **kw: adv_cfail if "advapi" in name.lower() else ker_cfail, create=True), \
              patch.dict("sys.modules", {"msvcrt": MockMsvcrt()}):
             with self.assertRaises(OSError):
@@ -2330,7 +2356,7 @@ Shared
         # 4. Restoration failure handling (fails closed without silent success)
         ker_rfail = MockKernel32()
         adv_rfail = MockAdvApi32(ker_rfail, restore_fail=True)
-        with patch("os.name", "nt"), \
+        with _mock_win32_os_context(), \
              patch("ctypes.WinDLL", side_effect=lambda name, **kw: adv_rfail if "advapi" in name.lower() else ker_rfail, create=True), \
              patch.dict("sys.modules", {"msvcrt": MockMsvcrt()}):
             with self.assertRaises(ValueError) as ctx:
@@ -2372,20 +2398,22 @@ Shared
         sync_adv = SyncAdvApi(execution_order)
         threads = []
         def worker(idx):
-            with patch("os.name", "nt"), \
-                 patch("ctypes.WinDLL", side_effect=lambda name, **kw: sync_adv if "advapi" in name.lower() else sync_ker, create=True), \
-                 patch.dict("sys.modules", {"msvcrt": MockMsvcrt()}):
-                try:
-                    _safe_create_secure_file(f"concurrent_{idx}.key")
-                except Exception:
-                    pass
+            try:
+                _safe_create_secure_file(f"concurrent_{idx}.key")
+            except Exception:
+                pass
 
         for i in range(3):
             t = threading.Thread(target=worker, args=(i,))
             threads.append(t)
-            t.start()
-        for t in threads:
-            t.join()
+
+        with _mock_win32_os_context(), \
+             patch("ctypes.WinDLL", side_effect=lambda name, **kw: sync_adv if "advapi" in name.lower() else sync_ker, create=True), \
+             patch.dict("sys.modules", {"msvcrt": MockMsvcrt()}):
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
         self.assertGreater(len(execution_order), 0)
 
 
