@@ -2109,6 +2109,9 @@ def _read_secure_approval_key(key_path):
                     raise ValueError(f"ERR_APPROVAL_KEY_UNREADABLE: Cannot securely close approval key file descriptor for '{key_path}': {close_exc}") from close_exc
 
 
+_privilege_lock = threading.Lock()
+
+
 def _safe_create_secure_file(path_obj):
     path_str = str(path_obj)
     if os.name != "nt":
@@ -2133,6 +2136,9 @@ def _safe_create_secure_file(path_obj):
     FILE_ATTRIBUTE_NORMAL = 0x80
     TokenUser = 1
     TOKEN_QUERY = 0x0008
+    TOKEN_ADJUST_PRIVILEGES = 0x0020
+    SE_PRIVILEGE_ENABLED = 0x00000002
+    ERROR_NOT_ALL_ASSIGNED = 1300
 
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
@@ -2146,6 +2152,28 @@ def _safe_create_secure_file(path_obj):
     advapi32.OpenProcessToken.restype = wintypes.BOOL
     advapi32.GetTokenInformation.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD, wintypes.PDWORD]
     advapi32.GetTokenInformation.restype = wintypes.BOOL
+
+    class LUID(ctypes.Structure):
+        _fields_ = [("LowPart", wintypes.DWORD), ("HighPart", wintypes.LONG)]
+
+    class LUID_AND_ATTRIBUTES(ctypes.Structure):
+        _fields_ = [("Luid", LUID), ("Attributes", wintypes.DWORD)]
+
+    class TOKEN_PRIVILEGES(ctypes.Structure):
+        _fields_ = [("PrivilegeCount", wintypes.DWORD), ("Privileges", LUID_AND_ATTRIBUTES * 1)]
+
+    advapi32.LookupPrivilegeValueW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.POINTER(LUID)]
+    advapi32.LookupPrivilegeValueW.restype = wintypes.BOOL
+
+    advapi32.AdjustTokenPrivileges.argtypes = [
+        wintypes.HANDLE,
+        wintypes.BOOL,
+        ctypes.POINTER(TOKEN_PRIVILEGES),
+        wintypes.DWORD,
+        ctypes.POINTER(TOKEN_PRIVILEGES),
+        ctypes.POINTER(wintypes.DWORD)
+    ]
+    advapi32.AdjustTokenPrivileges.restype = wintypes.BOOL
 
     advapi32.InitializeSecurityDescriptor.argtypes = [ctypes.c_void_p, wintypes.DWORD]
     advapi32.InitializeSecurityDescriptor.restype = wintypes.BOOL
@@ -2173,86 +2201,151 @@ def _safe_create_secure_file(path_obj):
     ]
     kernel32.CreateFileW.restype = wintypes.HANDLE
 
-    h_token = wintypes.HANDLE()
-    if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), TOKEN_QUERY, ctypes.byref(h_token)):
-        err = ctypes.get_last_error()
-        raise ValueError(f"ERR_APPROVAL_KEY_SECURE_PERMISSIONS_UNAVAILABLE: Cannot open process token (Win32 Error {err})")
-
-    try:
-        cb = wintypes.DWORD(0)
-        advapi32.GetTokenInformation(h_token, TokenUser, None, 0, ctypes.byref(cb))
-        buf = ctypes.create_string_buffer(cb.value)
-        if not advapi32.GetTokenInformation(h_token, TokenUser, buf, cb, ctypes.byref(cb)):
-            err = ctypes.get_last_error()
-            raise ValueError(f"ERR_APPROVAL_KEY_SECURE_PERMISSIONS_UNAVAILABLE: Cannot retrieve TokenUser (Win32 Error {err})")
-
-        token_user_sid = ctypes.cast(buf, ctypes.POINTER(wintypes.LPVOID)).contents.value
-
-        class SECURITY_DESCRIPTOR(ctypes.Structure):
-            _fields_ = [
-                ("Revision", wintypes.BYTE),
-                ("Sbz1", wintypes.BYTE),
-                ("Control", wintypes.WORD),
-                ("Owner", ctypes.c_void_p),
-                ("Group", ctypes.c_void_p),
-                ("Dacl", ctypes.c_void_p),
-                ("Sacl", ctypes.c_void_p),
-            ]
-
-        sd = SECURITY_DESCRIPTOR()
-        if not advapi32.InitializeSecurityDescriptor(ctypes.byref(sd), 1):
-            err = ctypes.get_last_error()
-            raise ValueError(f"ERR_APPROVAL_KEY_SECURE_PERMISSIONS_UNAVAILABLE: InitializeSecurityDescriptor failed (Win32 Error {err})")
-
-        if not advapi32.SetSecurityDescriptorOwner(ctypes.byref(sd), token_user_sid, False):
-            err = ctypes.get_last_error()
-            raise ValueError(f"ERR_APPROVAL_KEY_SECURE_PERMISSIONS_UNAVAILABLE: SetSecurityDescriptorOwner failed (Win32 Error {err})")
-
-        acl_buf = ctypes.create_string_buffer(1024)
-        if not advapi32.InitializeAcl(acl_buf, 1024, 2):
-            err = ctypes.get_last_error()
-            raise ValueError(f"ERR_APPROVAL_KEY_SECURE_PERMISSIONS_UNAVAILABLE: InitializeAcl failed (Win32 Error {err})")
-
-        if not advapi32.AddAccessAllowedAce(acl_buf, 2, 0x1F01FF, token_user_sid):
-            err = ctypes.get_last_error()
-            raise ValueError(f"ERR_APPROVAL_KEY_SECURE_PERMISSIONS_UNAVAILABLE: AddAccessAllowedAce failed (Win32 Error {err})")
-
-        if not advapi32.SetSecurityDescriptorDacl(ctypes.byref(sd), True, acl_buf, False):
-            err = ctypes.get_last_error()
-            raise ValueError(f"ERR_APPROVAL_KEY_SECURE_PERMISSIONS_UNAVAILABLE: SetSecurityDescriptorDacl failed (Win32 Error {err})")
-
-        class SECURITY_ATTRIBUTES(ctypes.Structure):
-            _fields_ = [
-                ("nLength", wintypes.DWORD),
-                ("lpSecurityDescriptor", ctypes.c_void_p),
-                ("bInheritHandle", wintypes.BOOL),
-            ]
-
-        sa = SECURITY_ATTRIBUTES(ctypes.sizeof(SECURITY_ATTRIBUTES), ctypes.addressof(sd), False)
-
-        h_file = kernel32.CreateFileW(
-            path_str,
-            GENERIC_WRITE | WRITE_OWNER,
-            0,
-            ctypes.byref(sa),
-            CREATE_NEW,
-            FILE_ATTRIBUTE_NORMAL,
-            None
-        )
-
-        if h_file == wintypes.HANDLE(-1).value or h_file is None or h_file == -1:
-            err = ctypes.get_last_error()
-            if err == 80:
-                raise FileExistsError(f"File already exists: {path_str}")
-            raise OSError(f"CreateFileW failed (Win32 Error {err})")
-
-        fd = msvcrt.open_osfhandle(h_file, os.O_WRONLY | os.O_BINARY)
-        return fd
-    finally:
+    def _safe_get_last_error():
         try:
-            kernel32.CloseHandle(h_token)
+            return kernel32.GetLastError()
         except Exception:
-            pass
+            try:
+                return ctypes.get_last_error()
+            except Exception:
+                return 0
+
+    with _privilege_lock:
+        h_token = wintypes.HANDLE()
+        if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES, ctypes.byref(h_token)):
+            err = _safe_get_last_error()
+            raise ValueError(f"ERR_APPROVAL_KEY_SECURE_PERMISSIONS_UNAVAILABLE: Cannot open process token (Win32 Error {err})")
+
+        tp_prev = TOKEN_PRIVILEGES()
+        privilege_adjusted = False
+        primary_ex = None
+        try:
+            luid = LUID()
+            if not advapi32.LookupPrivilegeValueW(None, "SeRestorePrivilege", ctypes.byref(luid)):
+                err = _safe_get_last_error()
+                raise ValueError(f"ERR_APPROVAL_KEY_SECURE_PERMISSIONS_UNAVAILABLE: LookupPrivilegeValueW failed (Win32 Error {err})")
+
+            tp_new = TOKEN_PRIVILEGES()
+            tp_new.PrivilegeCount = 1
+            tp_new.Privileges[0].Luid = luid
+            tp_new.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED
+
+            return_length = wintypes.DWORD(ctypes.sizeof(tp_prev))
+            res = advapi32.AdjustTokenPrivileges(
+                h_token,
+                False,
+                ctypes.byref(tp_new),
+                ctypes.sizeof(tp_new),
+                ctypes.byref(tp_prev),
+                ctypes.byref(return_length)
+            )
+            if not res:
+                err = _safe_get_last_error()
+                raise ValueError(f"ERR_APPROVAL_KEY_SECURE_PERMISSIONS_UNAVAILABLE: AdjustTokenPrivileges failed (Win32 Error {err})")
+
+            err_code = _safe_get_last_error()
+            if err_code == ERROR_NOT_ALL_ASSIGNED:
+                raise ValueError("ERR_APPROVAL_KEY_SECURE_PERMISSIONS_UNAVAILABLE: SeRestorePrivilege could not be assigned (ERROR_NOT_ALL_ASSIGNED)")
+            privilege_adjusted = True
+
+            cb = wintypes.DWORD(0)
+            advapi32.GetTokenInformation(h_token, TokenUser, None, 0, ctypes.byref(cb))
+            buf = ctypes.create_string_buffer(cb.value)
+            if not advapi32.GetTokenInformation(h_token, TokenUser, buf, cb, ctypes.byref(cb)):
+                err = _safe_get_last_error()
+                raise ValueError(f"ERR_APPROVAL_KEY_SECURE_PERMISSIONS_UNAVAILABLE: Cannot retrieve TokenUser (Win32 Error {err})")
+
+            token_user_sid = ctypes.cast(buf, ctypes.POINTER(wintypes.LPVOID)).contents.value
+
+            class SECURITY_DESCRIPTOR(ctypes.Structure):
+                _fields_ = [
+                    ("Revision", wintypes.BYTE),
+                    ("Sbz1", wintypes.BYTE),
+                    ("Control", wintypes.WORD),
+                    ("Owner", ctypes.c_void_p),
+                    ("Group", ctypes.c_void_p),
+                    ("Dacl", ctypes.c_void_p),
+                    ("Sacl", ctypes.c_void_p),
+                ]
+
+            sd = SECURITY_DESCRIPTOR()
+            if not advapi32.InitializeSecurityDescriptor(ctypes.byref(sd), 1):
+                err = _safe_get_last_error()
+                raise ValueError(f"ERR_APPROVAL_KEY_SECURE_PERMISSIONS_UNAVAILABLE: InitializeSecurityDescriptor failed (Win32 Error {err})")
+
+            if not advapi32.SetSecurityDescriptorOwner(ctypes.byref(sd), token_user_sid, False):
+                err = _safe_get_last_error()
+                raise ValueError(f"ERR_APPROVAL_KEY_SECURE_PERMISSIONS_UNAVAILABLE: SetSecurityDescriptorOwner failed (Win32 Error {err})")
+
+            acl_buf = ctypes.create_string_buffer(1024)
+            if not advapi32.InitializeAcl(acl_buf, 1024, 2):
+                err = _safe_get_last_error()
+                raise ValueError(f"ERR_APPROVAL_KEY_SECURE_PERMISSIONS_UNAVAILABLE: InitializeAcl failed (Win32 Error {err})")
+
+            if not advapi32.AddAccessAllowedAce(acl_buf, 2, 0x1F01FF, token_user_sid):
+                err = _safe_get_last_error()
+                raise ValueError(f"ERR_APPROVAL_KEY_SECURE_PERMISSIONS_UNAVAILABLE: AddAccessAllowedAce failed (Win32 Error {err})")
+
+            if not advapi32.SetSecurityDescriptorDacl(ctypes.byref(sd), True, acl_buf, False):
+                err = _safe_get_last_error()
+                raise ValueError(f"ERR_APPROVAL_KEY_SECURE_PERMISSIONS_UNAVAILABLE: SetSecurityDescriptorDacl failed (Win32 Error {err})")
+
+            class SECURITY_ATTRIBUTES(ctypes.Structure):
+                _fields_ = [
+                    ("nLength", wintypes.DWORD),
+                    ("lpSecurityDescriptor", ctypes.c_void_p),
+                    ("bInheritHandle", wintypes.BOOL),
+                ]
+
+            sa = SECURITY_ATTRIBUTES(ctypes.sizeof(SECURITY_ATTRIBUTES), ctypes.addressof(sd), False)
+
+            h_file = kernel32.CreateFileW(
+                path_str,
+                GENERIC_WRITE | WRITE_OWNER,
+                0,
+                ctypes.byref(sa),
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL,
+                None
+            )
+
+            if h_file == wintypes.HANDLE(-1).value or h_file is None or h_file == -1:
+                err = _safe_get_last_error()
+                if err == 80:
+                    raise FileExistsError(f"File already exists: {path_str}")
+                raise OSError(f"CreateFileW failed (Win32 Error {err})")
+
+            fd = msvcrt.open_osfhandle(h_file, os.O_WRONLY | getattr(os, "O_BINARY", 0))
+            return fd
+        except Exception as p_ex:
+            primary_ex = p_ex
+            raise
+        finally:
+            restore_err = None
+            if privilege_adjusted:
+                try:
+                    restore_res = advapi32.AdjustTokenPrivileges(
+                        h_token,
+                        False,
+                        ctypes.byref(tp_prev),
+                        0,
+                        None,
+                        None
+                    )
+                    if not restore_res:
+                        err = _safe_get_last_error()
+                        raise ValueError(f"ERR_APPROVAL_KEY_SECURE_PERMISSIONS_UNAVAILABLE: Failed to restore previous privilege state (Win32 Error {err})")
+                except Exception as restore_ex:
+                    if primary_ex is not None:
+                        print(f"WARNING: Privilege restoration failed while handling primary exception '{primary_ex}': {restore_ex}", file=sys.stderr)
+                    else:
+                        restore_err = ValueError(f"ERR_APPROVAL_KEY_SECURE_PERMISSIONS_UNAVAILABLE: Failed to restore previous privilege state: {restore_ex}")
+            try:
+                kernel32.CloseHandle(h_token)
+            except Exception:
+                pass
+            if restore_err is not None:
+                raise restore_err
 
 
 def _get_or_provision_approval_key(repo_root=None, create_if_missing=False):

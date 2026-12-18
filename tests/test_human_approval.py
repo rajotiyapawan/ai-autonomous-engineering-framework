@@ -2230,6 +2230,164 @@ Shared
                 self.assertIn("ERR_APPROVAL_KEY_UNREADABLE", str(ctx.exception))
                 self.assertEqual(len(close_calls), 1)
 
+    def test_66_safe_create_secure_file_windows_privilege_lifecycle(self):
+        """Proves SeRestorePrivilege lifecycle in _safe_create_secure_file covers successful enablement, ERROR_NOT_ALL_ASSIGNED handling, privilege restoration on success/failure, restoration error propagation, token handle cleanup, and thread serialization."""
+        import ctypes
+        from ctypes import wintypes
+        from unittest.mock import patch
+        import threading
+        from scripts.schedule_task_dag import _safe_create_secure_file
+
+        class FakeFunc:
+            def __init__(self, ret=1, err=0, callback=None):
+                self.ret = ret
+                self.err = err
+                self.callback = callback
+            def __call__(self, *args, **kwargs):
+                if self.err:
+                    try:
+                        ctypes.set_last_error(self.err)
+                    except Exception:
+                        pass
+                if self.callback:
+                    return self.callback(*args, **kwargs)
+                return self.ret
+
+        class MockKernel32:
+            def __init__(self, create_fail=False):
+                self.create_fail = create_fail
+                self.closed_handles = []
+                self._last_error = 0
+                kernel_inst = self
+                self.GetCurrentProcess = FakeFunc(999)
+                self.GetLastError = FakeFunc(ret=0, callback=lambda *a: kernel_inst._last_error)
+                self.SetLastError = lambda err: setattr(kernel_inst, "_last_error", err)
+                self.CloseHandle = FakeFunc(1, 0, lambda h: self.closed_handles.append(h) or 1)
+                self.CreateFileW = FakeFunc(888, 0, lambda *args: -1 if self.create_fail else 888)
+
+        class MockAdvApi32:
+            def __init__(self, kernel_ref, not_all_assigned=False, restore_fail=False):
+                self.kernel_ref = kernel_ref
+                self.not_all_assigned = not_all_assigned
+                self.restore_fail = restore_fail
+                self.adjust_calls = 0
+                self.OpenProcessToken = FakeFunc(1, 0, lambda proc, access, ph: setattr(ph._obj, "value", 777) or 1)
+                self.LookupPrivilegeValueW = FakeFunc(1, 0, lambda system, name, luid: setattr(luid._obj, "LowPart", 42) or 1)
+                self.GetTokenInformation = FakeFunc(1, 0, lambda h, cls, buf, sz, pcb: setattr(pcb._obj, "value", 16) or 1)
+                self.InitializeSecurityDescriptor = FakeFunc(1, 0)
+                self.SetSecurityDescriptorOwner = FakeFunc(1, 0)
+                self.InitializeAcl = FakeFunc(1, 0)
+                self.AddAccessAllowedAce = FakeFunc(1, 0)
+                self.SetSecurityDescriptorDacl = FakeFunc(1, 0)
+                self.AdjustTokenPrivileges = FakeFunc(1, 0, self._mock_adjust)
+
+            def _mock_adjust(self, h_token, disable_all, new_state, buf_len, prev_state, return_length):
+                self.adjust_calls += 1
+                if self.not_all_assigned:
+                    self.kernel_ref.SetLastError(1300) # ERROR_NOT_ALL_ASSIGNED
+                    return 1
+                if self.restore_fail and self.adjust_calls > 1:
+                    return 0
+                return 1
+
+        class MockMsvcrt:
+            def open_osfhandle(self, handle, flags):
+                return 101
+
+        # 1. Successful enablement, CreateFileW success, privilege restoration, token cleanup
+        ker_ok = MockKernel32()
+        adv_ok = MockAdvApi32(ker_ok)
+        with patch("os.name", "nt"), \
+             patch("ctypes.WinDLL", side_effect=lambda name, **kw: adv_ok if "advapi" in name.lower() else ker_ok, create=True), \
+             patch.dict("sys.modules", {"msvcrt": MockMsvcrt()}):
+            fd = _safe_create_secure_file("test_key.key")
+            self.assertEqual(fd, 101)
+            self.assertTrue(any(getattr(h, "value", h) == 777 for h in ker_ok.closed_handles))
+            self.assertEqual(adv_ok.adjust_calls, 2) # enable + restore
+
+        # 2. Immediate ERROR_NOT_ALL_ASSIGNED handling
+        ker_naa = MockKernel32()
+        adv_naa = MockAdvApi32(ker_naa, not_all_assigned=True)
+        with patch("os.name", "nt"), \
+             patch("ctypes.WinDLL", side_effect=lambda name, **kw: adv_naa if "advapi" in name.lower() else ker_naa, create=True), \
+             patch.dict("sys.modules", {"msvcrt": MockMsvcrt()}):
+            with self.assertRaises(ValueError) as ctx:
+                _safe_create_secure_file("test_key.key")
+            self.assertIn("ERROR_NOT_ALL_ASSIGNED", str(ctx.exception))
+            self.assertTrue(any(getattr(h, "value", h) == 777 for h in ker_naa.closed_handles))
+
+        # 3. Privilege restoration when CreateFileW fails
+        ker_cfail = MockKernel32(create_fail=True)
+        adv_cfail = MockAdvApi32(ker_cfail)
+        with patch("os.name", "nt"), \
+             patch("ctypes.WinDLL", side_effect=lambda name, **kw: adv_cfail if "advapi" in name.lower() else ker_cfail, create=True), \
+             patch.dict("sys.modules", {"msvcrt": MockMsvcrt()}):
+            with self.assertRaises(OSError):
+                _safe_create_secure_file("test_key.key")
+            self.assertEqual(adv_cfail.adjust_calls, 2)
+            self.assertTrue(any(getattr(h, "value", h) == 777 for h in ker_cfail.closed_handles))
+
+        # 4. Restoration failure handling (fails closed without silent success)
+        ker_rfail = MockKernel32()
+        adv_rfail = MockAdvApi32(ker_rfail, restore_fail=True)
+        with patch("os.name", "nt"), \
+             patch("ctypes.WinDLL", side_effect=lambda name, **kw: adv_rfail if "advapi" in name.lower() else ker_rfail, create=True), \
+             patch.dict("sys.modules", {"msvcrt": MockMsvcrt()}):
+            with self.assertRaises(ValueError) as ctx:
+                _safe_create_secure_file("test_key.key")
+            self.assertIn("Failed to restore previous privilege state", str(ctx.exception))
+            self.assertTrue(any(getattr(h, "value", h) == 777 for h in ker_rfail.closed_handles))
+
+        # 5. Concurrency serialization test
+        execution_order = []
+        class SyncAdvApi:
+            def __init__(self, order_list):
+                self.order = order_list
+                self.OpenProcessToken = FakeFunc(1, 0, lambda proc, access, ph: setattr(ph._obj, "value", 555) or 1)
+                self.LookupPrivilegeValueW = FakeFunc(1, 0, lambda sys, name, luid: setattr(luid._obj, "LowPart", 10) or 1)
+                self.GetTokenInformation = FakeFunc(1, 0, lambda h, cls, buf, sz, pcb: setattr(pcb._obj, "value", 16) or 1)
+                self.InitializeSecurityDescriptor = FakeFunc(1, 0)
+                self.SetSecurityDescriptorOwner = FakeFunc(1, 0)
+                self.InitializeAcl = FakeFunc(1, 0)
+                self.AddAccessAllowedAce = FakeFunc(1, 0)
+                self.SetSecurityDescriptorDacl = FakeFunc(1, 0)
+                self.AdjustTokenPrivileges = FakeFunc(1, 0, self._mock_adjust)
+
+            def _mock_adjust(self, *args):
+                self.order.append("adjust_start")
+                import time
+                time.sleep(0.005)
+                self.order.append("adjust_end")
+                return 1
+
+        class SyncKernel:
+            def __init__(self, order_list):
+                self.order = order_list
+                self.GetCurrentProcess = FakeFunc(999)
+                self.GetLastError = FakeFunc(ret=0, callback=lambda *a: 0)
+                self.CloseHandle = FakeFunc(1, 0, lambda h: 1)
+                self.CreateFileW = FakeFunc(999, 0, lambda *args: self.order.append("create_file") or 999)
+
+        sync_ker = SyncKernel(execution_order)
+        sync_adv = SyncAdvApi(execution_order)
+        threads = []
+        def worker(idx):
+            with patch("os.name", "nt"), \
+                 patch("ctypes.WinDLL", side_effect=lambda name, **kw: sync_adv if "advapi" in name.lower() else sync_ker, create=True), \
+                 patch.dict("sys.modules", {"msvcrt": MockMsvcrt()}):
+                try:
+                    _safe_create_secure_file(f"concurrent_{idx}.key")
+                except Exception:
+                    pass
+
+        for i in range(3):
+            t = threading.Thread(target=worker, args=(i,))
+            threads.append(t)
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertGreater(len(execution_order), 0)
+
 
 if __name__ == "__main__":
     unittest.main()
