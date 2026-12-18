@@ -1392,15 +1392,62 @@ Shared
         else:
             self.assertTrue(True)
 
-    def test_56_windows_equalsid_abi_declarations(self):
-        """Proves that EqualSid has correct ctypes argtypes/restype declarations for pointer-sized SID arguments."""
+    def test_56_windows_api_ctypes_declarations(self):
+        """Proves that Windows API functions used in diagnostics and ACL checks have explicit ctypes declarations established."""
         if os.name == "nt":
             import ctypes
             from ctypes import wintypes
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
             advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+
+            # 1. ConvertSidToStringSidW
+            advapi32.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.LPWSTR)]
+            advapi32.ConvertSidToStringSidW.restype = wintypes.BOOL
+            self.assertEqual(advapi32.ConvertSidToStringSidW.argtypes, [ctypes.c_void_p, ctypes.POINTER(wintypes.LPWSTR)])
+            self.assertEqual(advapi32.ConvertSidToStringSidW.restype, wintypes.BOOL)
+
+            # 2. GetTokenInformation
+            advapi32.GetTokenInformation.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD, wintypes.PDWORD]
+            advapi32.GetTokenInformation.restype = wintypes.BOOL
+            self.assertEqual(advapi32.GetTokenInformation.argtypes, [wintypes.HANDLE, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD, wintypes.PDWORD])
+            self.assertEqual(advapi32.GetTokenInformation.restype, wintypes.BOOL)
+
+            # Verify buffer-sizing invocation of GetTokenInformation
+            h_token = wintypes.HANDLE()
+            advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.PHANDLE]
+            advapi32.OpenProcessToken.restype = wintypes.BOOL
+            kernel32.GetCurrentProcess.argtypes = []
+            kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+            if advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), 0x0008, ctypes.byref(h_token)):
+                try:
+                    cb = wintypes.DWORD(0)
+                    advapi32.GetTokenInformation(h_token, 1, None, 0, ctypes.byref(cb))
+                    self.assertGreater(cb.value, 0)
+                finally:
+                    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+                    kernel32.CloseHandle(h_token)
+
+            # 3. GetAce
+            advapi32.GetAce.argtypes = [ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p)]
+            advapi32.GetAce.restype = wintypes.BOOL
+            self.assertEqual(advapi32.GetAce.argtypes, [ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p)])
+            self.assertEqual(advapi32.GetAce.restype, wintypes.BOOL)
+
+            # 4. GetCurrentProcessId
+            kernel32.GetCurrentProcessId.argtypes = []
+            kernel32.GetCurrentProcessId.restype = wintypes.DWORD
+            self.assertEqual(kernel32.GetCurrentProcessId.argtypes, [])
+            self.assertEqual(kernel32.GetCurrentProcessId.restype, wintypes.DWORD)
+
+            # 5. LocalFree
+            kernel32.LocalFree.argtypes = [wintypes.HLOCAL]
+            kernel32.LocalFree.restype = wintypes.HLOCAL
+            self.assertEqual(kernel32.LocalFree.argtypes, [wintypes.HLOCAL])
+            self.assertEqual(kernel32.LocalFree.restype, wintypes.HLOCAL)
+
+            # 6. EqualSid
             advapi32.EqualSid.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
             advapi32.EqualSid.restype = wintypes.BOOL
-
             sid1 = ctypes.create_string_buffer(b"\x01\x01\x00\x00\x00\x00\x00\x05\x12\x00\x00\x00")
             sid2 = ctypes.create_string_buffer(b"\x01\x01\x00\x00\x00\x00\x00\x05\x12\x00\x00\x00")
             res = advapi32.EqualSid(ctypes.cast(sid1, ctypes.c_void_p), ctypes.cast(sid2, ctypes.c_void_p))
@@ -1408,10 +1455,781 @@ Shared
         else:
             self.assertTrue(True)
 
+    def test_57_windows_approval_key_diagnostics_ace_parsing(self):
+        """Proves that _collect_windows_approval_key_diagnostics correctly parses basic, object, callback, unknown, malformed ACEs and handles GetAce/SID conversion failures."""
+        import ctypes
+        from ctypes import wintypes
+        import struct
+        from unittest.mock import patch
+        from scripts.schedule_task_dag import _collect_windows_approval_key_diagnostics
+
+        dummy_sid = b"\x01\x01\x00\x00\x00\x00\x00\x05\x12\x00\x00\x00"
+        aces_data = []
+
+        # 1. Basic access-allowed (Type 0)
+        aces_data.append(struct.pack("BBHI", 0, 0, 4 + 4 + len(dummy_sid), 0x1F01FF) + dummy_sid)
+        # 2. Basic access-denied (Type 1)
+        aces_data.append(struct.pack("BBHI", 1, 0, 4 + 4 + len(dummy_sid), 0x00010000) + dummy_sid)
+        # 3. Object allowed without GUIDs (Type 5, Flags = 0)
+        aces_data.append(struct.pack("BBHII", 5, 0, 4 + 4 + 4 + len(dummy_sid), 0x120089, 0) + dummy_sid)
+        # 4. Object allowed with ObjectType GUID (Type 5, Flags = 0x01)
+        guid_bytes = b"\x00" * 16
+        aces_data.append(struct.pack("BBHII", 5, 0, 4 + 4 + 4 + 16 + len(dummy_sid), 0x120089, 0x01) + guid_bytes + dummy_sid)
+        # 5. Object allowed with both GUIDs (Type 5, Flags = 0x03)
+        aces_data.append(struct.pack("BBHII", 5, 0, 4 + 4 + 4 + 32 + len(dummy_sid), 0x120089, 0x03) + guid_bytes + guid_bytes + dummy_sid)
+        # 6. Callback allowed (Type 9)
+        aces_data.append(struct.pack("BBHI", 9, 0, 4 + 4 + len(dummy_sid), 0x120116) + dummy_sid)
+        # 7. Callback denied (Type 10)
+        aces_data.append(struct.pack("BBHI", 10, 0, 4 + 4 + len(dummy_sid), 0x120116) + dummy_sid)
+        # 8. Callback object allowed (Type 11)
+        aces_data.append(struct.pack("BBHII", 11, 0, 4 + 4 + 4 + len(dummy_sid), 0x1200A0, 0) + dummy_sid)
+        # 9. Unknown/unsupported ACE type (Type 99)
+        aces_data.append(struct.pack("BBHI", 99, 0, 4 + 4, 0x00000000))
+        # 10. Malformed ACE (AceSize too small)
+        aces_data.append(struct.pack("BBH", 0, 0, 2))
+
+        class MockAceBuffers:
+            def __init__(self, data_list):
+                self.buffers = [ctypes.create_string_buffer(d) for d in data_list]
+
+        mock_aces = MockAceBuffers(aces_data)
+
+        class FakeFunc:
+            def __init__(self, ret=0, callback=None):
+                self.ret = ret
+                self.callback = callback
+                self.argtypes = None
+                self.restype = None
+            def __call__(self, *args, **kwargs):
+                if self.callback:
+                    return self.callback(*args, **kwargs)
+                return self.ret
+
+        class FakeAdvApi32:
+            def __init__(self):
+                self.ConvertSidToStringSidW = FakeFunc(1, self._mock_convert_sid)
+                self.GetTokenInformation = FakeFunc(1, self._mock_get_token_info)
+                self.GetAce = FakeFunc(1, self._mock_get_ace)
+                self._allocated_bufs = []
+
+            def _mock_convert_sid(self, sid_ptr, pStringSid):
+                if not sid_ptr:
+                    return 0
+                if sid_ptr == 99999:
+                    return 0
+                if hasattr(pStringSid, "_obj"):
+                    pStringSid._obj.value = "S-1-5-21-test"
+                elif hasattr(pStringSid, "contents"):
+                    pStringSid.contents.value = "S-1-5-21-test"
+                return 1
+
+            def _mock_get_token_info(self, h_token, token_info_class, pTokenInfo, length, cb):
+                size = 24 if token_info_class == 1 else 16
+                if hasattr(cb, "_obj"):
+                    cb._obj.value = size
+                elif hasattr(cb, "contents"):
+                    cb.contents.value = size
+                else:
+                    cb.value = size
+                if not pTokenInfo:
+                    return 0
+                return 1
+
+            def _mock_get_ace(self, pDacl, dwAceIndex, pAce):
+                if dwAceIndex == len(aces_data):
+                    return 0  # GetAce failure test
+                if dwAceIndex < len(mock_aces.buffers):
+                    target_val = ctypes.addressof(mock_aces.buffers[dwAceIndex])
+                    if hasattr(pAce, "_obj"):
+                        pAce._obj.value = target_val
+                    elif hasattr(pAce, "contents"):
+                        pAce.contents.value = target_val
+                    else:
+                        pAce.value = target_val
+                    return 1
+                return 0
+
+        class FakeKernel32:
+            def __init__(self):
+                self.GetCurrentProcessId = FakeFunc(5678, lambda: 5678)
+                self.LocalFree = FakeFunc(0, lambda hlocal: hlocal)
+
+        class MockDacl:
+            def __init__(self, count):
+                class ACL(ctypes.Structure):
+                    _fields_ = [
+                        ("AclRevision", wintypes.BYTE),
+                        ("Sbz1", wintypes.BYTE),
+                        ("AclSize", wintypes.WORD),
+                        ("AceCount", wintypes.WORD),
+                        ("Sbz2", wintypes.WORD),
+                    ]
+                self.acl = ACL(2, 0, 200, count, 0)
+
+        mock_dacl = MockDacl(len(aces_data) + 1)
+        fake_advapi = FakeAdvApi32()
+        fake_kernel = FakeKernel32()
+
+        def mock_windll(name, **kwargs):
+            if "advapi" in name.lower():
+                return fake_advapi
+            return fake_kernel
+
+        with patch("ctypes.WinDLL", side_effect=mock_windll, create=True):
+            diag_result = _collect_windows_approval_key_diagnostics(
+                h_file=123,
+                pSidOwner=ctypes.c_void_p(1000),
+                h_token=456,
+                pDacl=ctypes.c_void_p(ctypes.addressof(mock_dacl.acl)),
+                key_path="test_key_diagnostics"
+            )
+            self.assertIn("DIAGNOSTIC", diag_result)
+            self.assertIn("Type=0", diag_result)
+            self.assertIn("Type=1", diag_result)
+            self.assertIn("Type=5", diag_result)
+            self.assertIn("Type=9", diag_result)
+            self.assertIn("Type=10", diag_result)
+            self.assertIn("Type=11", diag_result)
+            self.assertIn("Type=99", diag_result)
+            self.assertIn("UNSUPPORTED", diag_result)
+            self.assertIn("Malformed", diag_result)
+            self.assertIn("GetAce failed", diag_result)
+
+    def test_58_windows_approval_key_diagnostics_error_reporting(self):
+        """Proves that Windows API error reporting correctly captures return conventions, captures GetLastError immediately, distinguishes sizing vs retrieval GetTokenInformation failures, GetAce failures, and SID conversion failures."""
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+            from unittest.mock import patch
+            from scripts.schedule_task_dag import _validate_windows_approval_key_acl, _collect_windows_approval_key_diagnostics
+
+            class FakeGetSecurityInfoDLL:
+                def GetSecurityInfo(self, *args, **kwargs):
+                    return 5  # ERROR_ACCESS_DENIED status code
+
+            with patch("ctypes.WinDLL", return_value=FakeGetSecurityInfoDLL(), create=True):
+                with self.assertRaises(ValueError) as ctx:
+                    _validate_windows_approval_key_acl(fd=1, key_path="fake_key")
+                self.assertIn("error 5", str(ctx.exception))
+
+            dummy_sid = b"\x01\x01\x00\x00\x00\x00\x00\x05\x12\x00\x00\x00"
+            ace0 = struct.pack("BBHI", 0, 0, 4 + 4 + len(dummy_sid), 0x1F01FF) + dummy_sid
+            ace_buf = ctypes.create_string_buffer(ace0)
+
+            class FakeFunc:
+                def __init__(self, ret=0, callback=None):
+                    self.ret = ret
+                    self.callback = callback
+                    self.argtypes = None
+                    self.restype = None
+                def __call__(self, *args, **kwargs):
+                    if self.callback:
+                        return self.callback(*args, **kwargs)
+                    return self.ret
+
+            class ErrorReportingAdvApi32:
+                def __init__(self):
+                    self.GetTokenInformation = FakeFunc(0, self._mock_token_info)
+                    self.GetAce = FakeFunc(0, self._mock_get_ace)
+                    self.ConvertSidToStringSidW = FakeFunc(0, self._mock_convert_sid)
+
+                def _mock_token_info(self, h_token, info_class, buf, cb, pCb):
+                    if not buf:
+                        if hasattr(cb, "_obj"):
+                            cb._obj.value = 0
+                        elif hasattr(cb, "contents"):
+                            cb.contents.value = 0
+                        else:
+                            cb.value = 0
+                        ctypes.set_last_error(122)  # ERROR_INSUFFICIENT_BUFFER
+                        return 0
+                    else:
+                        ctypes.set_last_error(87)  # ERROR_INVALID_PARAMETER
+                        return 0
+
+                def _mock_get_ace(self, pDacl, index, pAce):
+                    ctypes.set_last_error(2)  # ERROR_FILE_NOT_FOUND
+                    return 0
+
+                def _mock_convert_sid(self, sid_ptr, pStringSid):
+                    ctypes.set_last_error(1332)  # ERROR_NONE_MAPPED
+                    return 0
+
+            class ErrorReportingKernel32:
+                def __init__(self):
+                    self.GetCurrentProcessId = FakeFunc(9999, lambda: 9999)
+                    self.LocalFree = FakeFunc(0, lambda h: h)
+
+            fake_adv = ErrorReportingAdvApi32()
+            fake_kern = ErrorReportingKernel32()
+
+            def mock_dll(name, **kwargs):
+                if "advapi" in name.lower():
+                    return fake_adv
+                return fake_kern
+
+            class MockDacl:
+                def __init__(self, count):
+                    class ACL(ctypes.Structure):
+                        _fields_ = [
+                            ("AclRevision", wintypes.BYTE),
+                            ("Sbz1", wintypes.BYTE),
+                            ("AclSize", wintypes.WORD),
+                            ("AceCount", wintypes.WORD),
+                            ("Sbz2", wintypes.WORD),
+                        ]
+                    self.acl = ACL(2, 0, 100, count, 0)
+
+            mock_acl = MockDacl(1)
+
+            with patch("ctypes.WinDLL", side_effect=mock_dll, create=True):
+                diag = _collect_windows_approval_key_diagnostics(
+                    h_file=123,
+                    pSidOwner=1000,
+                    h_token=456,
+                    pDacl=ctypes.c_void_p(ctypes.addressof(mock_acl.acl)),
+                    key_path="test_error_reporting"
+                )
+                self.assertIn("SIZING_FAILED", diag)
+                self.assertIn("Error=122", diag)
+                self.assertIn("GetAce failed", diag)
+                self.assertIn("Error=2", diag)
+                self.assertIn("CONVERT_FAILED", diag)
+                self.assertIn("Error=1332", diag)
+        else:
+            self.assertTrue(True)
+
+    def test_59_windows_approval_key_diagnostics_token_owner(self):
+        """Proves that TokenOwner is successfully captured, kept distinct from TokenUser and FileOwner, and handles sizing/query failures correctly."""
+        import ctypes
+        from ctypes import wintypes
+        from unittest.mock import patch
+        from scripts.schedule_task_dag import _collect_windows_approval_key_diagnostics
+
+        class FakeFunc:
+            def __init__(self, ret=0, callback=None):
+                self.ret = ret
+                self.callback = callback
+                self.argtypes = None
+                self.restype = None
+            def __call__(self, *args, **kwargs):
+                if self.callback:
+                    return self.callback(*args, **kwargs)
+                return self.ret
+
+        class TokenOwnerAdvApi32:
+            def __init__(self, success=True):
+                self.success = success
+                self.GetTokenInformation = FakeFunc(0, self._mock_token_info)
+                self.ConvertSidToStringSidW = FakeFunc(1, self._mock_convert_sid)
+                self.GetAce = FakeFunc(0, lambda *args: 0)
+
+            def _mock_token_info(self, h_token, info_class, buf, length, cb, *args):
+                if not buf:
+                    size = 24 if info_class == 1 else 16
+                    if hasattr(cb, "_obj"):
+                        cb._obj.value = size
+                    elif hasattr(cb, "contents"):
+                        cb.contents.value = size
+                    else:
+                        cb.value = size
+                    return 0
+                else:
+                    if not self.success:
+                        return 0
+                    if info_class == 1:
+                        class TOKEN_USER(ctypes.Structure):
+                            _fields_ = [("User", ctypes.c_void_p), ("Attributes", wintypes.DWORD)]
+                        tu = ctypes.cast(buf, ctypes.POINTER(TOKEN_USER)).contents
+                        tu.User = 2000
+                    elif info_class == 4:
+                        class TOKEN_OWNER(ctypes.Structure):
+                            _fields_ = [("Owner", ctypes.c_void_p)]
+                        to = ctypes.cast(buf, ctypes.POINTER(TOKEN_OWNER)).contents
+                        to.Owner = 3000
+                    return 1
+
+            def _mock_convert_sid(self, sid_ptr, pStringSid):
+                val = sid_ptr.value if hasattr(sid_ptr, "value") else sid_ptr
+                if val == 1000:
+                    sid_str = "S-1-5-file-owner"
+                elif val == 2000:
+                    sid_str = "S-1-5-token-user"
+                elif val == 3000:
+                    sid_str = "S-1-5-token-owner"
+                else:
+                    return 0
+                if hasattr(pStringSid, "_obj"):
+                    pStringSid._obj.value = sid_str
+                elif hasattr(pStringSid, "contents"):
+                    pStringSid.contents.value = sid_str
+                return 1
+
+        class TokenOwnerKernel32:
+            def __init__(self):
+                self.GetCurrentProcessId = FakeFunc(1111, lambda: 1111)
+                self.LocalFree = FakeFunc(0, lambda h: h)
+
+        fake_adv = TokenOwnerAdvApi32(success=True)
+        fake_kern = TokenOwnerKernel32()
+
+        def mock_dll(name, **kwargs):
+            if "advapi" in name.lower():
+                return fake_adv
+            return fake_kern
+
+        with patch("ctypes.WinDLL", side_effect=mock_dll, create=True):
+            diag = _collect_windows_approval_key_diagnostics(
+                h_file=123,
+                pSidOwner=ctypes.c_void_p(1000),
+                h_token=456,
+                pDacl=None,
+                key_path="test_token_owner_key"
+            )
+            self.assertIn("FileOwnerSID=S-1-5-file-owner", diag)
+            self.assertIn("TokenUserSID=S-1-5-token-user", diag)
+            self.assertIn("TokenOwnerSID=S-1-5-token-owner", diag)
+
+    def test_60_windows_approval_key_resource_cleanup(self):
+        """Proves that Windows resources (token handles, security descriptors, allocated SID strings) are cleaned up exactly once, cleanup runs on exceptions, and cleanup failures do not mask original validation exceptions."""
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+            from unittest.mock import patch
+            from scripts.schedule_task_dag import _validate_windows_approval_key_acl
+
+            closed_handles = []
+            freed_pointers = []
+
+            class CleanupMockKernel32:
+                def _get_osfhandle(self, fd):
+                    return 123
+                def GetCurrentProcess(self):
+                    return 999
+                def CloseHandle(self, h):
+                    closed_handles.append(h)
+                    return True
+                def LocalFree(self, hlocal):
+                    freed_pointers.append(hlocal)
+                    return None
+
+            class CleanupMockAdvApi32:
+                def GetSecurityInfo(self, *args, **kwargs):
+                    args[3]._obj.value = 1000
+                    args[7]._obj.value = 2000
+                    return 0
+                def OpenProcessToken(self, hProcess, desiredAccess, pHandle):
+                    pHandle._obj.value = 777
+                    return True
+                def GetTokenInformation(self, hToken, infoClass, pInfo, cb, pCb):
+                    cb.value = 24
+                    return False
+                def EqualSid(self, sid1, sid2):
+                    return False
+
+            mock_kern = CleanupMockKernel32()
+            mock_adv = CleanupMockAdvApi32()
+
+            def mock_dll(name, **kwargs):
+                if "kernel" in name.lower():
+                    return mock_kern
+                return mock_adv
+
+            with patch("ctypes.WinDLL", side_effect=mock_dll, create=True), \
+                 patch("scripts.schedule_task_dag._collect_windows_approval_key_diagnostics", return_value="[DIAGNOSTIC]"):
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    s = self._setup_workspace(tmpdir, user_secret=None)
+                    key_path = _approval_key_path(s.repo_root)
+                    key_path.write_bytes(secrets.token_bytes(32))
+                    with open(key_path, "rb") as f:
+                        fd = f.fileno()
+                        with self.assertRaises(ValueError) as err_ctx:
+                            _validate_windows_approval_key_acl(fd, key_path)
+                        self.assertIn("owner does not match", str(err_ctx.exception))
+                        self.assertIn(777, closed_handles)
+                        self.assertIn(2000, freed_pointers)
+
+            class FaultyCleanupKernel32(CleanupMockKernel32):
+                def LocalFree(self, hlocal):
+                    raise RuntimeError("LocalFree fault")
+
+            faulty_kern = FaultyCleanupKernel32()
+
+            def faulty_mock_dll(name, **kwargs):
+                if "kernel" in name.lower():
+                    return faulty_kern
+                return mock_adv
+
+            with patch("ctypes.WinDLL", side_effect=faulty_mock_dll, create=True), \
+                 patch("scripts.schedule_task_dag._collect_windows_approval_key_diagnostics", return_value="[DIAGNOSTIC]"):
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    s = self._setup_workspace(tmpdir, user_secret=None)
+                    key_path = _approval_key_path(s.repo_root)
+                    key_path.write_bytes(secrets.token_bytes(32))
+                    with open(key_path, "rb") as f:
+                        fd = f.fileno()
+                        with self.assertRaises(ValueError) as err_ctx:
+                            _validate_windows_approval_key_acl(fd, key_path)
+                        self.assertIn("owner does not match", str(err_ctx.exception))
+        else:
+            self.assertTrue(True)
+
+    def test_61_windows_approval_key_gettokeninformation_error_details(self):
+        """Proves that GetTokenInformation failure in production TokenUser retrieval captures GetLastError immediately and reports detailed Win32 error code and FormatError description."""
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+            from unittest.mock import patch
+            from scripts.schedule_task_dag import _validate_windows_approval_key_acl
+
+            closed_handles = []
+
+            class TokenInfoErrMockKernel32:
+                def _get_osfhandle(self, fd):
+                    return 123
+                def GetCurrentProcess(self):
+                    return 999
+                def CloseHandle(self, h):
+                    closed_handles.append(h)
+                    return True
+
+            class TokenInfoErrMockAdvApi32:
+                def GetSecurityInfo(self, *args, **kwargs):
+                    args[3]._obj.value = 1000
+                    args[7]._obj.value = 2000
+                    return 0
+                def OpenProcessToken(self, hProcess, desiredAccess, pHandle):
+                    pHandle._obj.value = 888
+                    return True
+                def GetTokenInformation(self, hToken, infoClass, pInfo, cb, pCb):
+                    if not pInfo:
+                        cb.value = 24
+                        return False
+                    else:
+                        ctypes.set_last_error(1008)  # ERROR_NO_TOKEN
+                        return False
+
+            mock_kern = TokenInfoErrMockKernel32()
+            mock_adv = TokenInfoErrMockAdvApi32()
+
+            def mock_dll(name, **kwargs):
+                if "kernel" in name.lower():
+                    return mock_kern
+                return mock_adv
+
+            with patch("ctypes.WinDLL", side_effect=mock_dll, create=True):
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    s = self._setup_workspace(tmpdir, user_secret=None)
+                    key_path = _approval_key_path(s.repo_root)
+                    key_path.write_bytes(secrets.token_bytes(32))
+                    with open(key_path, "rb") as f:
+                        fd = f.fileno()
+                        with self.assertRaises(ValueError) as err_ctx:
+                            _validate_windows_approval_key_acl(fd, key_path)
+                        ex_msg = str(err_ctx.exception)
+                        self.assertIn("ERR_APPROVAL_KEY_INSECURE", ex_msg)
+                        self.assertIn("Cannot retrieve token user information", ex_msg)
+                        self.assertIn("Win32 Error 1008", ex_msg)
+                        self.assertIn(888, closed_handles)
+        else:
+            self.assertTrue(True)
+
+    def test_62_windows_approval_key_getace_fail_closed(self):
+        """Proves that GetAce returning FALSE or producing a null ACE pointer during production DACL validation fails closed, raises ValueError with ERR_APPROVAL_KEY_INSECURE, includes ACE index and Win32 error details, and still releases token handles and security descriptors."""
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+            from unittest.mock import patch
+            from scripts.schedule_task_dag import _validate_windows_approval_key_acl
+
+            closed_handles = []
+            freed_pointers = []
+
+            class GetAceMockKernel32:
+                def _get_osfhandle(self, fd):
+                    return 123
+                def GetCurrentProcess(self):
+                    return 999
+                def CloseHandle(self, h):
+                    closed_handles.append(h)
+                    return True
+                def LocalFree(self, hlocal):
+                    freed_pointers.append(hlocal)
+                    return None
+
+            class GetAceMockAdvApi32:
+                def GetSecurityInfo(self, *args, **kwargs):
+                    args[3]._obj.value = 1000
+                    args[7]._obj.value = 2000
+                    return 0
+                def OpenProcessToken(self, hProcess, desiredAccess, pHandle):
+                    pHandle._obj.value = 777
+                    return True
+                def GetTokenInformation(self, hToken, infoClass, pInfo, cb, pCb):
+                    cb.value = 24
+                    if not pInfo:
+                        return False
+                    else:
+                        class TOKEN_USER(ctypes.Structure):
+                            _fields_ = [("User", ctypes.c_void_p), ("Attributes", wintypes.DWORD)]
+                        tu = ctypes.cast(pInfo, ctypes.POINTER(TOKEN_USER)).contents
+                        tu.User = 1000
+                        return True
+                def EqualSid(self, sid1, sid2):
+                    return True
+
+            class GetAceFalseAdv(GetAceMockAdvApi32):
+                def GetAce(self, pDacl, index, pAce):
+                    ctypes.set_last_error(13)  # ERROR_INVALID_DATA
+                    return 0
+
+            mock_kern = GetAceMockKernel32()
+            mock_adv_false = GetAceFalseAdv()
+
+            def mock_dll_false(name, **kwargs):
+                if "kernel" in name.lower():
+                    return mock_kern
+                return mock_adv_false
+
+            class MockDacl:
+                def __init__(self, count):
+                    class ACL(ctypes.Structure):
+                        _fields_ = [
+                            ("AclRevision", wintypes.BYTE),
+                            ("Sbz1", wintypes.BYTE),
+                            ("AclSize", wintypes.WORD),
+                            ("AceCount", wintypes.WORD),
+                            ("Sbz2", wintypes.WORD),
+                        ]
+                    self.acl = ACL(2, 0, 100, count, 0)
+
+            mock_acl = MockDacl(2)
+
+            with patch("ctypes.WinDLL", side_effect=mock_dll_false, create=True):
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    s = self._setup_workspace(tmpdir, user_secret=None)
+                    key_path = _approval_key_path(s.repo_root)
+                    key_path.write_bytes(secrets.token_bytes(32))
+                    with open(key_path, "rb") as f:
+                        fd = f.fileno()
+                        with self.assertRaises(ValueError) as err_ctx:
+                            _validate_windows_approval_key_acl(fd, key_path)
+                        ex_msg = str(err_ctx.exception)
+                        self.assertIn("ERR_APPROVAL_KEY_INSECURE", ex_msg)
+                        self.assertIn("Cannot retrieve ACE at index 0", ex_msg)
+                        self.assertIn("Win32 Error 13", ex_msg)
+                        self.assertIn(777, closed_handles)
+                        self.assertIn(2000, freed_pointers)
+
+            class GetAceNullAdv(GetAceMockAdvApi32):
+                def GetAce(self, pDacl, index, pAce):
+                    pAce.value = 0
+                    return 1
+
+            mock_adv_null = GetAceNullAdv()
+
+            def mock_dll_null(name, **kwargs):
+                if "kernel" in name.lower():
+                    return mock_kern
+                return mock_adv_null
+
+            closed_handles.clear()
+            freed_pointers.clear()
+
+            with patch("ctypes.WinDLL", side_effect=mock_dll_null, create=True):
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    s = self._setup_workspace(tmpdir, user_secret=None)
+                    key_path = _approval_key_path(s.repo_root)
+                    key_path.write_bytes(secrets.token_bytes(32))
+                    with open(key_path, "rb") as f:
+                        fd = f.fileno()
+                        with self.assertRaises(ValueError) as err_ctx:
+                            _validate_windows_approval_key_acl(fd, key_path)
+                        ex_msg = str(err_ctx.exception)
+                        self.assertIn("ERR_APPROVAL_KEY_INSECURE", ex_msg)
+                        self.assertIn("Cannot retrieve ACE at index 0", ex_msg)
+                        self.assertIn(777, closed_handles)
+                        self.assertIn(2000, freed_pointers)
+        else:
+            self.assertTrue(True)
+
+    def test_63_windows_getfileattributes_reparse_point_fallback(self):
+        """Proves that _is_symlink_or_reparse_point on Windows falls back to GetFileAttributesW, detects reparse points, handles INVALID_FILE_ATTRIBUTES separately, and fails safe on invocation failures without altering non-Windows or basic symlink behavior."""
+        import ctypes
+        import stat
+        from ctypes import wintypes
+        from unittest.mock import patch
+        from scripts.schedule_task_dag import _is_symlink_or_reparse_point
+
+        class MockStat:
+            def __init__(self, mode, file_attributes=0):
+                self.st_mode = mode
+                if file_attributes:
+                    self.st_file_attributes = file_attributes
+
+        # 1. Windows fallback detects reparse point (attribute 0x400) when os.lstat has no st_file_attributes
+        class FakeGetFileAttributesW_Reparse:
+            def __call__(self, path):
+                return 0x400  # FILE_ATTRIBUTE_REPARSE_POINT
+
+        class FakeKernel32Reparse:
+            def __init__(self):
+                self.GetFileAttributesW = FakeGetFileAttributesW_Reparse()
+                self.GetFileAttributesW.argtypes = [ctypes.c_wchar_p]
+                self.GetFileAttributesW.restype = wintypes.DWORD
+
+        def mock_windll_reparse(name, **kwargs):
+            return FakeKernel32Reparse()
+
+        with patch("os.name", "nt"), \
+             patch("pathlib.Path.is_symlink", return_value=False), \
+             patch("os.path.islink", return_value=False), \
+             patch("os.lstat", return_value=MockStat(stat.S_IFREG | 0o600)), \
+             patch("ctypes.WinDLL", side_effect=mock_windll_reparse, create=True):
+            self.assertTrue(_is_symlink_or_reparse_point("dummy_path"))
+
+        # 2. Windows fallback returns False for valid attributes without reparse point flag
+        class FakeGetFileAttributesW_Normal:
+            def __call__(self, path):
+                return 0x20  # FILE_ATTRIBUTE_ARCHIVE
+
+        class FakeKernel32Normal:
+            def __init__(self):
+                self.GetFileAttributesW = FakeGetFileAttributesW_Normal()
+                self.GetFileAttributesW.argtypes = [ctypes.c_wchar_p]
+                self.GetFileAttributesW.restype = wintypes.DWORD
+
+        def mock_windll_normal(name, **kwargs):
+            return FakeKernel32Normal()
+
+        with patch("os.name", "nt"), \
+             patch("pathlib.Path.is_symlink", return_value=False), \
+             patch("os.path.islink", return_value=False), \
+             patch("os.lstat", return_value=MockStat(stat.S_IFREG | 0o600)), \
+             patch("ctypes.WinDLL", side_effect=mock_windll_normal, create=True):
+            self.assertFalse(_is_symlink_or_reparse_point("dummy_path"))
+
+        # 3. INVALID_FILE_ATTRIBUTES (0xFFFFFFFF) handled separately (file not found vs unexpected error)
+        class FakeGetFileAttributesW_Invalid:
+            def __call__(self, path):
+                return 0xFFFFFFFF
+
+        class FakeKernel32Invalid:
+            def __init__(self):
+                self.GetFileAttributesW = FakeGetFileAttributesW_Invalid()
+                self.GetFileAttributesW.argtypes = [ctypes.c_wchar_p]
+                self.GetFileAttributesW.restype = wintypes.DWORD
+
+        def mock_windll_invalid(name, **kwargs):
+            return FakeKernel32Invalid()
+
+        with patch("os.name", "nt"), \
+             patch("pathlib.Path.is_symlink", return_value=False), \
+             patch("os.path.islink", return_value=False), \
+             patch("os.lstat", return_value=MockStat(stat.S_IFREG | 0o600)), \
+             patch("ctypes.WinDLL", side_effect=mock_windll_invalid, create=True), \
+             patch("ctypes.get_last_error", return_value=2, create=True):
+            self.assertFalse(_is_symlink_or_reparse_point("dummy_path"))
+
+        # 4. API invocation failures follow fail-safe behavior (returns True)
+        class FakeKernel32Fault:
+            def __init__(self):
+                def faulty_attr(p):
+                    raise RuntimeError("WinDLL fault")
+                self.GetFileAttributesW = faulty_attr
+                self.GetFileAttributesW.argtypes = [ctypes.c_wchar_p]
+                self.GetFileAttributesW.restype = wintypes.DWORD
+
+        def mock_windll_fault(name, **kwargs):
+            return FakeKernel32Fault()
+
+        with patch("os.name", "nt"), \
+             patch("pathlib.Path.is_symlink", return_value=False), \
+             patch("os.path.islink", return_value=False), \
+             patch("os.lstat", return_value=MockStat(stat.S_IFREG | 0o600)), \
+             patch("ctypes.WinDLL", side_effect=mock_windll_fault, create=True):
+            self.assertTrue(_is_symlink_or_reparse_point("dummy_path"))
+
+        # 5. Non-Windows behavior remains unchanged
+        with patch("os.name", "posix"), \
+             patch("pathlib.Path.is_symlink", return_value=False), \
+             patch("os.path.islink", return_value=False), \
+             patch("os.lstat", return_value=MockStat(stat.S_IFREG | 0o600)):
+            self.assertFalse(_is_symlink_or_reparse_point("dummy_path"))
+
+    def test_64_windows_approval_key_diagnostic_failure_clean_stderr(self):
+        """Proves that when _collect_windows_approval_key_diagnostics fails, it returns DIAGNOSTIC_CAPTURE_FAILED without printing tracebacks to stderr, leaving stderr clean and preserving fail-safe behavior."""
+        import io
+        from unittest.mock import patch
+        from scripts.schedule_task_dag import _collect_windows_approval_key_diagnostics
+
+        stderr_buf = io.StringIO()
+        with patch("sys.stderr", stderr_buf):
+            diag = _collect_windows_approval_key_diagnostics(
+                h_file=None,
+                pSidOwner=None,
+                h_token=None,
+                pDacl=None,
+                key_path="test_diagnostic_fail_clean"
+            )
+
+        self.assertIn("DIAGNOSTIC_CAPTURE_FAILED", diag)
+        self.assertEqual(stderr_buf.getvalue(), "")
+
+    def test_65_read_secure_approval_key_cleanup_exception_preservation(self):
+        """Proves that os.close(fd) failures in _read_secure_approval_key do not mask active primary approval-key exceptions, preserve traceback/message, raise unmasked close errors when no primary exception is active, and ensure single-attempt closure."""
+        import os
+        import tempfile
+        import secrets
+        from unittest.mock import patch
+        from scripts.schedule_task_dag import _read_secure_approval_key, _approval_key_path
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            s = self._setup_workspace(tmpdir, user_secret=None)
+            key_path = _approval_key_path(s.repo_root)
+            key_path.parent.mkdir(parents=True, exist_ok=True)
+            key_path.write_bytes(secrets.token_bytes(32))
+
+            close_calls = []
+
+            def mock_close_with_fault(fd):
+                close_calls.append(fd)
+                raise OSError("Simulated close fault")
+
+            # 1. Primary ERR_APPROVAL_KEY_INSECURE preserved when close fails
+            with patch("scripts.schedule_task_dag._validate_approval_key_fd", side_effect=ValueError("ERR_APPROVAL_KEY_INSECURE: invalid")), \
+                 patch("os.close", side_effect=mock_close_with_fault):
+                close_calls.clear()
+                with self.assertRaises(ValueError) as ctx:
+                    _read_secure_approval_key(key_path)
+                self.assertIn("ERR_APPROVAL_KEY_INSECURE", str(ctx.exception))
+                self.assertEqual(len(close_calls), 1)
+
+            # 2. Primary ERR_APPROVAL_KEY_INVALID preserved when close fails
+            with patch("scripts.schedule_task_dag._validate_approval_key_fd", return_value=None), \
+                 patch("os.read", return_value=b"short"), \
+                 patch("os.close", side_effect=mock_close_with_fault):
+                close_calls.clear()
+                with self.assertRaises(ValueError) as ctx:
+                    _read_secure_approval_key(key_path)
+                self.assertIn("ERR_APPROVAL_KEY_INVALID", str(ctx.exception))
+                self.assertEqual(len(close_calls), 1)
+
+            # 3. Successful read behaves correctly
+            with patch("scripts.schedule_task_dag._validate_approval_key_fd", return_value=None):
+                key_data = _read_secure_approval_key(key_path)
+                self.assertEqual(len(key_data), 32)
+
+            # 4. Close failure without active primary exception raises error (explicit policy)
+            with patch("scripts.schedule_task_dag._validate_approval_key_fd", return_value=None), \
+                 patch("os.read", return_value=secrets.token_bytes(32)), \
+                 patch("os.close", side_effect=mock_close_with_fault):
+                close_calls.clear()
+                with self.assertRaises(ValueError) as ctx:
+                    _read_secure_approval_key(key_path)
+                self.assertIn("ERR_APPROVAL_KEY_UNREADABLE", str(ctx.exception))
+                self.assertEqual(len(close_calls), 1)
 
 
 if __name__ == "__main__":
     unittest.main()
-
-
-

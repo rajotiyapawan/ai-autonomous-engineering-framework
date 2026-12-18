@@ -35,6 +35,7 @@ import subprocess
 import threading
 import stat
 import errno
+import ctypes
 from pathlib import Path
 
 # Try cross-platform file locking imports
@@ -1555,14 +1556,20 @@ def _approval_key_path(repo_root):
     return Path(repo_root).resolve() / ".git" / APPROVAL_KEY_FILENAME
 
 
+def _safe_get_last_error():
+    try:
+        res = ctypes.get_last_error()
+        return int(res) if res is not None else 0
+    except Exception:
+        return 0
+
+
 def _is_symlink_or_reparse_point(path):
-    p = Path(path)
-    if p.is_symlink():
-        return True
-    if os.path.islink(str(path)):
+    path_str = str(path)
+    if os.path.islink(path_str):
         return True
     try:
-        st = os.lstat(str(path))
+        st = os.lstat(path_str)
         if stat.S_ISLNK(st.st_mode):
             return True
         attrs = getattr(st, "st_file_attributes", 0)
@@ -1571,6 +1578,26 @@ def _is_symlink_or_reparse_point(path):
             return True
     except (OSError, ValueError):
         pass
+
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.GetFileAttributesW.argtypes = [ctypes.c_wchar_p]
+            kernel32.GetFileAttributesW.restype = wintypes.DWORD
+            attrs_win = kernel32.GetFileAttributesW(path_str)
+            INVALID_FILE_ATTRIBUTES = 0xFFFFFFFF
+            FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+            if attrs_win == INVALID_FILE_ATTRIBUTES:
+                err = _safe_get_last_error()
+                if err not in (2, 3):  # ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND
+                    return True
+            elif attrs_win & FILE_ATTRIBUTE_REPARSE_POINT:
+                return True
+        except Exception:
+            return True
+
     return False
 
 
@@ -1588,10 +1615,29 @@ def _validate_windows_approval_key_acl(fd, key_path):
     advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
     kernel32.GetCurrentProcess.argtypes = []
     kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    kernel32.LocalFree.argtypes = [wintypes.HLOCAL]
+    kernel32.LocalFree.restype = wintypes.HLOCAL
     advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.PHANDLE]
     advapi32.OpenProcessToken.restype = wintypes.BOOL
+    advapi32.GetTokenInformation.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD, wintypes.PDWORD]
+    advapi32.GetTokenInformation.restype = wintypes.BOOL
     advapi32.EqualSid.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     advapi32.EqualSid.restype = wintypes.BOOL
+    advapi32.GetAce.argtypes = [ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p)]
+    advapi32.GetAce.restype = wintypes.BOOL
+    advapi32.GetSecurityInfo.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    advapi32.GetSecurityInfo.restype = wintypes.DWORD
 
     h_file = msvcrt.get_osfhandle(fd) if hasattr(msvcrt, "get_osfhandle") else kernel32._get_osfhandle(fd)
 
@@ -1624,14 +1670,28 @@ def _validate_windows_approval_key_acl(fd, key_path):
             advapi32.GetTokenInformation(h_token, TokenUser, None, 0, ctypes.byref(cb))
             buf = ctypes.create_string_buffer(cb.value)
             if not advapi32.GetTokenInformation(h_token, TokenUser, buf, cb, ctypes.byref(cb)):
-                raise ValueError(f"ERR_APPROVAL_KEY_INSECURE: Cannot retrieve token user information for '{key_path}'")
+                err_code = ctypes.get_last_error()
+                try:
+                    err_msg = ctypes.FormatError(err_code)
+                except Exception:
+                    err_msg = "Unknown error"
+                raise ValueError(f"ERR_APPROVAL_KEY_INSECURE: Cannot retrieve token user information for '{key_path}' (Win32 Error {err_code}: {err_msg})")
 
             token_user_sid = ctypes.cast(buf, ctypes.POINTER(wintypes.LPVOID)).contents.value
 
             if not advapi32.EqualSid(pSidOwner, token_user_sid):
-                raise ValueError(f"ERR_APPROVAL_KEY_INSECURE: Approval key '{key_path}' owner does not match current user.")
+                diag_info = _collect_windows_approval_key_diagnostics(h_file, pSidOwner, h_token, pDacl, key_path)
+                try:
+                    print(f"APPROVAL_KEY_OWNER_DIAGNOSTIC: {diag_info}", file=sys.stderr)
+                    sys.stderr.flush()
+                except Exception:
+                    pass
+                raise ValueError(f"ERR_APPROVAL_KEY_INSECURE: Approval key '{key_path}' owner does not match current user. {diag_info}")
         finally:
-            kernel32.CloseHandle(h_token)
+            try:
+                kernel32.CloseHandle(h_token)
+            except Exception:
+                pass
 
         if not pDacl.value:
             raise ValueError(f"ERR_APPROVAL_KEY_INSECURE: Approval key '{key_path}' has a NULL DACL (insecure).")
@@ -1668,22 +1728,311 @@ def _validate_windows_approval_key_acl(fd, key_path):
 
         write_rights = 0x10000000 | 0x40000000 | 0x0002 | 0x0004 | 0x0008 | 0x0010 | 0x0100 | 0x00040000 | 0x00080000 | 0x00010000 | 0x1F01FF
 
+        def _safe_get_last_error():
+            if hasattr(ctypes, "get_last_error"):
+                try:
+                    return ctypes.get_last_error()
+                except Exception:
+                    pass
+            return 0
+
         pAce = ctypes.c_void_p()
         for i in range(ace_count):
-            if advapi32.GetAce(pDacl, i, ctypes.byref(pAce)):
-                ace_type = ctypes.cast(pAce, ctypes.POINTER(wintypes.BYTE)).contents.value
-                if ace_type not in (1, 2, 3, 6, 7, 8, 10, 12):
-                    ace = ctypes.cast(pAce, ctypes.POINTER(ACCESS_ALLOWED_ACE)).contents
-                    mapped_mask = wintypes.DWORD(ace.Mask)
-                    advapi32.MapGenericMask(ctypes.byref(mapped_mask), ctypes.byref(gm))
+            res_ace = advapi32.GetAce(pDacl, i, ctypes.byref(pAce))
+            if not res_ace or not pAce.value:
+                err_code = _safe_get_last_error() if not res_ace else 0
+                try:
+                    err_msg = ctypes.FormatError(err_code) if err_code else "NULL ACE pointer"
+                except Exception:
+                    err_msg = "Unknown error"
+                raise ValueError(f"ERR_APPROVAL_KEY_INSECURE: Cannot retrieve ACE at index {i} for '{key_path}' (Win32 Error {err_code}: {err_msg})")
 
-                    if (mapped_mask.value & write_rights) != 0:
-                        sid_ptr = ctypes.addressof(ace) + ctypes.sizeof(ACCESS_ALLOWED_ACE)
-                        if not advapi32.EqualSid(sid_ptr, token_user_sid):
-                            raise ValueError(f"ERR_APPROVAL_KEY_INSECURE: Approval key '{key_path}' grants write-capable access to non-owner principal.")
+            ace_type = ctypes.cast(pAce, ctypes.POINTER(wintypes.BYTE)).contents.value
+            if ace_type not in (1, 2, 3, 6, 7, 8, 10, 12):
+                ace = ctypes.cast(pAce, ctypes.POINTER(ACCESS_ALLOWED_ACE)).contents
+                mapped_mask = wintypes.DWORD(ace.Mask)
+                advapi32.MapGenericMask(ctypes.byref(mapped_mask), ctypes.byref(gm))
+
+                if (mapped_mask.value & write_rights) != 0:
+                    sid_ptr = ctypes.addressof(ace) + ctypes.sizeof(ACCESS_ALLOWED_ACE)
+                    if not advapi32.EqualSid(sid_ptr, token_user_sid):
+                        raise ValueError(f"ERR_APPROVAL_KEY_INSECURE: Approval key '{key_path}' grants write-capable access to non-owner principal.")
     finally:
         if pSecurityDescriptor.value:
-            kernel32.LocalFree(pSecurityDescriptor)
+            try:
+                kernel32.LocalFree(pSecurityDescriptor)
+            except Exception:
+                pass
+
+
+def _collect_windows_approval_key_diagnostics(h_file, pSidOwner, h_token, pDacl, key_path):
+    """
+    Additive, diagnostic-only helper to format security descriptor and token identity details
+    upon approval-key owner validation failure. Guaranteed robust resource cleanup and fail-safe.
+    Accurately captures Windows API failures, return codes, and Win32 error codes.
+    """
+    import ctypes
+    from ctypes import wintypes
+    try:
+        advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+        advapi32.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.LPWSTR)]
+        advapi32.ConvertSidToStringSidW.restype = wintypes.BOOL
+        advapi32.GetTokenInformation.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD, wintypes.PDWORD]
+        advapi32.GetTokenInformation.restype = wintypes.BOOL
+        advapi32.GetAce.argtypes = [ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p)]
+        advapi32.GetAce.restype = wintypes.BOOL
+        if hasattr(advapi32, "GetNamedSecurityInfoW"):
+            try:
+                advapi32.GetNamedSecurityInfoW.argtypes = [
+                    wintypes.LPCWSTR,
+                    wintypes.DWORD,
+                    wintypes.DWORD,
+                    ctypes.POINTER(ctypes.c_void_p),
+                    ctypes.POINTER(ctypes.c_void_p),
+                    ctypes.POINTER(ctypes.c_void_p),
+                    ctypes.POINTER(ctypes.c_void_p),
+                    ctypes.POINTER(ctypes.c_void_p),
+                ]
+                advapi32.GetNamedSecurityInfoW.restype = wintypes.DWORD
+            except Exception:
+                pass
+        kernel32.GetCurrentProcessId.argtypes = []
+        kernel32.GetCurrentProcessId.restype = wintypes.DWORD
+        kernel32.LocalFree.argtypes = [wintypes.HLOCAL]
+        kernel32.LocalFree.restype = wintypes.HLOCAL
+
+        TokenUser = 1
+        TokenOwner = 4
+        TokenElevation = 20
+        OWNER_SECURITY_INFORMATION = 0x00000001
+
+        def _safe_get_last_error():
+            if hasattr(ctypes, "get_last_error"):
+                try:
+                    return ctypes.get_last_error()
+                except Exception:
+                    pass
+            return 0
+
+        def _sid_to_str(sid_ptr):
+            if not sid_ptr:
+                return "NULL"
+            pStringSid = wintypes.LPWSTR()
+            res = advapi32.ConvertSidToStringSidW(sid_ptr, ctypes.byref(pStringSid))
+            if res:
+                try:
+                    return ctypes.c_wchar_p(pStringSid.value).value
+                finally:
+                    try:
+                        kernel32.LocalFree(pStringSid)
+                    except Exception:
+                        pass
+            else:
+                err_code = _safe_get_last_error()
+                return f"CONVERT_FAILED(API=ConvertSidToStringSidW, Ret=0, Error={err_code})"
+
+        owner_sid = _sid_to_str(pSidOwner)
+
+        token_user_sid_str = "UNKNOWN"
+        cb = wintypes.DWORD(0)
+        res_size = advapi32.GetTokenInformation(h_token, TokenUser, None, 0, ctypes.byref(cb))
+        err_size = _safe_get_last_error()
+        if cb.value > 0:
+            buf_user = ctypes.create_string_buffer(cb.value)
+            res_query = advapi32.GetTokenInformation(h_token, TokenUser, buf_user, cb, ctypes.byref(cb))
+            if res_query:
+                class TOKEN_USER_STRUCT(ctypes.Structure):
+                    _fields_ = [("User", ctypes.c_void_p), ("Attributes", wintypes.DWORD)]
+                tu = ctypes.cast(buf_user, ctypes.POINTER(TOKEN_USER_STRUCT)).contents
+                token_user_sid_str = _sid_to_str(tu.User)
+            else:
+                err_query = _safe_get_last_error()
+                token_user_sid_str = f"QUERY_FAILED(API=GetTokenInformation, Ret=0, Error={err_query})"
+        else:
+            token_user_sid_str = f"SIZING_FAILED(API=GetTokenInformation, Ret={res_size}, Error={err_size}, Size={cb.value})"
+
+        token_owner_sid_str = "UNKNOWN"
+        cb_owner = wintypes.DWORD(0)
+        res_owner_size = advapi32.GetTokenInformation(h_token, TokenOwner, None, 0, ctypes.byref(cb_owner))
+        err_owner_size = _safe_get_last_error()
+        if cb_owner.value > 0:
+            buf_owner = ctypes.create_string_buffer(cb_owner.value)
+            res_owner_query = advapi32.GetTokenInformation(h_token, TokenOwner, buf_owner, cb_owner, ctypes.byref(cb_owner))
+            if res_owner_query:
+                class TOKEN_OWNER_STRUCT(ctypes.Structure):
+                    _fields_ = [("Owner", ctypes.c_void_p)]
+                to = ctypes.cast(buf_owner, ctypes.POINTER(TOKEN_OWNER_STRUCT)).contents
+                token_owner_sid_str = _sid_to_str(to.Owner)
+            else:
+                err_owner_query = _safe_get_last_error()
+                token_owner_sid_str = f"TOKEN_OWNER_QUERY_FAILED(API=GetTokenInformation, Ret=0, Error={err_owner_query})"
+        else:
+            token_owner_sid_str = f"TOKEN_OWNER_SIZING_FAILED(API=GetTokenInformation, Ret={res_owner_size}, Error={err_owner_size}, Size={cb_owner.value})"
+
+        token_elevation_str = "NOT_AVAILABLE"
+        try:
+            get_token_info = getattr(advapi32, "GetTokenInformation", None)
+        except AttributeError:
+            get_token_info = None
+
+        if get_token_info is not None:
+            try:
+                cb_elev = wintypes.DWORD(0)
+                res_elev_size = get_token_info(h_token, TokenElevation, None, 0, ctypes.byref(cb_elev))
+                err_elev_size = _safe_get_last_error()
+                if cb_elev.value > 0:
+                    buf_elev = ctypes.create_string_buffer(cb_elev.value)
+                    if get_token_info(h_token, TokenElevation, buf_elev, cb_elev, ctypes.byref(cb_elev)):
+                        class TOKEN_ELEVATION_STRUCT(ctypes.Structure):
+                            _fields_ = [("TokenIsElevated", wintypes.DWORD)]
+                        te = ctypes.cast(buf_elev, ctypes.POINTER(TOKEN_ELEVATION_STRUCT)).contents
+                        token_elevation_str = str(te.TokenIsElevated)
+                    else:
+                        err_elev_query = _safe_get_last_error()
+                        token_elevation_str = f"QUERY_FAILED(API=GetTokenInformation, Ret=0, Error={err_elev_query})"
+                else:
+                    token_elevation_str = f"SIZING_FAILED(API=GetTokenInformation, Ret={res_elev_size}, Error={err_elev_size}, Size={cb_elev.value})"
+            except Exception:
+                pass
+
+        parent_owner_sid_str = "NOT_AVAILABLE"
+        try:
+            get_named_sec_info = getattr(advapi32, "GetNamedSecurityInfoW", None)
+        except AttributeError:
+            get_named_sec_info = None
+
+        if get_named_sec_info is not None:
+            pParentSidOwner = ctypes.c_void_p()
+            pParentSecDesc = ctypes.c_void_p()
+            try:
+                parent_path = str(Path(key_path).parent)
+                res_parent = get_named_sec_info(
+                    parent_path,
+                    1,  # SE_FILE_OBJECT
+                    OWNER_SECURITY_INFORMATION,
+                    ctypes.byref(pParentSidOwner),
+                    None, None, None,
+                    ctypes.byref(pParentSecDesc)
+                )
+                if res_parent == 0 and pParentSidOwner.value:
+                    parent_owner_sid_str = _sid_to_str(pParentSidOwner)
+                else:
+                    parent_owner_sid_str = f"GET_NAMED_SECURITY_INFO_FAILED(Ret={res_parent})"
+            except Exception as parent_ex:
+                parent_owner_sid_str = f"PARENT_QUERY_ERROR({parent_ex})"
+            finally:
+                try:
+                    if 'pParentSecDesc' in locals() and pParentSecDesc.value:
+                        kernel32.LocalFree(pParentSecDesc)
+                except Exception:
+                    pass
+
+        dacl_summary = []
+        dacl_ptr_val = getattr(pDacl, "value", pDacl) if pDacl is not None else None
+        if dacl_ptr_val:
+            class ACL(ctypes.Structure):
+                _fields_ = [
+                    ("AclRevision", wintypes.BYTE),
+                    ("Sbz1", wintypes.BYTE),
+                    ("AclSize", wintypes.WORD),
+                    ("AceCount", wintypes.WORD),
+                    ("Sbz2", wintypes.WORD),
+                ]
+            class ACE_HEADER(ctypes.Structure):
+                _fields_ = [
+                    ("AceType", wintypes.BYTE),
+                    ("AceFlags", wintypes.BYTE),
+                    ("AceSize", wintypes.WORD),
+                ]
+            class BASIC_ACE(ctypes.Structure):
+                _fields_ = [
+                    ("Header", ACE_HEADER),
+                    ("Mask", wintypes.DWORD),
+                ]
+            class OBJECT_ACE(ctypes.Structure):
+                _fields_ = [
+                    ("Header", ACE_HEADER),
+                    ("Mask", wintypes.DWORD),
+                    ("Flags", wintypes.DWORD),
+                ]
+
+            acl_ptr = ctypes.cast(pDacl, ctypes.POINTER(ACL))
+            ace_count = acl_ptr.contents.AceCount
+            for i in range(ace_count):
+                pAce = ctypes.c_void_p()
+                res_ace = advapi32.GetAce(pDacl, i, ctypes.byref(pAce))
+                if not res_ace or not pAce.value:
+                    err_ace = _safe_get_last_error() if not res_ace else 0
+                    dacl_summary.append(f"Index={i}: GetAce failed (API=GetAce, Ret={res_ace}, Error={err_ace})")
+                    continue
+
+                try:
+                    header = ctypes.cast(pAce, ctypes.POINTER(ACE_HEADER)).contents
+                    ace_type = header.AceType
+                    ace_size = header.AceSize
+
+                    if ace_size < ctypes.sizeof(ACE_HEADER):
+                        dacl_summary.append(f"Index={i}, Type={ace_type}: Malformed ACE (AceSize {ace_size} too small)")
+                        continue
+
+                    basic_types = {0, 1, 2, 3, 9, 10, 13, 14}
+                    object_types = {5, 6, 7, 8, 11, 12, 15, 16}
+
+                    if ace_type in basic_types:
+                        if ace_size < ctypes.sizeof(BASIC_ACE):
+                            dacl_summary.append(f"Index={i}, Type={ace_type}: Malformed basic ACE (AceSize {ace_size})")
+                            continue
+                        basic_ace = ctypes.cast(pAce, ctypes.POINTER(BASIC_ACE)).contents
+                        mask = basic_ace.Mask
+                        sid_offset = ctypes.sizeof(BASIC_ACE)
+                        if sid_offset > ace_size:
+                            dacl_summary.append(f"Index={i}, Type={ace_type}, Mask=0x{mask:08X}: SID offset out of bounds")
+                            continue
+                        sid_ptr = ctypes.cast(pAce, ctypes.c_void_p).value + sid_offset
+                        ace_sid = _sid_to_str(sid_ptr)
+                        dacl_summary.append(f"Type={ace_type}, Mask=0x{mask:08X}, SID={ace_sid}")
+
+                    elif ace_type in object_types:
+                        if ace_size < ctypes.sizeof(OBJECT_ACE):
+                            dacl_summary.append(f"Index={i}, Type={ace_type}: Malformed object ACE (AceSize {ace_size})")
+                            continue
+                        obj_ace = ctypes.cast(pAce, ctypes.POINTER(OBJECT_ACE)).contents
+                        mask = obj_ace.Mask
+                        flags = obj_ace.Flags
+
+                        sid_offset = ctypes.sizeof(OBJECT_ACE)
+                        ACE_OBJECT_TYPE_PRESENT = 0x00000001
+                        ACE_INHERITED_OBJECT_TYPE_PRESENT = 0x00000002
+
+                        if flags & ACE_OBJECT_TYPE_PRESENT:
+                            sid_offset += 16
+                        if flags & ACE_INHERITED_OBJECT_TYPE_PRESENT:
+                            sid_offset += 16
+
+                        if sid_offset > ace_size:
+                            dacl_summary.append(f"Index={i}, Type={ace_type}, Mask=0x{mask:08X}: Object SID offset out of bounds")
+                            continue
+                        sid_ptr = ctypes.cast(pAce, ctypes.c_void_p).value + sid_offset
+                        ace_sid = _sid_to_str(sid_ptr)
+                        dacl_summary.append(f"Type={ace_type}, Mask=0x{mask:08X}, SID={ace_sid}")
+
+                    else:
+                        dacl_summary.append(f"Type={ace_type}, Mask=N/A, SID=UNSUPPORTED")
+
+                except Exception as ace_ex:
+                    dacl_summary.append(f"Index={i}: ACE parse error ({ace_ex})")
+
+        pid = kernel32.GetCurrentProcessId()
+        dacl_str = " | ".join(dacl_summary) if dacl_summary else "NONE"
+        return (
+            f"[DIAGNOSTIC: PID={pid}, FilePath={key_path}, FileOwnerSID={owner_sid}, "
+            f"TokenUserSID={token_user_sid_str}, TokenOwnerSID={token_owner_sid_str}, "
+            f"TokenElevation={token_elevation_str}, ParentOwnerSID={parent_owner_sid_str}, DACL_ACEs=[{dacl_str}]]"
+        )
+    except Exception as diag_ex:
+        return f"[DIAGNOSTIC_CAPTURE_FAILED: {diag_ex}]"
 
 
 def _validate_approval_key_fd(fd, key_path):
@@ -1736,6 +2085,9 @@ def _read_secure_approval_key(key_path):
             raise ValueError(
                 f"ERR_APPROVAL_KEY_INVALID: Approval key '{key_path}' must contain exactly 32 bytes."
             )
+        current_fd = fd
+        fd = None
+        os.close(current_fd)
         return raw
     except (FileNotFoundError, NotADirectoryError):
         return None
@@ -1743,9 +2095,18 @@ def _read_secure_approval_key(key_path):
         if getattr(exc, "errno", None) == errno.ELOOP or "ERR_APPROVAL_KEY_INSECURE" in str(exc):
             raise ValueError(f"ERR_APPROVAL_KEY_INSECURE: Approval key '{key_path}' must not be a symlink.") from exc
         raise ValueError(f"ERR_APPROVAL_KEY_UNREADABLE: Cannot securely read approval key '{key_path}': {exc}") from exc
+    except ValueError as exc:
+        raise
     finally:
         if fd is not None:
-            os.close(fd)
+            try:
+                os.close(fd)
+            except OSError as close_exc:
+                import sys
+                if sys.exc_info()[0] is not None:
+                    pass
+                else:
+                    raise ValueError(f"ERR_APPROVAL_KEY_UNREADABLE: Cannot securely close approval key file descriptor for '{key_path}': {close_exc}") from close_exc
 
 
 def _get_or_provision_approval_key(repo_root=None, create_if_missing=False):
@@ -5964,7 +6325,53 @@ class TaskScheduler:
         if actual_branch not in expected_refs:
             return False, f"NEEDS_REVIEW: Worktree removal rejected for '{task_id}'; branch mismatch (expected '{expected_branch}', got '{actual_branch}')"
 
-        cmd = ["git", "worktree", "remove", str(worktree_dir)]
+        force_needed = False
+        try:
+            res_status = run_governed_git_cmd(
+                ["git", "status", "--porcelain=v1", "--untracked-files=all"],
+                cwd=worktree_dir,
+                capture_output=True,
+                text=True,
+            )
+            if res_status.returncode == 0 and res_status.stdout.strip():
+                for raw_line in res_status.stdout.splitlines():
+                    if not raw_line.strip():
+                        continue
+                    if len(raw_line) >= 4 and raw_line[2] == " ":
+                        xy = raw_line[:2]
+                        raw_path = raw_line[3:]
+                    else:
+                        parts = raw_line.strip().split(maxsplit=1)
+                        if len(parts) == 2:
+                            xy = parts[0]
+                            raw_path = parts[1]
+                        else:
+                            xy = "!!"
+                            raw_path = raw_line.strip()
+
+                    rel_p = raw_path.strip().replace("\\", "/")
+                    if rel_p.startswith('"') and rel_p.endswith('"') and len(rel_p) >= 2:
+                        rel_p = rel_p[1:-1]
+
+                    if xy != "??":
+                        return False, f"NEEDS_REVIEW: Worktree removal rejected for '{task_id}'; worktree contains modified or staged tracked changes: {xy.strip() or 'M'}:{rel_p}"
+
+                    if (
+                        "__pycache__" in rel_p.split("/")
+                        or ".pytest_cache" in rel_p.split("/")
+                        or rel_p.endswith((".pyc", ".pyo", ".pytest_cache"))
+                    ):
+                        force_needed = True
+                    else:
+                        return False, f"NEEDS_REVIEW: Worktree removal rejected for '{task_id}'; worktree contains unpreserved untracked file: {rel_p}"
+        except Exception:
+            force_needed = False
+
+        cmd = ["git", "worktree", "remove"]
+        if force_needed:
+            cmd.append("--force")
+        cmd.append(str(worktree_dir))
+
         try:
             res = run_governed_git_cmd(cmd, cwd=self.repo_root, capture_output=True, text=True)
             if res.returncode != 0:
