@@ -2492,7 +2492,7 @@ Git worktree
         self.assertIn("ERR_WORKTREE_SYMLINK_ESCAPE", str(ctx.exception))
 
     def test_63_timeout_kills_worker_and_child(self):
-        """63. Timeout kills worker process and any spawned child process tree, verifying process tree reaped."""
+        """63. Timeout kills worker process and any spawned child/grandchild process tree, verifying process tree reaped."""
         st_id = "st-timeout-child"
         st_dir = self.work_dir / "subtasks" / st_id
         st_dir.mkdir(parents=True, exist_ok=True)
@@ -2507,12 +2507,13 @@ Verification Commands: python3 worker.py
         worktree_dir.mkdir(parents=True, exist_ok=True)
 
         child_pid_file = worktree_dir / "child.pid"
+        grandchild_pid_file = worktree_dir / "grandchild.pid"
         worker_py = worktree_dir / "worker.py"
         worker_py.write_text(f"""
 import sys, time, subprocess, os
 from pathlib import Path
 
-child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+child = subprocess.Popen([sys.executable, "-c", "import sys, time, subprocess; g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); Path({str(grandchild_pid_file)!r}).write_text(str(g.pid), encoding='utf-8'); time.sleep(60)"])
 Path({str(child_pid_file)!r}).write_text(str(child.pid), encoding="utf-8")
 time.sleep(60)
 """, encoding="utf-8")
@@ -2543,6 +2544,26 @@ time.sleep(60)
             except Exception:
                 alive = False
             self.assertFalse(alive, f"Child PID {c_pid} survived timeout termination")
+
+        if grandchild_pid_file.exists():
+            g_pid = int(grandchild_pid_file.read_text(encoding="utf-8").strip())
+            try:
+                os.kill(g_pid, 0)
+                g_alive = True
+            except ProcessLookupError:
+                g_alive = False
+            except Exception:
+                g_alive = False
+            self.assertFalse(g_alive, f"Grandchild PID {g_pid} survived timeout termination")
+
+    def test_63b_has_live_processes_in_group_helpers(self):
+        """Tests _has_live_processes_in_group behavior with invalid or non-existent group IDs."""
+        import sys
+        from scripts.subprocess_utils import _has_live_processes_in_group
+        if sys.platform == "win32":
+            self.assertTrue(_has_live_processes_in_group(999999))
+        else:
+            self.assertFalse(_has_live_processes_in_group(999999))
 
     def test_64_normal_worker_exit_leaves_no_background_child(self):
         """64. Normal worker exit leaves no background child and verifies process_tree_reaped=True."""
@@ -2627,6 +2648,64 @@ Verification Commands: python3 normal.py
         term = state_after["task_states"][st_id]["worker_process_termination"]
         self.assertFalse(term["process_tree_reaped"])
         self.assertEqual(term["containment_status"], "UNCERTAIN")
+
+    def test_pre_start_worktree_setup_failure_transitions_state_out_of_dispatched(self):
+        """Proves that a pre-start worktree setup or git merge exception after claim transitions task state out of DISPATCHED to UNKNOWN_TERMINATION and blocks dependents."""
+        st_id = "st-prestart-fail"
+        st_dep_id = "st-prestart-dep"
+
+        st_dir = self.work_dir / "subtasks" / st_id
+        st_dir.mkdir(parents=True, exist_ok=True)
+        (st_dir / "plan.md").write_text(f"""# Subtask Plan - {st_id}
+Category: Category A (Independent)
+Depends On: None
+Allowed Files: file1.txt
+Verification Commands: python3 -c "import sys; sys.exit(0)"
+""", encoding="utf-8")
+
+        st_dep_dir = self.work_dir / "subtasks" / st_dep_id
+        st_dep_dir.mkdir(parents=True, exist_ok=True)
+        (st_dep_dir / "plan.md").write_text(f"""# Subtask Plan - {st_dep_id}
+Category: Category A (Independent)
+Depends On: {st_id}
+Allowed Files: file2.txt
+Verification Commands: python3 -c "import sys; sys.exit(0)"
+""", encoding="utf-8")
+
+        scheduler = TaskScheduler(repo_root=self.repo_root, branch_slug=self.branch_slug)
+        scheduler.load_approval_manifest = lambda: ({"approval_record": {"status": "APPROVED"}, "schema_version": "2.1.0", "run_id": scheduler.run_id}, None)
+        runner = AutonomousWorkerRunner(scheduler=scheduler, adapter=FakeWorkerExecutionAdapter())
+
+        # Claim the task so it reaches DISPATCHED
+        claimed, item = runner.claim_subtask(st_id)
+        self.assertTrue(claimed)
+
+        state_claimed = scheduler.load_state()
+        self.assertEqual(state_claimed["task_states"][st_id]["internal_state"], "DISPATCHED")
+
+        # Mock setup_worktree to fail during pre-start setup in _run_subtask_single_attempt
+        with unittest.mock.patch.object(scheduler, "setup_worktree", return_value=(False, "Mocked worktree setup failure")):
+            res = runner._run_subtask_single_attempt(st_id)
+
+        self.assertFalse(res["success"])
+        self.assertTrue(
+            res["error"].startswith("ERR_WORKTREE_SETUP_FAILED")
+            or "ERR_WORKTREE_PRE_START_SETUP_FAILED" in res["error"]
+        )
+
+        # Verify state is transitioned out of DISPATCHED to UNKNOWN_TERMINATION
+        state_after = scheduler.load_state()
+        t_info = state_after["task_states"][st_id]
+        self.assertNotEqual(t_info["internal_state"], "DISPATCHED")
+        self.assertEqual(t_info["internal_state"], "UNKNOWN_TERMINATION")
+
+        # Verify process termination telemetry recorded
+        self.assertIn("worker_process_termination", t_info)
+        self.assertEqual(t_info["worker_process_termination"]["exit_code"], 1)
+
+        # Verify downstream dependents blocked
+        t_dep_info = state_after["task_states"].get(st_dep_id, {})
+        self.assertEqual(t_dep_info.get("internal_state"), "BLOCKED")
 
     def test_67_retryable_transient_failure_followed_by_success(self):
         """67. Retryable transient failure on attempt 1 succeeds on attempt 2."""
