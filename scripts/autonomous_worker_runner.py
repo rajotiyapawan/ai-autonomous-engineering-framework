@@ -1135,7 +1135,11 @@ class AutonomousWorkerRunner:
         provenance: str = "HOST_OBSERVED",
         worker_subprocess_pid: Optional[int] = None,
     ) -> None:
-        state_term = self.scheduler.load_state()
+        self.scheduler.acquire_lock()
+        try:
+            state_term = self.scheduler.load_state()
+        finally:
+            self.scheduler.release_lock()
         t_info_term = state_term.setdefault("task_states", {}).setdefault(task_id, {})
         term_dict = {
             "attempt_id": attempt_id,
