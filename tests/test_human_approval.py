@@ -1910,14 +1910,26 @@ Shared
 
             closed_handles = []
 
+            class FakeFunc:
+                def __init__(self, ret=0, callback=None):
+                    self.ret = ret
+                    self.callback = callback
+                    self.argtypes = None
+                    self.restype = None
+
+                def __call__(self, *args, **kwargs):
+                    if self.callback:
+                        res = self.callback(*args, **kwargs)
+                        if res is not None:
+                            return res
+                    return self.ret
+
             class TokenInfoErrMockKernel32:
-                def _get_osfhandle(self, fd):
-                    return 123
-                def GetCurrentProcess(self):
-                    return 999
-                def CloseHandle(self, h):
-                    closed_handles.append(h)
-                    return True
+                def __init__(self):
+                    self._get_osfhandle = FakeFunc(123)
+                    self.GetCurrentProcess = FakeFunc(999)
+                    self.CloseHandle = FakeFunc(True, lambda h: closed_handles.append(h))
+                    self.LocalFree = FakeFunc(None)
 
             class TokenInfoErrMockAdvApi32:
                 def GetSecurityInfo(self, *args, **kwargs):
@@ -1973,16 +1985,11 @@ Shared
             freed_pointers = []
 
             class GetAceMockKernel32:
-                def _get_osfhandle(self, fd):
-                    return 123
-                def GetCurrentProcess(self):
-                    return 999
-                def CloseHandle(self, h):
-                    closed_handles.append(h)
-                    return True
-                def LocalFree(self, hlocal):
-                    freed_pointers.append(hlocal)
-                    return None
+                def __init__(self):
+                    self._get_osfhandle = FakeFunc(123)
+                    self.GetCurrentProcess = FakeFunc(999)
+                    self.CloseHandle = FakeFunc(True, lambda h: closed_handles.append(h))
+                    self.LocalFree = FakeFunc(None, lambda hlocal: freed_pointers.append(hlocal))
 
             class GetAceMockAdvApi32:
                 def GetSecurityInfo(self, *args, **kwargs):
