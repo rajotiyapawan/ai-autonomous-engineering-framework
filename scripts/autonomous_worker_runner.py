@@ -1354,27 +1354,95 @@ class AutonomousWorkerRunner:
             ok, setup_res = self.scheduler.setup_worktree(task_id, branch_slug=self.scheduler.branch_slug)
             if ok:
                 wt_dir = Path(setup_res).resolve()
-
-        # Sync current coordinator HEAD into worktree branch so dependent tasks see integrated prerequisite changes
-        try:
-            coord_head = self.scheduler.get_coordinator_head()
-            if coord_head:
-                run_governed_git_cmd(
-                    ["git", "merge", "--no-ff", "-m", f"Sync coordinator HEAD {coord_head[:7]}", coord_head],
-                    cwd=wt_dir,
-                    capture_output=True,
-                    text=True,
+            else:
+                err_msg = f"ERR_WORKTREE_SETUP_FAILED: Worktree path '{wt_dir}' does not exist and setup_worktree failed: {setup_res}"
+                self._ingest_runner_event(
+                    event_type="WORKER_FAILED",
+                    task_id=task_id,
+                    attempt_id=attempt_id,
+                    payload={
+                        "dispatch_id": dispatch_id,
+                        "agent_reported": {
+                            "summary": "Worktree setup failed",
+                            "completion_claimed": False,
+                        },
+                        "runtime_observed": {
+                            "evidence_observed": False,
+                            "verification_passed": False,
+                            "exit_code": 1,
+                            "error_log_summary": err_msg,
+                        },
+                    },
                 )
-        except Exception:
-            pass
+                self._record_worker_process_termination(
+                    task_id=task_id,
+                    attempt_id=attempt_id,
+                    exit_code=1,
+                    containment_status="CONTAINED",
+                    process_tree_reaped=True,
+                    worker_subprocess_pid=None,
+                )
+                return {
+                    "success": False,
+                    "task_id": task_id,
+                    "error": err_msg,
+                }
 
-        # Ingest WORKER_START
-        self._ingest_runner_event(
-            event_type="WORKER_START",
-            task_id=task_id,
-            attempt_id=attempt_id,
-            payload={"dispatch_id": dispatch_id},
-        )
+        # Pre-start worktree preparation and WORKER_START ingestion
+        try:
+            # Sync current coordinator HEAD into worktree branch so dependent tasks see integrated prerequisite changes
+            try:
+                coord_head = self.scheduler.get_coordinator_head()
+                if coord_head:
+                    run_governed_git_cmd(
+                        ["git", "merge", "--no-ff", "-m", f"Sync coordinator HEAD {coord_head[:7]}", coord_head],
+                        cwd=wt_dir,
+                        capture_output=True,
+                        text=True,
+                    )
+            except Exception:
+                pass
+
+            # Ingest WORKER_START
+            self._ingest_runner_event(
+                event_type="WORKER_START",
+                task_id=task_id,
+                attempt_id=attempt_id,
+                payload={"dispatch_id": dispatch_id},
+            )
+        except Exception as pre_start_ex:
+            err_msg = f"ERR_WORKTREE_PRE_START_SETUP_FAILED: Pre-start setup failed for '{task_id}': {pre_start_ex}"
+            self._ingest_runner_event(
+                event_type="WORKER_FAILED",
+                task_id=task_id,
+                attempt_id=attempt_id,
+                payload={
+                    "dispatch_id": dispatch_id,
+                    "agent_reported": {
+                        "summary": "Pre-start setup failed",
+                        "completion_claimed": False,
+                    },
+                    "runtime_observed": {
+                        "evidence_observed": False,
+                        "verification_passed": False,
+                        "exit_code": 1,
+                        "error_log_summary": err_msg,
+                    },
+                },
+            )
+            self._record_worker_process_termination(
+                task_id=task_id,
+                attempt_id=attempt_id,
+                exit_code=1,
+                containment_status="CONTAINED",
+                process_tree_reaped=True,
+                worker_subprocess_pid=None,
+            )
+            return {
+                "success": False,
+                "task_id": task_id,
+                "error": err_msg,
+            }
 
         # Pre-execution main repository baseline capture (fails closed on error)
         try:
