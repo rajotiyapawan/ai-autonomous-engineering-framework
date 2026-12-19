@@ -66,6 +66,20 @@ def _mock_path_new(cls, *args, **kwargs):
         cls = pathlib.PosixPath
     return cls._from_parts(args)
 
+class FakeFunc:
+    def __init__(self, ret=0, callback=None):
+        self.ret = ret
+        self.callback = callback
+        self.argtypes = None
+        self.restype = None
+
+    def __call__(self, *args, **kwargs):
+        if self.callback:
+            res = self.callback(*args, **kwargs)
+            if res is not None:
+                return res
+        return self.ret
+
 @contextlib.contextmanager
 def _mock_win32_os_context():
     patches = [patch("os.name", "nt")]
@@ -1910,20 +1924,6 @@ Shared
 
             closed_handles = []
 
-            class FakeFunc:
-                def __init__(self, ret=0, callback=None):
-                    self.ret = ret
-                    self.callback = callback
-                    self.argtypes = None
-                    self.restype = None
-
-                def __call__(self, *args, **kwargs):
-                    if self.callback:
-                        res = self.callback(*args, **kwargs)
-                        if res is not None:
-                            return res
-                    return self.ret
-
             class TokenInfoErrMockKernel32:
                 def __init__(self):
                     self._get_osfhandle = FakeFunc(123)
@@ -1932,16 +1932,29 @@ Shared
                     self.LocalFree = FakeFunc(None)
 
             class TokenInfoErrMockAdvApi32:
-                def GetSecurityInfo(self, *args, **kwargs):
-                    args[3]._obj.value = 1000
-                    args[7]._obj.value = 2000
+                def __init__(self):
+                    self.GetSecurityInfo = FakeFunc(0, self._mock_get_sec)
+                    self.OpenProcessToken = FakeFunc(True, self._mock_open_token)
+                    self.GetTokenInformation = FakeFunc(False, self._mock_token_info)
+                    self.EqualSid = FakeFunc(True)
+                    self.GetAce = FakeFunc(True)
+
+                def _mock_get_sec(self, *args, **kwargs):
+                    if len(args) >= 4 and args[3] is not None:
+                        args[3]._obj.value = 1000
+                    if len(args) >= 8 and args[7] is not None:
+                        args[7]._obj.value = 2000
                     return 0
-                def OpenProcessToken(self, hProcess, desiredAccess, pHandle):
-                    pHandle._obj.value = 888
+
+                def _mock_open_token(self, hProcess, desiredAccess, pHandle, *args, **kwargs):
+                    if pHandle is not None and hasattr(pHandle, "_obj"):
+                        pHandle._obj.value = 888
                     return True
-                def GetTokenInformation(self, hToken, infoClass, pInfo, cb, pCb):
-                    if not pInfo:
+
+                def _mock_token_info(self, hToken, infoClass, pInfo, cb, pCb, *args, **kwargs):
+                    if cb is not None and hasattr(cb, "value"):
                         cb.value = 24
+                    if not pInfo:
                         return False
                     else:
                         ctypes.set_last_error(1008)  # ERROR_NO_TOKEN
@@ -1992,15 +2005,30 @@ Shared
                     self.LocalFree = FakeFunc(None, lambda hlocal: freed_pointers.append(hlocal))
 
             class GetAceMockAdvApi32:
-                def GetSecurityInfo(self, *args, **kwargs):
-                    args[3]._obj.value = 1000
-                    args[7]._obj.value = 2000
+                def __init__(self):
+                    self.GetSecurityInfo = FakeFunc(0, self._mock_get_sec)
+                    self.OpenProcessToken = FakeFunc(True, self._mock_open_token)
+                    self.GetTokenInformation = FakeFunc(True, self._mock_token_info)
+                    self.EqualSid = FakeFunc(True)
+                    self.GetAce = FakeFunc(0, self._mock_get_ace)
+
+                def _mock_get_sec(self, *args, **kwargs):
+                    if len(args) >= 4 and args[3] is not None:
+                        args[3]._obj.value = 1000
+                    if len(args) >= 6 and args[5] is not None:
+                        args[5]._obj.value = ctypes.addressof(mock_acl.acl)
+                    if len(args) >= 8 and args[7] is not None:
+                        args[7]._obj.value = 2000
                     return 0
-                def OpenProcessToken(self, hProcess, desiredAccess, pHandle):
-                    pHandle._obj.value = 777
+
+                def _mock_open_token(self, hProcess, desiredAccess, pHandle, *args, **kwargs):
+                    if pHandle is not None and hasattr(pHandle, "_obj"):
+                        pHandle._obj.value = 777
                     return True
-                def GetTokenInformation(self, hToken, infoClass, pInfo, cb, pCb):
-                    cb.value = 24
+
+                def _mock_token_info(self, hToken, infoClass, pInfo, cb, pCb, *args, **kwargs):
+                    if cb is not None and hasattr(cb, "value"):
+                        cb.value = 24
                     if not pInfo:
                         return False
                     else:
@@ -2009,16 +2037,23 @@ Shared
                         tu = ctypes.cast(pInfo, ctypes.POINTER(TOKEN_USER)).contents
                         tu.User = 1000
                         return True
-                def EqualSid(self, sid1, sid2):
-                    return True
 
-            class GetAceFalseAdv(GetAceMockAdvApi32):
-                def GetAce(self, pDacl, index, pAce):
+                def _mock_get_ace(self, pDacl, index, pAce, *args, **kwargs):
                     ctypes.set_last_error(13)  # ERROR_INVALID_DATA
                     return 0
 
+            class GetAceNullAdv(GetAceMockAdvApi32):
+                def __init__(self):
+                    super().__init__()
+                    self.GetAce = FakeFunc(1, self._mock_get_ace_null)
+
+                def _mock_get_ace_null(self, pDacl, index, pAce, *args, **kwargs):
+                    if pAce is not None and hasattr(pAce, "_obj"):
+                        pAce._obj.value = 0
+                    return 1
+
             mock_kern = GetAceMockKernel32()
-            mock_adv_false = GetAceFalseAdv()
+            mock_adv_false = GetAceMockAdvApi32()
 
             def mock_dll_false(name, **kwargs):
                 if "kernel" in name.lower():
@@ -2056,11 +2091,6 @@ Shared
                         self.assertIn(777, closed_handles)
                         self.assertIn(2000, freed_pointers)
 
-            class GetAceNullAdv(GetAceMockAdvApi32):
-                def GetAce(self, pDacl, index, pAce):
-                    pAce.value = 0
-                    return 1
-
             mock_adv_null = GetAceNullAdv()
 
             def mock_dll_null(name, **kwargs):
@@ -2075,6 +2105,7 @@ Shared
                 with tempfile.TemporaryDirectory() as tmpdir:
                     s = self._setup_workspace(tmpdir, user_secret=None)
                     key_path = _approval_key_path(s.repo_root)
+                    key_path.parent.mkdir(parents=True, exist_ok=True)
                     key_path.write_bytes(secrets.token_bytes(32))
                     with open(key_path, "rb") as f:
                         fd = f.fileno()
