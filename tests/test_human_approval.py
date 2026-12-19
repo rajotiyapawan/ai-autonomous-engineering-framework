@@ -1358,6 +1358,7 @@ Shared
         if os.name == "nt":
             import ctypes
             from unittest.mock import patch
+            from scripts.schedule_task_dag import _validate_windows_approval_key_acl
             with tempfile.TemporaryDirectory() as tmpdir:
                 s = self._setup_workspace(tmpdir, user_secret=None)
                 key_path = _approval_key_path(s.repo_root)
@@ -1844,33 +1845,47 @@ Shared
             from unittest.mock import patch
             from scripts.schedule_task_dag import _validate_windows_approval_key_acl
 
-            closed_handles = []
-            freed_pointers = []
+            class FakeFunc:
+                def __init__(self, ret=0, callback=None):
+                    self.ret = ret
+                    self.callback = callback
+                    self.argtypes = None
+                    self.restype = None
+                def __call__(self, *args, **kwargs):
+                    if self.callback:
+                        return self.callback(*args, **kwargs)
+                    return self.ret
 
             class CleanupMockKernel32:
-                def _get_osfhandle(self, fd):
-                    return 123
-                def GetCurrentProcess(self):
-                    return 999
-                def CloseHandle(self, h):
-                    closed_handles.append(h)
-                    return True
-                def LocalFree(self, hlocal):
-                    freed_pointers.append(hlocal)
-                    return None
+                def __init__(self):
+                    self._get_osfhandle = FakeFunc(123)
+                    self.GetCurrentProcess = FakeFunc(999)
+                    self.CloseHandle = FakeFunc(True, lambda h: closed_handles.append(getattr(h, "value", h) if hasattr(h, "value") else h))
+                    self.LocalFree = FakeFunc(None, lambda hlocal: freed_pointers.append(getattr(hlocal, "value", hlocal) if hasattr(hlocal, "value") else hlocal))
 
             class CleanupMockAdvApi32:
-                def GetSecurityInfo(self, *args, **kwargs):
-                    args[3]._obj.value = 1000
-                    args[7]._obj.value = 2000
+                def __init__(self):
+                    self.GetSecurityInfo = FakeFunc(0, self._get_sec_info)
+                    self.OpenProcessToken = FakeFunc(True, self._open_proc_tok)
+                    self.GetTokenInformation = FakeFunc(False, self._get_tok_info)
+                    self.EqualSid = FakeFunc(False)
+                    self.CreateWellKnownSid = FakeFunc(False)
+
+                def _get_sec_info(self, *args, **kwargs):
+                    if len(args) >= 4 and args[3] is not None:
+                        args[3]._obj.value = 1000
+                    if len(args) >= 8 and args[7] is not None:
+                        args[7]._obj.value = 2000
                     return 0
-                def OpenProcessToken(self, hProcess, desiredAccess, pHandle):
-                    pHandle._obj.value = 777
+
+                def _open_proc_tok(self, hProcess, desiredAccess, pHandle):
+                    if pHandle is not None:
+                        pHandle._obj.value = 777
                     return True
-                def GetTokenInformation(self, hToken, infoClass, pInfo, cb, pCb):
-                    cb.value = 24
-                    return False
-                def EqualSid(self, sid1, sid2):
+
+                def _get_tok_info(self, hToken, infoClass, pInfo, cb, pCb):
+                    if pCb is not None:
+                        pCb._obj.value = 24
                     return False
 
             mock_kern = CleanupMockKernel32()
@@ -2477,22 +2492,39 @@ Shared
             from unittest.mock import patch
             from scripts.schedule_task_dag import _validate_windows_approval_key_acl
 
+            class FakeFunc:
+                def __init__(self, ret=0, callback=None):
+                    self.ret = ret
+                    self.callback = callback
+                    self.argtypes = None
+                    self.restype = None
+                def __call__(self, *args, **kwargs):
+                    if self.callback:
+                        return self.callback(*args, **kwargs)
+                    return self.ret
+
             class OwnerMockKernel32:
-                def _get_osfhandle(self, fd):
-                    return 123
-                def GetCurrentProcess(self):
-                    return 999
-                def CloseHandle(self, h):
-                    return True
-                def LocalFree(self, hlocal):
-                    return None
+                def __init__(self):
+                    self._get_osfhandle = FakeFunc(123)
+                    self.GetCurrentProcess = FakeFunc(999)
+                    self.CloseHandle = FakeFunc(True)
+                    self.LocalFree = FakeFunc(None)
 
             user_sid_val = 10001
             owner_sid_val = 20002
             file_sid_val = owner_sid_val  # File owned by TokenOwnerSID (BUILTIN\Administrators)
 
             class OwnerMockAdvApi32:
-                def GetSecurityInfo(self, *args, **kwargs):
+                def __init__(self):
+                    self.GetSecurityInfo = FakeFunc(0, self._get_sec_info)
+                    self.OpenProcessToken = FakeFunc(True, self._open_proc_tok)
+                    self.GetTokenInformation = FakeFunc(True, self._get_tok_info)
+                    self.EqualSid = FakeFunc(False, self._equal_sid)
+                    self.GetAce = FakeFunc(True, self._get_ace)
+                    self.MapGenericMask = FakeFunc(None)
+                    self.CreateWellKnownSid = FakeFunc(False)
+
+                def _get_sec_info(self, *args, **kwargs):
                     if len(args) >= 4 and args[3] is not None:
                         args[3]._obj.value = file_sid_val
                     if len(args) >= 6 and args[5] is not None:
@@ -2509,15 +2541,16 @@ Shared
                         args[7]._obj.value = 5000
                     return 0
 
-                def OpenProcessToken(self, hProcess, desiredAccess, pHandle):
-                    pHandle._obj.value = 777
+                def _open_proc_tok(self, hProcess, desiredAccess, pHandle):
+                    if pHandle is not None:
+                        pHandle._obj.value = 777
                     return True
 
-                def GetTokenInformation(self, hToken, infoClass, pInfo, cb, pCb):
-                    if pInfo is None:
+                def _get_tok_info(self, hToken, infoClass, pInfo, cb, pCb):
+                    if pCb is not None:
                         pCb._obj.value = 32
+                    if pInfo is None:
                         return True
-                    pCb._obj.value = 32
                     ptr = ctypes.cast(pInfo, ctypes.POINTER(ctypes.c_void_p))
                     if infoClass == 1:
                         ptr[0] = user_sid_val
@@ -2525,12 +2558,12 @@ Shared
                         ptr[0] = owner_sid_val
                     return True
 
-                def EqualSid(self, sid1, sid2):
+                def _equal_sid(self, sid1, sid2):
                     v1 = getattr(sid1, "value", sid1) if not isinstance(sid1, int) else sid1
                     v2 = getattr(sid2, "value", sid2) if not isinstance(sid2, int) else sid2
                     return v1 == v2
 
-                def GetAce(self, pAcl, index, pAce):
+                def _get_ace(self, pAcl, index, pAce):
                     if pAcl and pAce:
                         ace_bytes = (
                             (0).to_bytes(1, "little") +
@@ -2543,9 +2576,6 @@ Shared
                         pAce._obj.value = ctypes.addressof(buf)
                         return True
                     return False
-
-                def MapGenericMask(self, pMask, pMapping):
-                    pass
 
             mock_kern = OwnerMockKernel32()
             mock_adv = OwnerMockAdvApi32()
@@ -2565,6 +2595,171 @@ Shared
                         fd = f.fileno()
                         res = _validate_windows_approval_key_acl(fd, key_path)
                         self.assertTrue(res)
+
+    def test_windows_approval_key_acl_comprehensive_matrix(self):
+        """Proves Windows approval-key ACL validation accepts TokenUser, TokenOwner, and LocalSystem write ACEs, and rejects unauthorized owners or write principals."""
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+            from unittest.mock import patch
+            from scripts.schedule_task_dag import _validate_windows_approval_key_acl
+
+            class FakeFunc:
+                def __init__(self, ret=0, callback=None):
+                    self.ret = ret
+                    self.callback = callback
+                    self.argtypes = None
+                    self.restype = None
+                def __call__(self, *args, **kwargs):
+                    if self.callback:
+                        return self.callback(*args, **kwargs)
+                    return self.ret
+
+            user_sid = 10001
+            owner_sid = 20002
+            system_sid = 30003
+            rogue_sid = 99999
+
+            class MatrixMockKernel32:
+                def __init__(self):
+                    self._get_osfhandle = FakeFunc(123)
+                    self.GetCurrentProcess = FakeFunc(999)
+                    self.CloseHandle = FakeFunc(True)
+                    self.LocalFree = FakeFunc(None)
+
+            class MatrixMockAdvApi32:
+                def __init__(self, file_owner_sid=user_sid, ace_sids=None):
+                    self.file_owner_sid = file_owner_sid
+                    self.ace_sids = ace_sids or [user_sid]
+                    self.GetSecurityInfo = FakeFunc(0, self._get_sec_info)
+                    self.OpenProcessToken = FakeFunc(True, self._open_proc_tok)
+                    self.GetTokenInformation = FakeFunc(True, self._get_tok_info)
+                    self.EqualSid = FakeFunc(False, self._equal_sid)
+                    self.GetAce = FakeFunc(True, self._get_ace)
+                    self.MapGenericMask = FakeFunc(None)
+                    self.CreateWellKnownSid = FakeFunc(True, self._create_well_known_sid)
+
+                def _get_sec_info(self, *args, **kwargs):
+                    if len(args) >= 4 and args[3] is not None:
+                        args[3]._obj.value = self.file_owner_sid
+                    if len(args) >= 6 and args[5] is not None:
+                        acl_bytes = (
+                            (2).to_bytes(1, "little") +
+                            (0).to_bytes(1, "little") +
+                            (20).to_bytes(2, "little") +
+                            (len(self.ace_sids)).to_bytes(2, "little") +
+                            (0).to_bytes(2, "little")
+                        )
+                        buf = ctypes.create_string_buffer(acl_bytes)
+                        args[5]._obj.value = ctypes.addressof(buf)
+                    if len(args) >= 8 and args[7] is not None:
+                        args[7]._obj.value = 5000
+                    return 0
+
+                def _open_proc_tok(self, hProcess, desiredAccess, pHandle):
+                    if pHandle is not None:
+                        pHandle._obj.value = 777
+                    return True
+
+                def _get_tok_info(self, hToken, infoClass, pInfo, cb, pCb):
+                    if pCb is not None:
+                        pCb._obj.value = 32
+                    if pInfo is None:
+                        return True
+                    ptr = ctypes.cast(pInfo, ctypes.POINTER(ctypes.c_void_p))
+                    if infoClass == 1:
+                        ptr[0] = user_sid
+                    elif infoClass == 4:
+                        ptr[0] = owner_sid
+                    return True
+
+                def _equal_sid(self, sid1, sid2):
+                    v1 = getattr(sid1, "value", sid1) if not isinstance(sid1, int) else sid1
+                    v2 = getattr(sid2, "value", sid2) if not isinstance(sid2, int) else sid2
+                    return v1 == v2
+
+                def _get_ace(self, pAcl, index, pAce):
+                    if pAcl and pAce and index < len(self.ace_sids):
+                        target_sid = self.ace_sids[index]
+                        ace_bytes = (
+                            (0).to_bytes(1, "little") +
+                            (0).to_bytes(1, "little") +
+                            (12).to_bytes(2, "little") +
+                            (0x1F01FF).to_bytes(4, "little") +
+                            target_sid.to_bytes(4, "little")
+                        )
+                        buf = ctypes.create_string_buffer(ace_bytes)
+                        pAce._obj.value = ctypes.addressof(buf)
+                        return True
+                    return False
+
+                def _create_well_known_sid(self, wellKnownSidType, pDomainSid, pSid, pcbSid):
+                    if pSid is not None:
+                        ptr = ctypes.cast(pSid, ctypes.POINTER(ctypes.c_void_p))
+                        ptr[0] = system_sid
+                    return True
+
+            mk_kern = MatrixMockKernel32()
+
+            # Case 1: Owned by TokenUserSID -> SUCCEEDS
+            mk_adv1 = MatrixMockAdvApi32(file_owner_sid=user_sid, ace_sids=[user_sid])
+            with patch("ctypes.WinDLL", side_effect=lambda name, **kw: mk_adv1 if "advapi" in name.lower() else mk_kern, create=True):
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    s = self._setup_workspace(tmpdir, user_secret=None)
+                    key_path = _approval_key_path(s.repo_root)
+                    key_path.parent.mkdir(parents=True, exist_ok=True)
+                    key_path.write_bytes(secrets.token_bytes(32))
+                    with open(key_path, "rb") as f:
+                        self.assertTrue(_validate_windows_approval_key_acl(f.fileno(), key_path))
+
+            # Case 2: Owned by TokenOwnerSID -> SUCCEEDS
+            mk_adv2 = MatrixMockAdvApi32(file_owner_sid=owner_sid, ace_sids=[owner_sid])
+            with patch("ctypes.WinDLL", side_effect=lambda name, **kw: mk_adv2 if "advapi" in name.lower() else mk_kern, create=True):
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    s = self._setup_workspace(tmpdir, user_secret=None)
+                    key_path = _approval_key_path(s.repo_root)
+                    key_path.parent.mkdir(parents=True, exist_ok=True)
+                    key_path.write_bytes(secrets.token_bytes(32))
+                    with open(key_path, "rb") as f:
+                        self.assertTrue(_validate_windows_approval_key_acl(f.fileno(), key_path))
+
+            # Case 3: Owned by neither -> FAILS
+            mk_adv3 = MatrixMockAdvApi32(file_owner_sid=rogue_sid, ace_sids=[user_sid])
+            with patch("ctypes.WinDLL", side_effect=lambda name, **kw: mk_adv3 if "advapi" in name.lower() else mk_kern, create=True), \
+                 patch("scripts.schedule_task_dag._collect_windows_approval_key_diagnostics", return_value="[DIAG]"):
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    s = self._setup_workspace(tmpdir, user_secret=None)
+                    key_path = _approval_key_path(s.repo_root)
+                    key_path.parent.mkdir(parents=True, exist_ok=True)
+                    key_path.write_bytes(secrets.token_bytes(32))
+                    with open(key_path, "rb") as f:
+                        with self.assertRaises(ValueError) as err_ctx:
+                            _validate_windows_approval_key_acl(f.fileno(), key_path)
+                        self.assertIn("owner does not match", str(err_ctx.exception))
+
+            # Case 4: LocalSystem write ACE accepted -> SUCCEEDS
+            mk_adv4 = MatrixMockAdvApi32(file_owner_sid=user_sid, ace_sids=[user_sid, system_sid])
+            with patch("ctypes.WinDLL", side_effect=lambda name, **kw: mk_adv4 if "advapi" in name.lower() else mk_kern, create=True):
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    s = self._setup_workspace(tmpdir, user_secret=None)
+                    key_path = _approval_key_path(s.repo_root)
+                    key_path.parent.mkdir(parents=True, exist_ok=True)
+                    key_path.write_bytes(secrets.token_bytes(32))
+                    with open(key_path, "rb") as f:
+                        self.assertTrue(_validate_windows_approval_key_acl(f.fileno(), key_path))
+
+            # Case 5: Unauthorized write ACE -> FAILS
+            mk_adv5 = MatrixMockAdvApi32(file_owner_sid=user_sid, ace_sids=[user_sid, rogue_sid])
+            with patch("ctypes.WinDLL", side_effect=lambda name, **kw: mk_adv5 if "advapi" in name.lower() else mk_kern, create=True):
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    s = self._setup_workspace(tmpdir, user_secret=None)
+                    key_path = _approval_key_path(s.repo_root)
+                    key_path.parent.mkdir(parents=True, exist_ok=True)
+                    key_path.write_bytes(secrets.token_bytes(32))
+                    with open(key_path, "rb") as f:
+                        with self.assertRaises(ValueError) as err_ctx:
+                            _validate_windows_approval_key_acl(f.fileno(), key_path)
+                        self.assertIn("grants write-capable access to non-owner principal", str(err_ctx.exception))
 
 
 if __name__ == "__main__":

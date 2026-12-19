@@ -1754,6 +1754,19 @@ def _validate_windows_approval_key_acl(fd, key_path):
                     pass
             return 0
 
+        WinLocalSystemSid = 22
+        pLocalSystemSid = ctypes.create_string_buffer(68)
+        cbLocalSystemSid = wintypes.DWORD(68)
+        has_local_system_sid = False
+        if hasattr(advapi32, "CreateWellKnownSid"):
+            try:
+                advapi32.CreateWellKnownSid.argtypes = [wintypes.DWORD, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD)]
+                advapi32.CreateWellKnownSid.restype = wintypes.BOOL
+                if advapi32.CreateWellKnownSid(WinLocalSystemSid, None, pLocalSystemSid, ctypes.byref(cbLocalSystemSid)):
+                    has_local_system_sid = True
+            except Exception:
+                pass
+
         pAce = ctypes.c_void_p()
         for i in range(ace_count):
             res_ace = advapi32.GetAce(pDacl, i, ctypes.byref(pAce))
@@ -1773,8 +1786,10 @@ def _validate_windows_approval_key_acl(fd, key_path):
 
                 if (mapped_mask.value & write_rights) != 0:
                     sid_ptr = ctypes.addressof(ace) + ctypes.sizeof(ACCESS_ALLOWED_ACE)
-                    is_authorized_writer = advapi32.EqualSid(sid_ptr, token_user_sid) or (
-                        token_owner_sid is not None and advapi32.EqualSid(sid_ptr, token_owner_sid)
+                    is_authorized_writer = (
+                        advapi32.EqualSid(sid_ptr, token_user_sid)
+                        or (token_owner_sid is not None and advapi32.EqualSid(sid_ptr, token_owner_sid))
+                        or (has_local_system_sid and advapi32.EqualSid(sid_ptr, pLocalSystemSid))
                     )
                     if not is_authorized_writer:
                         raise ValueError(f"ERR_APPROVAL_KEY_INSECURE: Approval key '{key_path}' grants write-capable access to non-owner principal.")
