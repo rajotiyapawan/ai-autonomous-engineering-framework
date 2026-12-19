@@ -1643,11 +1643,30 @@ Shared
             from unittest.mock import patch
             from scripts.schedule_task_dag import _validate_windows_approval_key_acl, _collect_windows_approval_key_diagnostics
 
-            class FakeGetSecurityInfoDLL:
-                def GetSecurityInfo(self, *args, **kwargs):
-                    return 5  # ERROR_ACCESS_DENIED status code
+            class MockKernel32:
+                def __init__(self):
+                    self._get_osfhandle = FakeFunc(123)
+                    self.GetCurrentProcess = FakeFunc(999)
+                    self.CloseHandle = FakeFunc(True)
+                    self.LocalFree = FakeFunc(None)
 
-            with patch("ctypes.WinDLL", return_value=FakeGetSecurityInfoDLL(), create=True):
+            class MockAdvApi32SecErr:
+                def __init__(self):
+                    self.GetSecurityInfo = FakeFunc(5)  # ERROR_ACCESS_DENIED status code
+                    self.OpenProcessToken = FakeFunc(True)
+                    self.GetTokenInformation = FakeFunc(True)
+                    self.EqualSid = FakeFunc(True)
+                    self.GetAce = FakeFunc(True)
+
+            mock_kern = MockKernel32()
+            mock_adv_err = MockAdvApi32SecErr()
+
+            def mock_dll_sec_err(name, **kwargs):
+                if "kernel" in name.lower():
+                    return mock_kern
+                return mock_adv_err
+
+            with patch("ctypes.WinDLL", side_effect=mock_dll_sec_err, create=True):
                 with self.assertRaises(ValueError) as ctx:
                     _validate_windows_approval_key_acl(fd=1, key_path="fake_key")
                 self.assertIn("error 5", str(ctx.exception))
