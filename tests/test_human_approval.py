@@ -1675,17 +1675,6 @@ Shared
             ace0 = struct.pack("BBHI", 0, 0, 4 + 4 + len(dummy_sid), 0x1F01FF) + dummy_sid
             ace_buf = ctypes.create_string_buffer(ace0)
 
-            class FakeFunc:
-                def __init__(self, ret=0, callback=None):
-                    self.ret = ret
-                    self.callback = callback
-                    self.argtypes = None
-                    self.restype = None
-                def __call__(self, *args, **kwargs):
-                    if self.callback:
-                        return self.callback(*args, **kwargs)
-                    return self.ret
-
             class ErrorReportingAdvApi32:
                 def __init__(self):
                     self.GetTokenInformation = FakeFunc(0, self._mock_token_info)
