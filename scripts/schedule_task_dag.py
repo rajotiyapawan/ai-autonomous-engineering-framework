@@ -5157,35 +5157,45 @@ class TaskScheduler:
             except Exception:
                 pass
 
-            t_replace_begin = time.perf_counter_ns()
-            try:
-                os.replace(str(unique_tmp), str(self.state_file))
-                t_replace_success = time.perf_counter_ns()
+            max_replace_attempts = 5
+            replace_attempt = 0
+            while True:
+                replace_attempt += 1
+                t_replace_begin = time.perf_counter_ns()
                 try:
-                    sys.stderr.write(
-                        f"DIAG_SCHED_REPLACE_SUCCESS: tid={tid}, "
-                        f"begin_ns={t_replace_begin}, success_ns={t_replace_success}, "
-                        f"src={unique_tmp}, dst={self.state_file}\n"
-                    )
-                    sys.stderr.flush()
-                except Exception:
-                    pass
-            except Exception as replace_ex:
-                t_replace_failure = time.perf_counter_ns()
-                win_err = getattr(replace_ex, "winerror", None)
-                err_no = getattr(replace_ex, "errno", None)
-                str_err = getattr(replace_ex, "strerror", None)
-                try:
-                    sys.stderr.write(
-                        f"DIAG_SCHED_REPLACE_FAILURE: tid={tid}, "
-                        f"begin_ns={t_replace_begin}, failure_ns={t_replace_failure}, "
-                        f"src={unique_tmp}, dst={self.state_file}, "
-                        f"ex_type={type(replace_ex).__name__}, winerror={win_err}, errno={err_no}, strerror={str_err}\n"
-                    )
-                    sys.stderr.flush()
-                except Exception:
-                    pass
-                raise
+                    os.replace(str(unique_tmp), str(self.state_file))
+                    t_replace_success = time.perf_counter_ns()
+                    try:
+                        sys.stderr.write(
+                            f"DIAG_SCHED_REPLACE_SUCCESS: tid={tid}, "
+                            f"begin_ns={t_replace_begin}, success_ns={t_replace_success}, "
+                            f"src={unique_tmp}, dst={self.state_file}\n"
+                        )
+                        sys.stderr.flush()
+                    except Exception:
+                        pass
+                    break
+                except Exception as replace_ex:
+                    t_replace_failure = time.perf_counter_ns()
+                    win_err = getattr(replace_ex, "winerror", None)
+                    err_no = getattr(replace_ex, "errno", None)
+                    str_err = getattr(replace_ex, "strerror", None)
+                    try:
+                        sys.stderr.write(
+                            f"DIAG_SCHED_REPLACE_FAILURE: tid={tid}, "
+                            f"begin_ns={t_replace_begin}, failure_ns={t_replace_failure}, "
+                            f"src={unique_tmp}, dst={self.state_file}, "
+                            f"ex_type={type(replace_ex).__name__}, winerror={win_err}, errno={err_no}, strerror={str_err}\n"
+                        )
+                        sys.stderr.flush()
+                    except Exception:
+                        pass
+
+                    is_win_err_5 = isinstance(replace_ex, PermissionError) and win_err == 5
+                    if is_win_err_5 and replace_attempt < max_replace_attempts:
+                        time.sleep(0.01)
+                        continue
+                    raise
         finally:
             if unique_tmp.exists():
                 try:
