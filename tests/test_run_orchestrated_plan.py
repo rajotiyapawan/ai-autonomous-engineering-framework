@@ -30,6 +30,7 @@ from scripts.schedule_task_dag import (
     TaskScheduler,
     init_baseline_manifest,
     sign_manifest_with_user_confirmation,
+    _safe_create_secure_file,
 )
 from scripts.autonomous_worker_runner import AutonomousWorkerRunner, FakeWorkerExecutionAdapter, WorkerExecutionAdapter, WorkerExecutionResult
 
@@ -513,8 +514,11 @@ class TestUnifiedOrchestratorBridge(unittest.TestCase):
         key_path = self.repo_root / ".git" / "approval.key"
         key_path.parent.mkdir(parents=True, exist_ok=True)
         fixed_key = bytes.fromhex("11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff")
-        key_path.write_bytes(fixed_key)
-        key_path.chmod(0o600)
+        fd = _safe_create_secure_file(key_path)
+        try:
+            os.write(fd, fixed_key)
+        finally:
+            os.close(fd)
         self._approve_plan(plan_file, "run_key_reuse")
 
         def fake_exec(ctx, timeout):
