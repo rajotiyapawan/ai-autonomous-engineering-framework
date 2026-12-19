@@ -1361,6 +1361,7 @@ Shared
             with tempfile.TemporaryDirectory() as tmpdir:
                 s = self._setup_workspace(tmpdir, user_secret=None)
                 key_path = _approval_key_path(s.repo_root)
+                key_path.parent.mkdir(parents=True, exist_ok=True)
                 key_path.write_bytes(secrets.token_bytes(32))
                 with open(key_path, "rb") as f:
                     fd = f.fileno()
@@ -1885,6 +1886,7 @@ Shared
                 with tempfile.TemporaryDirectory() as tmpdir:
                     s = self._setup_workspace(tmpdir, user_secret=None)
                     key_path = _approval_key_path(s.repo_root)
+                    key_path.parent.mkdir(parents=True, exist_ok=True)
                     key_path.write_bytes(secrets.token_bytes(32))
                     with open(key_path, "rb") as f:
                         fd = f.fileno()
@@ -2466,6 +2468,103 @@ Shared
             for t in threads:
                 t.join()
         self.assertGreater(len(execution_order), 0)
+
+    def test_windows_approval_key_acl_token_owner_sid_support(self):
+        """Proves that _validate_windows_approval_key_acl accepts files owned by TokenOwnerSID (e.g. BUILTIN\\Administrators when elevated)."""
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+            from unittest.mock import patch
+            from scripts.schedule_task_dag import _validate_windows_approval_key_acl
+
+            class OwnerMockKernel32:
+                def _get_osfhandle(self, fd):
+                    return 123
+                def GetCurrentProcess(self):
+                    return 999
+                def CloseHandle(self, h):
+                    return True
+                def LocalFree(self, hlocal):
+                    return None
+
+            user_sid_val = 10001
+            owner_sid_val = 20002
+            file_sid_val = owner_sid_val  # File owned by TokenOwnerSID (BUILTIN\Administrators)
+
+            class OwnerMockAdvApi32:
+                def GetSecurityInfo(self, *args, **kwargs):
+                    if len(args) >= 4 and args[3] is not None:
+                        args[3]._obj.value = file_sid_val
+                    if len(args) >= 6 and args[5] is not None:
+                        acl_bytes = (
+                            (2).to_bytes(1, "little") +
+                            (0).to_bytes(1, "little") +
+                            (20).to_bytes(2, "little") +
+                            (1).to_bytes(2, "little") +
+                            (0).to_bytes(2, "little")
+                        )
+                        buf = ctypes.create_string_buffer(acl_bytes)
+                        args[5]._obj.value = ctypes.addressof(buf)
+                    if len(args) >= 8 and args[7] is not None:
+                        args[7]._obj.value = 5000
+                    return 0
+
+                def OpenProcessToken(self, hProcess, desiredAccess, pHandle):
+                    pHandle._obj.value = 777
+                    return True
+
+                def GetTokenInformation(self, hToken, infoClass, pInfo, cb, pCb):
+                    if pInfo is None:
+                        pCb._obj.value = 32
+                        return True
+                    pCb._obj.value = 32
+                    ptr = ctypes.cast(pInfo, ctypes.POINTER(ctypes.c_void_p))
+                    if infoClass == 1:
+                        ptr[0] = user_sid_val
+                    elif infoClass == 4:
+                        ptr[0] = owner_sid_val
+                    return True
+
+                def EqualSid(self, sid1, sid2):
+                    v1 = getattr(sid1, "value", sid1) if not isinstance(sid1, int) else sid1
+                    v2 = getattr(sid2, "value", sid2) if not isinstance(sid2, int) else sid2
+                    return v1 == v2
+
+                def GetAce(self, pAcl, index, pAce):
+                    if pAcl and pAce:
+                        ace_bytes = (
+                            (0).to_bytes(1, "little") +
+                            (0).to_bytes(1, "little") +
+                            (12).to_bytes(2, "little") +
+                            (0x1F01FF).to_bytes(4, "little") +
+                            owner_sid_val.to_bytes(4, "little")
+                        )
+                        buf = ctypes.create_string_buffer(ace_bytes)
+                        pAce._obj.value = ctypes.addressof(buf)
+                        return True
+                    return False
+
+                def MapGenericMask(self, pMask, pMapping):
+                    pass
+
+            mock_kern = OwnerMockKernel32()
+            mock_adv = OwnerMockAdvApi32()
+
+            def mock_dll(name, **kwargs):
+                if "kernel" in name.lower():
+                    return mock_kern
+                return mock_adv
+
+            with patch("ctypes.WinDLL", side_effect=mock_dll, create=True):
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    s = self._setup_workspace(tmpdir, user_secret=None)
+                    key_path = _approval_key_path(s.repo_root)
+                    key_path.parent.mkdir(parents=True, exist_ok=True)
+                    key_path.write_bytes(secrets.token_bytes(32))
+                    with open(key_path, "rb") as f:
+                        fd = f.fileno()
+                        res = _validate_windows_approval_key_acl(fd, key_path)
+                        self.assertTrue(res)
 
 
 if __name__ == "__main__":

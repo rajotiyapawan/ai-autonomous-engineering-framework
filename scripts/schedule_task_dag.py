@@ -1614,6 +1614,7 @@ def _validate_windows_approval_key_acl(fd, key_path):
     DACL_SECURITY_INFORMATION = 0x00000004
     OWNER_SECURITY_INFORMATION = 0x00000001
     TokenUser = 1
+    TokenOwner = 4
     TOKEN_QUERY = 0x0008
 
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -1684,7 +1685,19 @@ def _validate_windows_approval_key_acl(fd, key_path):
 
             token_user_sid = ctypes.cast(buf, ctypes.POINTER(wintypes.LPVOID)).contents.value
 
-            if not advapi32.EqualSid(pSidOwner, token_user_sid):
+            token_owner_sid = None
+            cb_owner = wintypes.DWORD(0)
+            advapi32.GetTokenInformation(h_token, TokenOwner, None, 0, ctypes.byref(cb_owner))
+            if cb_owner.value > 0:
+                buf_owner = ctypes.create_string_buffer(cb_owner.value)
+                if advapi32.GetTokenInformation(h_token, TokenOwner, buf_owner, cb_owner, ctypes.byref(cb_owner)):
+                    token_owner_sid = ctypes.cast(buf_owner, ctypes.POINTER(wintypes.LPVOID)).contents.value
+
+            is_owner_match = advapi32.EqualSid(pSidOwner, token_user_sid) or (
+                token_owner_sid is not None and advapi32.EqualSid(pSidOwner, token_owner_sid)
+            )
+
+            if not is_owner_match:
                 diag_info = _collect_windows_approval_key_diagnostics(h_file, pSidOwner, h_token, pDacl, key_path)
                 try:
                     print(f"APPROVAL_KEY_OWNER_DIAGNOSTIC: {diag_info}", file=sys.stderr)
@@ -1760,7 +1773,10 @@ def _validate_windows_approval_key_acl(fd, key_path):
 
                 if (mapped_mask.value & write_rights) != 0:
                     sid_ptr = ctypes.addressof(ace) + ctypes.sizeof(ACCESS_ALLOWED_ACE)
-                    if not advapi32.EqualSid(sid_ptr, token_user_sid):
+                    is_authorized_writer = advapi32.EqualSid(sid_ptr, token_user_sid) or (
+                        token_owner_sid is not None and advapi32.EqualSid(sid_ptr, token_owner_sid)
+                    )
+                    if not is_authorized_writer:
                         raise ValueError(f"ERR_APPROVAL_KEY_INSECURE: Approval key '{key_path}' grants write-capable access to non-owner principal.")
     finally:
         if pSecurityDescriptor.value:
