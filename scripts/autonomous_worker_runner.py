@@ -1306,7 +1306,11 @@ class AutonomousWorkerRunner:
         timeout = timeout_seconds or self.default_timeout_seconds
 
         # Check if already claimed / in progress or claim now
-        state = self.scheduler.load_state()
+        self.scheduler.acquire_lock()
+        try:
+            state = self.scheduler.load_state()
+        finally:
+            self.scheduler.release_lock()
         t_info = state.get("task_states", {}).get(task_id, {})
         curr_st = t_info.get("internal_state", "PENDING")
 
@@ -1806,7 +1810,11 @@ class AutonomousWorkerRunner:
                 worker_subprocess_pid=result.worker_subprocess_pid,
             )
 
-            state = self.scheduler.load_state()
+            self.scheduler.acquire_lock()
+            try:
+                state = self.scheduler.load_state()
+            finally:
+                self.scheduler.release_lock()
             task_commit_sha = state.get("task_states", {}).get(task_id, {}).get("task_commit_sha")
 
             if commit_ok:
