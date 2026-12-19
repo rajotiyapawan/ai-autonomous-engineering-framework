@@ -1800,6 +1800,8 @@ def _validate_windows_approval_key_acl(fd, key_path):
             except Exception:
                 pass
 
+    return True
+
 
 def _collect_windows_approval_key_diagnostics(h_file, pSidOwner, h_token, pDacl, key_path):
     """

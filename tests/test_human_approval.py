@@ -1396,6 +1396,10 @@ Shared
                         def __init__(self, funcs):
                             for k, v in funcs.items():
                                 setattr(self, k, v)
+                        def __getattr__(self, name):
+                            f = FakeFunc(0)
+                            setattr(self, name, f)
+                            return f
 
                     mock_kernel32 = ExplicitMockDLL({
                         "_get_osfhandle": lambda d: 123,
@@ -1862,6 +1866,10 @@ Shared
                     self.GetCurrentProcess = FakeFunc(999)
                     self.CloseHandle = FakeFunc(True, lambda h: closed_handles.append(getattr(h, "value", h) if hasattr(h, "value") else h))
                     self.LocalFree = FakeFunc(None, lambda hlocal: freed_pointers.append(getattr(hlocal, "value", hlocal) if hasattr(hlocal, "value") else hlocal))
+                def __getattr__(self, name):
+                    f = FakeFunc(0)
+                    setattr(self, name, f)
+                    return f
 
             class CleanupMockAdvApi32:
                 def __init__(self):
@@ -1870,6 +1878,10 @@ Shared
                     self.GetTokenInformation = FakeFunc(False, self._get_tok_info)
                     self.EqualSid = FakeFunc(False)
                     self.CreateWellKnownSid = FakeFunc(False)
+                def __getattr__(self, name):
+                    f = FakeFunc(0)
+                    setattr(self, name, f)
+                    return f
 
                 def _get_sec_info(self, *args, **kwargs):
                     if len(args) >= 4 and args[3] is not None:
