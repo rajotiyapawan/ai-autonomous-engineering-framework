@@ -1684,12 +1684,8 @@ Shared
 
                 def _mock_token_info(self, h_token, info_class, buf, cb, pCb):
                     if not buf:
-                        if hasattr(cb, "_obj"):
-                            cb._obj.value = 0
-                        elif hasattr(cb, "contents"):
-                            cb.contents.value = 0
-                        else:
-                            cb.value = 0
+                        if pCb is not None and hasattr(pCb, "_obj"):
+                            pCb._obj.value = 0
                         ctypes.set_last_error(122)  # ERROR_INSUFFICIENT_BUFFER
                         return 0
                     else:
