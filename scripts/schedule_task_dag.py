@@ -1591,6 +1591,11 @@ def _is_symlink_or_reparse_point(path):
             FILE_ATTRIBUTE_REPARSE_POINT = 0x400
             if attrs_win == INVALID_FILE_ATTRIBUTES:
                 err = _safe_get_last_error()
+                print(f"DIAGNOSTIC_GET_FILE_ATTRIBUTES: path={path_str}, attrs_win=0x{attrs_win:08X}, err={err}", file=sys.stderr)
+                try:
+                    sys.stderr.flush()
+                except Exception:
+                    pass
                 if err not in (2, 3):  # ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND
                     return True
             elif attrs_win & FILE_ATTRIBUTE_REPARSE_POINT:
@@ -4532,7 +4537,27 @@ class TaskScheduler:
         if not file_path.exists():
             return None, "File missing"
         try:
-            content = file_path.read_text(encoding="utf-8")
+            tid = threading.get_ident()
+            t_open_begin = time.perf_counter_ns()
+            f = open(str(file_path), "r", encoding="utf-8")
+            try:
+                t_open_complete = time.perf_counter_ns()
+                content = f.read()
+                t_read_complete = time.perf_counter_ns()
+            finally:
+                f.close()
+                t_close_complete = time.perf_counter_ns()
+
+            try:
+                sys.stderr.write(
+                    f"DIAG_SCHED_READ: tid={tid}, file={file_path}, "
+                    f"open_begin={t_open_begin}, open_comp={t_open_complete}, "
+                    f"read_comp={t_read_complete}, close_comp={t_close_complete}\n"
+                )
+                sys.stderr.flush()
+            except Exception:
+                pass
+
             data = json.loads(content)
             if not isinstance(data, dict):
                 return None, "Root JSON must be object"
@@ -5107,13 +5132,60 @@ class TaskScheduler:
 
         self.work_dir.mkdir(parents=True, exist_ok=True)
         unique_tmp = Path(f"{self.state_file}.tmp.{uuid.uuid4().hex}")
+        tid = threading.get_ident()
+        t_tmp_open_begin = time.perf_counter_ns()
         try:
-            with open(str(unique_tmp), "w", encoding="utf-8") as f:
+            f = open(str(unique_tmp), "w", encoding="utf-8")
+            try:
+                t_tmp_open_comp = time.perf_counter_ns()
                 f.write(serialized)
+                t_tmp_write_comp = time.perf_counter_ns()
                 f.flush()
                 os.fsync(f.fileno())
+                t_tmp_fsync_comp = time.perf_counter_ns()
+            finally:
+                f.close()
+                t_tmp_close_comp = time.perf_counter_ns()
 
-            os.replace(str(unique_tmp), str(self.state_file))
+            try:
+                sys.stderr.write(
+                    f"DIAG_SCHED_TMP: tid={tid}, tmp={unique_tmp}, "
+                    f"open_begin={t_tmp_open_begin}, open_comp={t_tmp_open_comp}, "
+                    f"write_comp={t_tmp_write_comp}, fsync_comp={t_tmp_fsync_comp}, close_comp={t_tmp_close_comp}\n"
+                )
+                sys.stderr.flush()
+            except Exception:
+                pass
+
+            t_replace_begin = time.perf_counter_ns()
+            try:
+                os.replace(str(unique_tmp), str(self.state_file))
+                t_replace_success = time.perf_counter_ns()
+                try:
+                    sys.stderr.write(
+                        f"DIAG_SCHED_REPLACE_SUCCESS: tid={tid}, "
+                        f"begin_ns={t_replace_begin}, success_ns={t_replace_success}, "
+                        f"src={unique_tmp}, dst={self.state_file}\n"
+                    )
+                    sys.stderr.flush()
+                except Exception:
+                    pass
+            except Exception as replace_ex:
+                t_replace_failure = time.perf_counter_ns()
+                win_err = getattr(replace_ex, "winerror", None)
+                err_no = getattr(replace_ex, "errno", None)
+                str_err = getattr(replace_ex, "strerror", None)
+                try:
+                    sys.stderr.write(
+                        f"DIAG_SCHED_REPLACE_FAILURE: tid={tid}, "
+                        f"begin_ns={t_replace_begin}, failure_ns={t_replace_failure}, "
+                        f"src={unique_tmp}, dst={self.state_file}, "
+                        f"ex_type={type(replace_ex).__name__}, winerror={win_err}, errno={err_no}, strerror={str_err}\n"
+                    )
+                    sys.stderr.flush()
+                except Exception:
+                    pass
+                raise
         finally:
             if unique_tmp.exists():
                 try:
