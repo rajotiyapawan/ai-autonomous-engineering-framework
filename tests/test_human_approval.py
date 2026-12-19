@@ -1928,7 +1928,7 @@ Shared
                 def __init__(self):
                     self._get_osfhandle = FakeFunc(123)
                     self.GetCurrentProcess = FakeFunc(999)
-                    self.CloseHandle = FakeFunc(True, lambda h: closed_handles.append(h))
+                    self.CloseHandle = FakeFunc(True, lambda h: closed_handles.append(getattr(h, "value", h) if hasattr(h, "value") else h))
                     self.LocalFree = FakeFunc(None)
 
             class TokenInfoErrMockAdvApi32:
@@ -2001,8 +2001,8 @@ Shared
                 def __init__(self):
                     self._get_osfhandle = FakeFunc(123)
                     self.GetCurrentProcess = FakeFunc(999)
-                    self.CloseHandle = FakeFunc(True, lambda h: closed_handles.append(h))
-                    self.LocalFree = FakeFunc(None, lambda hlocal: freed_pointers.append(hlocal))
+                    self.CloseHandle = FakeFunc(True, lambda h: closed_handles.append(getattr(h, "value", h) if hasattr(h, "value") else h))
+                    self.LocalFree = FakeFunc(None, lambda hlocal: freed_pointers.append(getattr(hlocal, "value", hlocal) if hasattr(hlocal, "value") else hlocal))
 
             class GetAceMockAdvApi32:
                 def __init__(self):
