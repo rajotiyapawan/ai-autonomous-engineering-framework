@@ -1177,7 +1177,7 @@ Subtask goal for {task_id}
         (wt_dir / ".pytest_cache" / "v" / "cache" / "nodeids").write_text('["test_calc.py::test_add"]', encoding="utf-8")
 
         coord_head = self.scheduler.get_coordinator_head()
-        readme_sha = hashlib.sha256((wt_dir / "README.md").read_bytes()).hexdigest()
+        readme_sha = hashlib.sha256((wt_dir / "README.md").read_bytes().replace(b"\r\n", b"\n")).hexdigest()
 
         state = self.scheduler.load_state()
         t_info = state.setdefault("task_states", {}).setdefault("st-01", {})

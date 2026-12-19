@@ -1947,6 +1947,7 @@ Shared
                 with tempfile.TemporaryDirectory() as tmpdir:
                     s = self._setup_workspace(tmpdir, user_secret=None)
                     key_path = _approval_key_path(s.repo_root)
+                    key_path.parent.mkdir(parents=True, exist_ok=True)
                     key_path.write_bytes(secrets.token_bytes(32))
                     with open(key_path, "rb") as f:
                         fd = f.fileno()
@@ -2035,6 +2036,7 @@ Shared
                 with tempfile.TemporaryDirectory() as tmpdir:
                     s = self._setup_workspace(tmpdir, user_secret=None)
                     key_path = _approval_key_path(s.repo_root)
+                    key_path.parent.mkdir(parents=True, exist_ok=True)
                     key_path.write_bytes(secrets.token_bytes(32))
                     with open(key_path, "rb") as f:
                         fd = f.fileno()
@@ -2190,7 +2192,8 @@ Shared
         from scripts.schedule_task_dag import _collect_windows_approval_key_diagnostics
 
         stderr_buf = io.StringIO()
-        with patch("sys.stderr", stderr_buf):
+        with patch("sys.stderr", stderr_buf), \
+             patch("ctypes.WinDLL", side_effect=RuntimeError("DLL crash"), create=True):
             diag = _collect_windows_approval_key_diagnostics(
                 h_file=None,
                 pSidOwner=None,
@@ -2218,8 +2221,13 @@ Shared
 
             close_calls = []
 
+            real_close = os.close
             def mock_close_with_fault(fd):
                 close_calls.append(fd)
+                try:
+                    real_close(fd)
+                except Exception:
+                    pass
                 raise OSError("Simulated close fault")
 
             # 1. Primary ERR_APPROVAL_KEY_INSECURE preserved when close fails
