@@ -549,7 +549,7 @@ if subtask_id == "st-01":
     (cache_dir / "calc.cpython-312.pyc").write_bytes(b"pyc_data")
 elif subtask_id == "st-02":
     test_path = wt_path / "tests" / "test_calc.py"
-    test_path.write_text("from src.calc import add, multiply\\n\\ndef test_add():\\n    assert add(1, 2) == 3\\n\\ndef test_multiply():\\n    assert multiply(3, 4) == 12\\n", encoding="utf-8")
+    test_path.write_text("import unittest\\nfrom src.calc import add, multiply\\n\\nclass TestCalc(unittest.TestCase):\\n    def test_add(self):\\n        self.assertEqual(add(1, 2), 3)\\n\\n    def test_multiply(self):\\n        self.assertEqual(multiply(3, 4), 12)\\n", encoding="utf-8")
 
 print(f"Pycache Worker completed subtask {subtask_id}")
 sys.exit(0)
