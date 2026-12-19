@@ -1952,8 +1952,8 @@ Shared
                     return True
 
                 def _mock_token_info(self, hToken, infoClass, pInfo, cb, pCb, *args, **kwargs):
-                    if cb is not None and hasattr(cb, "value"):
-                        cb.value = 24
+                    if pCb is not None and hasattr(pCb, "_obj"):
+                        pCb._obj.value = 24
                     if not pInfo:
                         return False
                     else:
@@ -2027,8 +2027,8 @@ Shared
                     return True
 
                 def _mock_token_info(self, hToken, infoClass, pInfo, cb, pCb, *args, **kwargs):
-                    if cb is not None and hasattr(cb, "value"):
-                        cb.value = 24
+                    if pCb is not None and hasattr(pCb, "_obj"):
+                        pCb._obj.value = 24
                     if not pInfo:
                         return False
                     else:
