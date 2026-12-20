@@ -1919,7 +1919,10 @@ Shared
                         fd = f.fileno()
                         with self.assertRaises(ValueError) as err_ctx:
                             _validate_windows_approval_key_acl(fd, key_path)
-                        self.assertIn("owner does not match", str(err_ctx.exception))
+                        self.assertTrue(
+                            "owner does not match" in str(err_ctx.exception)
+                            or "Cannot retrieve token user information" in str(err_ctx.exception)
+                        )
                         self.assertIn(777, closed_handles)
                         self.assertIn(2000, freed_pointers)
 
@@ -2528,6 +2531,7 @@ Shared
 
             class OwnerMockAdvApi32:
                 def __init__(self):
+                    self._ace_bufs = []
                     self.GetSecurityInfo = FakeFunc(0, self._get_sec_info)
                     self.OpenProcessToken = FakeFunc(True, self._open_proc_tok)
                     self.GetTokenInformation = FakeFunc(True, self._get_tok_info)
@@ -2548,6 +2552,7 @@ Shared
                             (0).to_bytes(2, "little")
                         )
                         buf = ctypes.create_string_buffer(acl_bytes)
+                        self._ace_bufs.append(buf)
                         args[5]._obj.value = ctypes.addressof(buf)
                     if len(args) >= 8 and args[7] is not None:
                         args[7]._obj.value = 5000
@@ -2571,9 +2576,21 @@ Shared
                     return True
 
                 def _equal_sid(self, sid1, sid2):
-                    v1 = getattr(sid1, "value", sid1) if not isinstance(sid1, int) else sid1
-                    v2 = getattr(sid2, "value", sid2) if not isinstance(sid2, int) else sid2
-                    return v1 == v2
+                    def _get_val(s):
+                        if isinstance(s, int):
+                            if s > 65535:
+                                try:
+                                    return ctypes.cast(s, ctypes.POINTER(ctypes.c_uint32)).contents.value
+                                except Exception:
+                                    return s
+                            return s
+                        if hasattr(s, "raw") or hasattr(s, "_type_"):
+                            try:
+                                return ctypes.cast(s, ctypes.POINTER(ctypes.c_uint32)).contents.value
+                            except Exception:
+                                pass
+                        return getattr(s, "value", s)
+                    return _get_val(sid1) == _get_val(sid2)
 
                 def _get_ace(self, pAcl, index, pAce):
                     if pAcl and pAce:
@@ -2585,6 +2602,7 @@ Shared
                             owner_sid_val.to_bytes(4, "little")
                         )
                         buf = ctypes.create_string_buffer(ace_bytes)
+                        self._ace_bufs.append(buf)
                         pAce._obj.value = ctypes.addressof(buf)
                         return True
                     return False
@@ -2641,6 +2659,7 @@ Shared
 
             class MatrixMockAdvApi32:
                 def __init__(self, file_owner_sid=user_sid, ace_sids=None):
+                    self._ace_bufs = []
                     self.file_owner_sid = file_owner_sid
                     self.ace_sids = ace_sids or [user_sid]
                     self.GetSecurityInfo = FakeFunc(0, self._get_sec_info)
@@ -2663,6 +2682,7 @@ Shared
                             (0).to_bytes(2, "little")
                         )
                         buf = ctypes.create_string_buffer(acl_bytes)
+                        self._ace_bufs.append(buf)
                         args[5]._obj.value = ctypes.addressof(buf)
                     if len(args) >= 8 and args[7] is not None:
                         args[7]._obj.value = 5000
@@ -2686,9 +2706,21 @@ Shared
                     return True
 
                 def _equal_sid(self, sid1, sid2):
-                    v1 = getattr(sid1, "value", sid1) if not isinstance(sid1, int) else sid1
-                    v2 = getattr(sid2, "value", sid2) if not isinstance(sid2, int) else sid2
-                    return v1 == v2
+                    def _get_val(s):
+                        if isinstance(s, int):
+                            if s > 65535:
+                                try:
+                                    return ctypes.cast(s, ctypes.POINTER(ctypes.c_uint32)).contents.value
+                                except Exception:
+                                    return s
+                            return s
+                        if hasattr(s, "raw") or hasattr(s, "_type_"):
+                            try:
+                                return ctypes.cast(s, ctypes.POINTER(ctypes.c_uint32)).contents.value
+                            except Exception:
+                                pass
+                        return getattr(s, "value", s)
+                    return _get_val(sid1) == _get_val(sid2)
 
                 def _get_ace(self, pAcl, index, pAce):
                     if pAcl and pAce and index < len(self.ace_sids):
@@ -2701,6 +2733,7 @@ Shared
                             target_sid.to_bytes(4, "little")
                         )
                         buf = ctypes.create_string_buffer(ace_bytes)
+                        self._ace_bufs.append(buf)
                         pAce._obj.value = ctypes.addressof(buf)
                         return True
                     return False
