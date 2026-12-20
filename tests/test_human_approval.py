@@ -1317,15 +1317,16 @@ Shared
 
     def test_55_windows_symlink_and_reparse_point_rejection_for_approval_key(self):
         """Cross-platform: Approval key and manifest generation reject symlinked paths and reparse points."""
+        from scripts.schedule_task_dag import _safe_create_secure_file
         with tempfile.TemporaryDirectory() as tmpdir:
             subprocess.run(["git", "init"], cwd=tmpdir, check=True)
             s = self._setup_workspace(tmpdir, user_secret=None)
             key_path = _approval_key_path(s.repo_root)
             key_path.parent.mkdir(parents=True, exist_ok=True)
 
-            key_path.write_bytes(secrets.token_bytes(32))
-            if os.name != "nt":
-                os.chmod(str(key_path), 0o600)
+            fd = _safe_create_secure_file(key_path)
+            os.write(fd, secrets.token_bytes(32))
+            os.close(fd)
 
             key_bytes = _read_secure_approval_key(key_path)
             self.assertEqual(len(key_bytes), 32)
@@ -1849,6 +1850,9 @@ Shared
             from unittest.mock import patch
             from scripts.schedule_task_dag import _validate_windows_approval_key_acl
 
+            closed_handles = []
+            freed_pointers = []
+
             class FakeFunc:
                 def __init__(self, ret=0, callback=None):
                     self.ret = ret
@@ -1908,56 +1912,50 @@ Shared
                     return mock_kern
                 return mock_adv
 
-            try:
-                with patch("ctypes.WinDLL", side_effect=mock_dll, create=True), \
-                     patch("scripts.schedule_task_dag._collect_windows_approval_key_diagnostics", return_value="[DIAGNOSTIC]"):
-                    with tempfile.TemporaryDirectory() as tmpdir:
-                        s = self._setup_workspace(tmpdir, user_secret=None)
-                        key_path = _approval_key_path(s.repo_root)
-                        key_path.parent.mkdir(parents=True, exist_ok=True)
-                        key_path.write_bytes(secrets.token_bytes(32))
-                        with open(key_path, "rb") as f:
-                            fd = f.fileno()
-                            with self.assertRaises(ValueError) as err_ctx:
-                                _validate_windows_approval_key_acl(fd, key_path)
-                            self.assertTrue(
-                                "owner does not match" in str(err_ctx.exception)
-                                or "Cannot retrieve token user information" in str(err_ctx.exception)
-                            )
-                            self.assertIn(777, closed_handles)
-                            self.assertIn(2000, freed_pointers)
+            with patch("ctypes.WinDLL", side_effect=mock_dll, create=True), \
+                 patch("scripts.schedule_task_dag._collect_windows_approval_key_diagnostics", return_value="[DIAGNOSTIC]"):
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    s = self._setup_workspace(tmpdir, user_secret=None)
+                    key_path = _approval_key_path(s.repo_root)
+                    key_path.parent.mkdir(parents=True, exist_ok=True)
+                    key_path.write_bytes(secrets.token_bytes(32))
+                    with open(key_path, "rb") as f:
+                        fd = f.fileno()
+                        with self.assertRaises(ValueError) as err_ctx:
+                            _validate_windows_approval_key_acl(fd, key_path)
+                        self.assertTrue(
+                            "owner does not match" in str(err_ctx.exception)
+                            or "Cannot retrieve token user information" in str(err_ctx.exception)
+                        )
+                        self.assertIn(777, closed_handles)
+                        self.assertIn(2000, freed_pointers)
 
-                class FaultyCleanupKernel32(CleanupMockKernel32):
-                    def LocalFree(self, hlocal):
-                        raise RuntimeError("LocalFree fault")
+            class FaultyCleanupKernel32(CleanupMockKernel32):
+                def LocalFree(self, hlocal):
+                    raise RuntimeError("LocalFree fault")
 
-                faulty_kern = FaultyCleanupKernel32()
+            faulty_kern = FaultyCleanupKernel32()
 
-                def faulty_mock_dll(name, **kwargs):
-                    if "kernel" in name.lower():
-                        return faulty_kern
-                    return mock_adv
+            def faulty_mock_dll(name, **kwargs):
+                if "kernel" in name.lower():
+                    return faulty_kern
+                return mock_adv
 
-                with patch("ctypes.WinDLL", side_effect=faulty_mock_dll, create=True), \
-                     patch("scripts.schedule_task_dag._collect_windows_approval_key_diagnostics", return_value="[DIAGNOSTIC]"):
-                    with tempfile.TemporaryDirectory() as tmpdir:
-                        s = self._setup_workspace(tmpdir, user_secret=None)
-                        key_path = _approval_key_path(s.repo_root)
-                        key_path.parent.mkdir(parents=True, exist_ok=True)
-                        key_path.write_bytes(secrets.token_bytes(32))
-                        with open(key_path, "rb") as f:
-                            fd = f.fileno()
-                            with self.assertRaises(ValueError) as err_ctx:
-                                _validate_windows_approval_key_acl(fd, key_path)
-                            self.assertTrue(
-                                "owner does not match" in str(err_ctx.exception)
-                                or "Cannot retrieve token user information" in str(err_ctx.exception)
-                            )
-            except Exception as test60_ex:
-                import traceback
-                print(f"DIAG_TEST_60_FAIL: {test60_ex}\n{traceback.format_exc()}", file=sys.stderr)
-                sys.stderr.flush()
-                raise
+            with patch("ctypes.WinDLL", side_effect=faulty_mock_dll, create=True), \
+                 patch("scripts.schedule_task_dag._collect_windows_approval_key_diagnostics", return_value="[DIAGNOSTIC]"):
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    s = self._setup_workspace(tmpdir, user_secret=None)
+                    key_path = _approval_key_path(s.repo_root)
+                    key_path.parent.mkdir(parents=True, exist_ok=True)
+                    key_path.write_bytes(secrets.token_bytes(32))
+                    with open(key_path, "rb") as f:
+                        fd = f.fileno()
+                        with self.assertRaises(ValueError) as err_ctx:
+                            _validate_windows_approval_key_acl(fd, key_path)
+                        self.assertTrue(
+                            "owner does not match" in str(err_ctx.exception)
+                            or "Cannot retrieve token user information" in str(err_ctx.exception)
+                        )
         else:
             self.assertTrue(True)
 
@@ -2757,94 +2755,64 @@ Shared
             mk_kern = MatrixMockKernel32()
 
             # Case 1: Owned by TokenUserSID -> SUCCEEDS
-            try:
-                mk_adv1 = MatrixMockAdvApi32(file_owner_sid=user_sid, ace_sids=[user_sid])
-                with patch("ctypes.WinDLL", side_effect=lambda name, **kw: mk_adv1 if "advapi" in name.lower() else mk_kern, create=True):
-                    with tempfile.TemporaryDirectory() as tmpdir:
-                        s = self._setup_workspace(tmpdir, user_secret=None)
-                        key_path = _approval_key_path(s.repo_root)
-                        key_path.parent.mkdir(parents=True, exist_ok=True)
-                        key_path.write_bytes(secrets.token_bytes(32))
-                        with open(key_path, "rb") as f:
-                            self.assertTrue(_validate_windows_approval_key_acl(f.fileno(), key_path))
-            except Exception as ex1:
-                import traceback
-                print(f"DIAG_MATRIX_CASE_FAIL: case=1, ex={ex1}\n{traceback.format_exc()}", file=sys.stderr)
-                sys.stderr.flush()
-                raise
+            mk_adv1 = MatrixMockAdvApi32(file_owner_sid=user_sid, ace_sids=[user_sid])
+            with patch("ctypes.WinDLL", side_effect=lambda name, **kw: mk_adv1 if "advapi" in name.lower() else mk_kern, create=True):
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    s = self._setup_workspace(tmpdir, user_secret=None)
+                    key_path = _approval_key_path(s.repo_root)
+                    key_path.parent.mkdir(parents=True, exist_ok=True)
+                    key_path.write_bytes(secrets.token_bytes(32))
+                    with open(key_path, "rb") as f:
+                        self.assertTrue(_validate_windows_approval_key_acl(f.fileno(), key_path))
 
             # Case 2: Owned by TokenOwnerSID -> SUCCEEDS
-            try:
-                mk_adv2 = MatrixMockAdvApi32(file_owner_sid=owner_sid, ace_sids=[owner_sid])
-                with patch("ctypes.WinDLL", side_effect=lambda name, **kw: mk_adv2 if "advapi" in name.lower() else mk_kern, create=True):
-                    with tempfile.TemporaryDirectory() as tmpdir:
-                        s = self._setup_workspace(tmpdir, user_secret=None)
-                        key_path = _approval_key_path(s.repo_root)
-                        key_path.parent.mkdir(parents=True, exist_ok=True)
-                        key_path.write_bytes(secrets.token_bytes(32))
-                        with open(key_path, "rb") as f:
-                            self.assertTrue(_validate_windows_approval_key_acl(f.fileno(), key_path))
-            except Exception as ex2:
-                import traceback
-                print(f"DIAG_MATRIX_CASE_FAIL: case=2, ex={ex2}\n{traceback.format_exc()}", file=sys.stderr)
-                sys.stderr.flush()
-                raise
+            mk_adv2 = MatrixMockAdvApi32(file_owner_sid=owner_sid, ace_sids=[owner_sid])
+            with patch("ctypes.WinDLL", side_effect=lambda name, **kw: mk_adv2 if "advapi" in name.lower() else mk_kern, create=True):
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    s = self._setup_workspace(tmpdir, user_secret=None)
+                    key_path = _approval_key_path(s.repo_root)
+                    key_path.parent.mkdir(parents=True, exist_ok=True)
+                    key_path.write_bytes(secrets.token_bytes(32))
+                    with open(key_path, "rb") as f:
+                        self.assertTrue(_validate_windows_approval_key_acl(f.fileno(), key_path))
 
             # Case 3: Owned by neither -> FAILS
-            try:
-                mk_adv3 = MatrixMockAdvApi32(file_owner_sid=rogue_sid, ace_sids=[user_sid])
-                with patch("ctypes.WinDLL", side_effect=lambda name, **kw: mk_adv3 if "advapi" in name.lower() else mk_kern, create=True), \
-                     patch("scripts.schedule_task_dag._collect_windows_approval_key_diagnostics", return_value="[DIAG]"):
-                    with tempfile.TemporaryDirectory() as tmpdir:
-                        s = self._setup_workspace(tmpdir, user_secret=None)
-                        key_path = _approval_key_path(s.repo_root)
-                        key_path.parent.mkdir(parents=True, exist_ok=True)
-                        key_path.write_bytes(secrets.token_bytes(32))
-                        with open(key_path, "rb") as f:
-                            with self.assertRaises(ValueError) as err_ctx:
-                                _validate_windows_approval_key_acl(f.fileno(), key_path)
-                            self.assertIn("owner does not match", str(err_ctx.exception))
-            except Exception as ex3:
-                import traceback
-                print(f"DIAG_MATRIX_CASE_FAIL: case=3, ex={ex3}\n{traceback.format_exc()}", file=sys.stderr)
-                sys.stderr.flush()
-                raise
+            mk_adv3 = MatrixMockAdvApi32(file_owner_sid=rogue_sid, ace_sids=[user_sid])
+            with patch("ctypes.WinDLL", side_effect=lambda name, **kw: mk_adv3 if "advapi" in name.lower() else mk_kern, create=True), \
+                 patch("scripts.schedule_task_dag._collect_windows_approval_key_diagnostics", return_value="[DIAG]"):
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    s = self._setup_workspace(tmpdir, user_secret=None)
+                    key_path = _approval_key_path(s.repo_root)
+                    key_path.parent.mkdir(parents=True, exist_ok=True)
+                    key_path.write_bytes(secrets.token_bytes(32))
+                    with open(key_path, "rb") as f:
+                        with self.assertRaises(ValueError) as err_ctx:
+                            _validate_windows_approval_key_acl(f.fileno(), key_path)
+                        self.assertIn("owner does not match", str(err_ctx.exception))
 
             # Case 4: LocalSystem write ACE accepted -> SUCCEEDS
-            try:
-                mk_adv4 = MatrixMockAdvApi32(file_owner_sid=user_sid, ace_sids=[user_sid, system_sid])
-                with patch("ctypes.WinDLL", side_effect=lambda name, **kw: mk_adv4 if "advapi" in name.lower() else mk_kern, create=True):
-                    with tempfile.TemporaryDirectory() as tmpdir:
-                        s = self._setup_workspace(tmpdir, user_secret=None)
-                        key_path = _approval_key_path(s.repo_root)
-                        key_path.parent.mkdir(parents=True, exist_ok=True)
-                        key_path.write_bytes(secrets.token_bytes(32))
-                        with open(key_path, "rb") as f:
-                            self.assertTrue(_validate_windows_approval_key_acl(f.fileno(), key_path))
-            except Exception as ex4:
-                import traceback
-                print(f"DIAG_MATRIX_CASE_FAIL: case=4, ex={ex4}\n{traceback.format_exc()}", file=sys.stderr)
-                sys.stderr.flush()
-                raise
+            mk_adv4 = MatrixMockAdvApi32(file_owner_sid=user_sid, ace_sids=[user_sid, system_sid])
+            with patch("ctypes.WinDLL", side_effect=lambda name, **kw: mk_adv4 if "advapi" in name.lower() else mk_kern, create=True):
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    s = self._setup_workspace(tmpdir, user_secret=None)
+                    key_path = _approval_key_path(s.repo_root)
+                    key_path.parent.mkdir(parents=True, exist_ok=True)
+                    key_path.write_bytes(secrets.token_bytes(32))
+                    with open(key_path, "rb") as f:
+                        self.assertTrue(_validate_windows_approval_key_acl(f.fileno(), key_path))
 
             # Case 5: Unauthorized write ACE -> FAILS
-            try:
-                mk_adv5 = MatrixMockAdvApi32(file_owner_sid=user_sid, ace_sids=[user_sid, rogue_sid])
-                with patch("ctypes.WinDLL", side_effect=lambda name, **kw: mk_adv5 if "advapi" in name.lower() else mk_kern, create=True):
-                    with tempfile.TemporaryDirectory() as tmpdir:
-                        s = self._setup_workspace(tmpdir, user_secret=None)
-                        key_path = _approval_key_path(s.repo_root)
-                        key_path.parent.mkdir(parents=True, exist_ok=True)
-                        key_path.write_bytes(secrets.token_bytes(32))
-                        with open(key_path, "rb") as f:
-                            with self.assertRaises(ValueError) as err_ctx:
-                                _validate_windows_approval_key_acl(f.fileno(), key_path)
-                            self.assertIn("grants write-capable access to non-owner principal", str(err_ctx.exception))
-            except Exception as ex5:
-                import traceback
-                print(f"DIAG_MATRIX_CASE_FAIL: case=5, ex={ex5}\n{traceback.format_exc()}", file=sys.stderr)
-                sys.stderr.flush()
-                raise
+            mk_adv5 = MatrixMockAdvApi32(file_owner_sid=user_sid, ace_sids=[user_sid, rogue_sid])
+            with patch("ctypes.WinDLL", side_effect=lambda name, **kw: mk_adv5 if "advapi" in name.lower() else mk_kern, create=True):
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    s = self._setup_workspace(tmpdir, user_secret=None)
+                    key_path = _approval_key_path(s.repo_root)
+                    key_path.parent.mkdir(parents=True, exist_ok=True)
+                    key_path.write_bytes(secrets.token_bytes(32))
+                    with open(key_path, "rb") as f:
+                        with self.assertRaises(ValueError) as err_ctx:
+                            _validate_windows_approval_key_acl(f.fileno(), key_path)
+                        self.assertIn("grants write-capable access to non-owner principal", str(err_ctx.exception))
 
 
 if __name__ == "__main__":
