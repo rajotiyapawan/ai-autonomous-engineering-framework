@@ -1758,14 +1758,25 @@ def _validate_windows_approval_key_acl(fd, key_path):
         pLocalSystemSid = ctypes.create_string_buffer(68)
         cbLocalSystemSid = wintypes.DWORD(68)
         has_local_system_sid = False
+        cwks_ret = False
+        cwks_err = 0
         if hasattr(advapi32, "CreateWellKnownSid"):
             try:
                 advapi32.CreateWellKnownSid.argtypes = [wintypes.DWORD, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD)]
                 advapi32.CreateWellKnownSid.restype = wintypes.BOOL
-                if advapi32.CreateWellKnownSid(WinLocalSystemSid, None, pLocalSystemSid, ctypes.byref(cbLocalSystemSid)):
+                cwks_ret = bool(advapi32.CreateWellKnownSid(WinLocalSystemSid, None, pLocalSystemSid, ctypes.byref(cbLocalSystemSid)))
+                cwks_err = _safe_get_last_error()
+                if cwks_ret:
                     has_local_system_sid = True
-            except Exception:
-                pass
+            except Exception as cwks_ex:
+                cwks_err = str(cwks_ex)
+
+        try:
+            sid_hex = bytes(pLocalSystemSid[:12]).hex() if has_local_system_sid else "NONE"
+            print(f"DIAG_WELL_KNOWN_SID: ret={cwks_ret}, err={cwks_err}, has_sid={has_local_system_sid}, bytes={sid_hex}", file=sys.stderr)
+            sys.stderr.flush()
+        except Exception:
+            pass
 
         pAce = ctypes.c_void_p()
         for i in range(ace_count):
@@ -1786,11 +1797,19 @@ def _validate_windows_approval_key_acl(fd, key_path):
 
                 if (mapped_mask.value & write_rights) != 0:
                     sid_ptr = ctypes.addressof(ace) + ctypes.sizeof(ACCESS_ALLOWED_ACE)
-                    is_authorized_writer = (
-                        advapi32.EqualSid(sid_ptr, token_user_sid)
-                        or (token_owner_sid is not None and advapi32.EqualSid(sid_ptr, token_owner_sid))
-                        or (has_local_system_sid and advapi32.EqualSid(sid_ptr, pLocalSystemSid))
-                    )
+                    eq_user = bool(advapi32.EqualSid(sid_ptr, token_user_sid))
+                    eq_owner = bool(token_owner_sid is not None and advapi32.EqualSid(sid_ptr, token_owner_sid))
+                    eq_sys = bool(has_local_system_sid and advapi32.EqualSid(sid_ptr, pLocalSystemSid))
+                    is_authorized_writer = eq_user or eq_owner or eq_sys
+                    try:
+                        print(
+                            f"DIAG_ACE_CHECK: idx={i}, ace_type={ace_type}, mask={hex(mapped_mask.value)}, "
+                            f"eq_user={eq_user}, eq_owner={eq_owner}, eq_sys={eq_sys}, is_auth={is_authorized_writer}",
+                            file=sys.stderr
+                        )
+                        sys.stderr.flush()
+                    except Exception:
+                        pass
                     if not is_authorized_writer:
                         raise ValueError(f"ERR_APPROVAL_KEY_INSECURE: Approval key '{key_path}' grants write-capable access to non-owner principal.")
     finally:
