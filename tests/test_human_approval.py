@@ -2594,7 +2594,7 @@ Shared
                             return s
                         if hasattr(s, "raw") or hasattr(s, "_type_"):
                             try:
-                                return ctypes.cast(s, ctypes.POINTER(ctypes.c_uint32)).contents.value
+                                return ctypes.cast(ctypes.addressof(s), ctypes.POINTER(ctypes.c_uint32)).contents.value
                             except Exception:
                                 pass
                         return getattr(s, "value", s)
@@ -2724,7 +2724,7 @@ Shared
                             return s
                         if hasattr(s, "raw") or hasattr(s, "_type_"):
                             try:
-                                return ctypes.cast(s, ctypes.POINTER(ctypes.c_uint32)).contents.value
+                                return ctypes.cast(ctypes.addressof(s), ctypes.POINTER(ctypes.c_uint32)).contents.value
                             except Exception:
                                 pass
                         return getattr(s, "value", s)
