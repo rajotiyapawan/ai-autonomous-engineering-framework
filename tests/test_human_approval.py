@@ -2683,6 +2683,11 @@ Shared
                     self.CreateWellKnownSid = FakeFunc(True, self._create_well_known_sid)
                     self.LookupPrivilegeValueW = FakeFunc(True)
                     self.AdjustTokenPrivileges = FakeFunc(True)
+                    self.InitializeSecurityDescriptor = FakeFunc(True)
+                    self.SetSecurityDescriptorOwner = FakeFunc(True)
+                    self.InitializeAcl = FakeFunc(True)
+                    self.AddAccessAllowedAce = FakeFunc(True)
+                    self.SetSecurityDescriptorDacl = FakeFunc(True)
 
                 def __getattr__(self, name):
                     f = FakeFunc(0)
