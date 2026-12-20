@@ -2664,6 +2664,10 @@ Shared
                     self.GetCurrentProcess = FakeFunc(999)
                     self.CloseHandle = FakeFunc(True)
                     self.LocalFree = FakeFunc(None)
+                def __getattr__(self, name):
+                    f = FakeFunc(0)
+                    setattr(self, name, f)
+                    return f
 
             class MatrixMockAdvApi32:
                 def __init__(self, file_owner_sid=user_sid, ace_sids=None):
