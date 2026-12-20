@@ -2640,7 +2640,7 @@ Shared
             import ctypes
             from ctypes import wintypes
             from unittest.mock import patch
-            from scripts.schedule_task_dag import _validate_windows_approval_key_acl
+            from scripts.schedule_task_dag import _safe_create_secure_file, _validate_windows_approval_key_acl
 
             class FakeFunc:
                 def __init__(self, ret=0, callback=None):
