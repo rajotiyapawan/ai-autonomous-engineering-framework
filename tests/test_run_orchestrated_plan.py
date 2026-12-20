@@ -30,6 +30,7 @@ from scripts.schedule_task_dag import (
     TaskScheduler,
     init_baseline_manifest,
     sign_manifest_with_user_confirmation,
+    _safe_create_secure_file,
 )
 from scripts.autonomous_worker_runner import AutonomousWorkerRunner, FakeWorkerExecutionAdapter, WorkerExecutionAdapter, WorkerExecutionResult
 
@@ -513,8 +514,11 @@ class TestUnifiedOrchestratorBridge(unittest.TestCase):
         key_path = self.repo_root / ".git" / "approval.key"
         key_path.parent.mkdir(parents=True, exist_ok=True)
         fixed_key = bytes.fromhex("11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff")
-        key_path.write_bytes(fixed_key)
-        key_path.chmod(0o600)
+        fd = _safe_create_secure_file(key_path)
+        try:
+            os.write(fd, fixed_key)
+        finally:
+            os.close(fd)
         self._approve_plan(plan_file, "run_key_reuse")
 
         def fake_exec(ctx, timeout):
@@ -584,7 +588,27 @@ class TestUnifiedOrchestratorBridge(unittest.TestCase):
         plan_file = self._create_sample_plan()
         self._approve_plan(plan_file, "run_insecure_key")
         key_path = self.repo_root / ".git" / "approval.key"
-        key_path.chmod(0o644)
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+            pSD = ctypes.c_void_p()
+            advapi32 = ctypes.windll.advapi32
+            if advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                "D:(A;;GA;;;WD)", 1, ctypes.byref(pSD), None
+            ):
+                try:
+                    pDacl = ctypes.c_void_p()
+                    lPresent = wintypes.BOOL(False)
+                    defaulted = wintypes.BOOL(False)
+                    advapi32.GetSecurityDescriptorDacl(pSD, ctypes.byref(lPresent), ctypes.byref(pDacl), ctypes.byref(defaulted))
+                    if lPresent.value and pDacl.value:
+                        advapi32.SetNamedSecurityInfoW(
+                            str(key_path), 1, 0x00000004, None, None, pDacl, None
+                        )
+                finally:
+                    ctypes.windll.kernel32.LocalFree(pSD)
+        else:
+            key_path.chmod(0o644)
 
         res = run_orchestrated_plan(
             plan_file=plan_file,

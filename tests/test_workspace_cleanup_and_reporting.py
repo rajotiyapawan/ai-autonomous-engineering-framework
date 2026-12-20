@@ -1085,6 +1085,161 @@ Subtask goal for {task_id}
         ref3 = subprocess.run(["git", "show-ref", "--verify", f"refs/heads/{br3}"], cwd=self.repo_root, capture_output=True)
         self.assertEqual(ref3.returncode, 0, "Non-integrated branch MUST NOT be retired!")
 
+    def test_35_pre_integration_succeeded_task_defers_cleanup_and_preserves_worktree(self):
+        """35. Tasks in SUCCEEDED state with pending integration skip cleanup and preserve worktree."""
+        ok_wt, wt_path = self.scheduler.setup_worktree("st-01")
+        self.assertTrue(ok_wt)
+        wt_dir = Path(wt_path)
+
+        (wt_dir / "__pycache__").mkdir(parents=True, exist_ok=True)
+        (wt_dir / "__pycache__" / "test.pyc").write_bytes(b"compiled")
+
+        state = self.scheduler.load_state()
+        t_info = state.setdefault("task_states", {}).setdefault("st-01", {})
+        t_info["internal_state"] = "SUCCEEDED"
+        t_info["integration_status"] = "NOT_STARTED"
+        t_info["worktree_path"] = wt_path
+        t_info["worker_process_termination"] = {
+            "containment_status": "CONTAINED",
+            "process_tree_reaped": True,
+            "exit_code": 0,
+        }
+        self.scheduler.save_state_atomic(state)
+
+        cleaner = WorkspaceCleaner(scheduler=self.scheduler)
+        res = cleaner.cleanup_or_quarantine_terminal_worktree("st-01", require_operator_auth=False)
+
+        self.assertTrue(res["success"])
+        self.assertTrue(res.get("skipped_pending_integration"))
+        self.assertTrue(wt_dir.exists())
+
+    def test_36_integration_failure_quarantines_and_preserves_worktree(self):
+        """36. Tasks with failed integration transition to CLEANUP_NEEDS_REVIEW and preserve worktree."""
+        ok_wt, wt_path = self.scheduler.setup_worktree("st-01")
+        self.assertTrue(ok_wt)
+        wt_dir = Path(wt_path)
+
+        state = self.scheduler.load_state()
+        t_info = state.setdefault("task_states", {}).setdefault("st-01", {})
+        t_info["internal_state"] = "NEEDS_REVIEW"
+        t_info["integration_status"] = "NEEDS_REVIEW"
+        t_info["worktree_path"] = wt_path
+        t_info["worker_process_termination"] = {
+            "containment_status": "CONTAINED",
+            "process_tree_reaped": True,
+            "exit_code": 1,
+        }
+        self.scheduler.save_state_atomic(state)
+
+        cleaner = WorkspaceCleaner(scheduler=self.scheduler)
+        res = cleaner.cleanup_or_quarantine_terminal_worktree("st-01", require_operator_auth=False)
+
+        self.assertFalse(res["success"])
+        self.assertTrue(res.get("quarantined"))
+        self.assertEqual(res["cleanup_status"], "CLEANUP_NEEDS_REVIEW")
+        self.assertTrue(wt_dir.exists())
+
+    def test_37_repeated_cleanup_is_idempotent(self):
+        """37. Repeated cleanup requests on CLEANUP_COMPLETED tasks return idempotent success."""
+        state = self.scheduler.load_state()
+        state.setdefault("task_states", {}).setdefault("st-01", {})["cleanup_status"] = "CLEANUP_COMPLETED"
+        state["task_states"]["st-01"]["internal_state"] = "VERIFIED_INTEGRATED"
+        self.scheduler.save_state_atomic(state)
+
+        cleaner = WorkspaceCleaner(scheduler=self.scheduler)
+        res1 = cleaner.cleanup_or_quarantine_terminal_worktree("st-01", require_operator_auth=False)
+        res2 = cleaner.cleanup_or_quarantine_terminal_worktree("st-01", require_operator_auth=False)
+
+        self.assertTrue(res1["success"])
+        self.assertTrue(res1.get("already_cleaned"))
+        self.assertTrue(res2["success"])
+        self.assertTrue(res2.get("already_cleaned"))
+
+    def test_38_python_multiversion_pycache_does_not_fail_condition_5(self):
+        """38. Worktrees containing Python 3.9, 3.10, and 3.12 cpython cache files in __pycache__ do not fail Condition 5."""
+        import hashlib
+        ok_wt, wt_path = self.scheduler.setup_worktree("st-01")
+        self.assertTrue(ok_wt)
+        wt_dir = Path(wt_path)
+
+        # Create Python 3.9, 3.10, and 3.12 bytecode cache artifacts inside src/__pycache__ and tests/__pycache__
+        (wt_dir / "src" / "__pycache__").mkdir(parents=True, exist_ok=True)
+        (wt_dir / "src" / "__pycache__" / "calc.cpython-39.pyc").write_bytes(b"pyc_39")
+        (wt_dir / "src" / "__pycache__" / "calc.cpython-310.pyc").write_bytes(b"pyc_310")
+        (wt_dir / "src" / "__pycache__" / "calc.cpython-312.pyc").write_bytes(b"pyc_312")
+
+        (wt_dir / "tests" / "__pycache__").mkdir(parents=True, exist_ok=True)
+        (wt_dir / "tests" / "__pycache__" / "test_calc.cpython-39.pyc").write_bytes(b"pyc_39")
+        (wt_dir / "tests" / "__pycache__" / "test_calc.cpython-310.pyc").write_bytes(b"pyc_310")
+        (wt_dir / "tests" / "__pycache__" / "test_calc.cpython-312.pyc").write_bytes(b"pyc_312")
+
+        (wt_dir / ".pytest_cache" / "v" / "cache").mkdir(parents=True, exist_ok=True)
+        (wt_dir / ".pytest_cache" / "v" / "cache" / "nodeids").write_text('["test_calc.py::test_add"]', encoding="utf-8")
+
+        coord_head = self.scheduler.get_coordinator_head()
+        readme_sha = hashlib.sha256((wt_dir / "README.md").read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+
+        state = self.scheduler.load_state()
+        t_info = state.setdefault("task_states", {}).setdefault("st-01", {})
+        t_info["internal_state"] = "VERIFIED_INTEGRATED"
+        t_info["integration_status"] = "INTEGRATED"
+        t_info["post_integration_verification_status"] = "VERIFIED_INTEGRATED"
+        t_info["verification_passed"] = True
+        t_info["worktree_path"] = wt_path
+        t_info["task_commit_status"] = "COMMITTED"
+        t_info["task_commit_sha"] = coord_head
+        t_info["task_commit_files"] = ["README.md"]
+        t_info["task_commit_output_hashes"] = {"README.md": readme_sha}
+        t_info["worker_process_termination"] = {
+            "containment_status": "CONTAINED",
+            "process_tree_reaped": True,
+            "exit_code": 0,
+        }
+        self.scheduler.save_state_atomic(state)
+
+        evaluator = WorkspaceCleanupEvaluator(scheduler=self.scheduler)
+        can_clean, reason = evaluator.can_cleanup_worktree("st-01", state=state, require_operator_auth=False)
+
+        self.assertTrue(can_clean, f"Python 3.9/3.10/3.12 __pycache__ files must not fail Condition 5: {reason}")
+
+    def test_39_genuine_untracked_developer_file_blocks_condition_5_cleanup(self):
+        """39. Genuine untracked developer files inside worktree still fail Condition 5 and block cleanup."""
+        import hashlib
+        ok_wt, wt_path = self.scheduler.setup_worktree("st-01")
+        self.assertTrue(ok_wt)
+        wt_dir = Path(wt_path)
+
+        # Add genuine developer-created untracked file inside worktree
+        (wt_dir / "untracked_draft_notes.txt").write_text("untracked developer notes", encoding="utf-8")
+
+        coord_head = self.scheduler.get_coordinator_head()
+        readme_sha = hashlib.sha256((wt_dir / "README.md").read_bytes()).hexdigest()
+
+        state = self.scheduler.load_state()
+        t_info = state.setdefault("task_states", {}).setdefault("st-01", {})
+        t_info["internal_state"] = "VERIFIED_INTEGRATED"
+        t_info["integration_status"] = "INTEGRATED"
+        t_info["post_integration_verification_status"] = "VERIFIED_INTEGRATED"
+        t_info["verification_passed"] = True
+        t_info["worktree_path"] = wt_path
+        t_info["task_commit_status"] = "COMMITTED"
+        t_info["task_commit_sha"] = coord_head
+        t_info["task_commit_files"] = ["README.md"]
+        t_info["task_commit_output_hashes"] = {"README.md": readme_sha}
+        t_info["worker_process_termination"] = {
+            "containment_status": "CONTAINED",
+            "process_tree_reaped": True,
+            "exit_code": 0,
+        }
+        self.scheduler.save_state_atomic(state)
+
+        evaluator = WorkspaceCleanupEvaluator(scheduler=self.scheduler)
+        can_clean, reason = evaluator.can_cleanup_worktree("st-01", state=state, require_operator_auth=False)
+
+        self.assertFalse(can_clean, "Genuine untracked developer file must fail Condition 5")
+        self.assertIn("Condition 5 Violation: Worktree contains unpreserved unique files", reason)
+        self.assertIn("untracked_draft_notes.txt", reason)
+
 
 if __name__ == "__main__":
     unittest.main()

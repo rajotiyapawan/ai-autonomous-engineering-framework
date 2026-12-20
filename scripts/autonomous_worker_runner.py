@@ -669,7 +669,10 @@ class AutonomousWorkerRunner:
         Preserves strict rejection of arbitrary .tmp or developer files outside exact framework locations.
         """
         p_parts = Path(norm_p).parts
-        if norm_p in KNOWN_SCHEDULER_RUNTIME_FILES:
+        if norm_p in KNOWN_SCHEDULER_RUNTIME_FILES or any(
+            norm_p.startswith(f + ".") or norm_p.endswith(f"/{f}") or f"/{f}." in norm_p
+            for f in KNOWN_SCHEDULER_RUNTIME_FILES
+        ):
             return True
         if include_prep_state and (norm_p == ".preparation_state.json" or norm_p.endswith("/.preparation_state.json")):
             return True
@@ -920,6 +923,8 @@ class AutonomousWorkerRunner:
             for p_norm in combined_active_paths:
                 if self._is_known_runtime_or_metadata_path(p_norm, include_prep_state=True):
                     continue
+                if "__pycache__" in p_norm.split("/") or p_norm.endswith((".pyc", ".pyo")):
+                    continue
 
                 is_allowed = any(
                     p_norm == af.replace("\\", "/").strip("/")
@@ -1130,7 +1135,11 @@ class AutonomousWorkerRunner:
         provenance: str = "HOST_OBSERVED",
         worker_subprocess_pid: Optional[int] = None,
     ) -> None:
-        state_term = self.scheduler.load_state()
+        self.scheduler.acquire_lock()
+        try:
+            state_term = self.scheduler.load_state()
+        finally:
+            self.scheduler.release_lock()
         t_info_term = state_term.setdefault("task_states", {}).setdefault(task_id, {})
         term_dict = {
             "attempt_id": attempt_id,
@@ -1301,7 +1310,11 @@ class AutonomousWorkerRunner:
         timeout = timeout_seconds or self.default_timeout_seconds
 
         # Check if already claimed / in progress or claim now
-        state = self.scheduler.load_state()
+        self.scheduler.acquire_lock()
+        try:
+            state = self.scheduler.load_state()
+        finally:
+            self.scheduler.release_lock()
         t_info = state.get("task_states", {}).get(task_id, {})
         curr_st = t_info.get("internal_state", "PENDING")
 
@@ -1341,14 +1354,95 @@ class AutonomousWorkerRunner:
             ok, setup_res = self.scheduler.setup_worktree(task_id, branch_slug=self.scheduler.branch_slug)
             if ok:
                 wt_dir = Path(setup_res).resolve()
+            else:
+                err_msg = f"ERR_WORKTREE_SETUP_FAILED: Worktree path '{wt_dir}' does not exist and setup_worktree failed: {setup_res}"
+                self._ingest_runner_event(
+                    event_type="WORKER_FAILED",
+                    task_id=task_id,
+                    attempt_id=attempt_id,
+                    payload={
+                        "dispatch_id": dispatch_id,
+                        "agent_reported": {
+                            "summary": "Worktree setup failed",
+                            "completion_claimed": False,
+                        },
+                        "runtime_observed": {
+                            "evidence_observed": False,
+                            "verification_passed": False,
+                            "exit_code": 1,
+                            "error_log_summary": err_msg,
+                        },
+                    },
+                )
+                self._record_worker_process_termination(
+                    task_id=task_id,
+                    attempt_id=attempt_id,
+                    exit_code=1,
+                    containment_status="CONTAINED",
+                    process_tree_reaped=True,
+                    worker_subprocess_pid=None,
+                )
+                return {
+                    "success": False,
+                    "task_id": task_id,
+                    "error": err_msg,
+                }
 
-        # Ingest WORKER_START
-        self._ingest_runner_event(
-            event_type="WORKER_START",
-            task_id=task_id,
-            attempt_id=attempt_id,
-            payload={"dispatch_id": dispatch_id},
-        )
+        # Pre-start worktree preparation and WORKER_START ingestion
+        try:
+            # Sync current coordinator HEAD into worktree branch so dependent tasks see integrated prerequisite changes
+            try:
+                coord_head = self.scheduler.get_coordinator_head()
+                if coord_head:
+                    run_governed_git_cmd(
+                        ["git", "merge", "--no-ff", "-m", f"Sync coordinator HEAD {coord_head[:7]}", coord_head],
+                        cwd=wt_dir,
+                        capture_output=True,
+                        text=True,
+                    )
+            except Exception:
+                pass
+
+            # Ingest WORKER_START
+            self._ingest_runner_event(
+                event_type="WORKER_START",
+                task_id=task_id,
+                attempt_id=attempt_id,
+                payload={"dispatch_id": dispatch_id},
+            )
+        except Exception as pre_start_ex:
+            err_msg = f"ERR_WORKTREE_PRE_START_SETUP_FAILED: Pre-start setup failed for '{task_id}': {pre_start_ex}"
+            self._ingest_runner_event(
+                event_type="WORKER_FAILED",
+                task_id=task_id,
+                attempt_id=attempt_id,
+                payload={
+                    "dispatch_id": dispatch_id,
+                    "agent_reported": {
+                        "summary": "Pre-start setup failed",
+                        "completion_claimed": False,
+                    },
+                    "runtime_observed": {
+                        "evidence_observed": False,
+                        "verification_passed": False,
+                        "exit_code": 1,
+                        "error_log_summary": err_msg,
+                    },
+                },
+            )
+            self._record_worker_process_termination(
+                task_id=task_id,
+                attempt_id=attempt_id,
+                exit_code=1,
+                containment_status="CONTAINED",
+                process_tree_reaped=True,
+                worker_subprocess_pid=None,
+            )
+            return {
+                "success": False,
+                "task_id": task_id,
+                "error": err_msg,
+            }
 
         # Pre-execution main repository baseline capture (fails closed on error)
         try:
@@ -1698,6 +1792,8 @@ class AutonomousWorkerRunner:
             for p_norm in combined_active_paths:
                 if self._is_known_runtime_or_metadata_path(p_norm, include_prep_state=False):
                     continue
+                if "__pycache__" in p_norm.split("/") or p_norm.endswith((".pyc", ".pyo")):
+                    continue
 
                 is_allowed = any(
                     p_norm == af.replace("\\", "/").strip("/")
@@ -1786,7 +1882,11 @@ class AutonomousWorkerRunner:
                 worker_subprocess_pid=result.worker_subprocess_pid,
             )
 
-            state = self.scheduler.load_state()
+            self.scheduler.acquire_lock()
+            try:
+                state = self.scheduler.load_state()
+            finally:
+                self.scheduler.release_lock()
             task_commit_sha = state.get("task_states", {}).get(task_id, {}).get("task_commit_sha")
 
             if commit_ok:

@@ -30,6 +30,7 @@ from scripts.project_contract import (
     is_allowlisted_cleanup_path,
     load_project_config,
 )
+from scripts.validate_platform_state import is_coordinator_exempt
 from scripts.schedule_task_dag import (
     TaskScheduler,
     compute_event_id,
@@ -255,6 +256,13 @@ class WorkspaceCleanupEvaluator:
                         continue
 
                     if xy == "??":
+                        if (
+                            "__pycache__" in rel_p.split("/")
+                            or ".pytest_cache" in rel_p.split("/")
+                            or rel_p.endswith((".pyc", ".pyo", ".pytest_cache"))
+                            or is_coordinator_exempt(rel_p, self.scheduler.branch_slug)
+                        ):
+                            continue
                         unpreserved.append(rel_p)
                     else:
                         dirty_tracked.append(f"{xy.strip() or 'M'}:{rel_p}")
@@ -694,6 +702,14 @@ class WorkspaceCleaner:
                     result_dict["branch_retirement_message"] = b_msg
                 return result_dict
 
+            if t_info.get("internal_state") == "SUCCEEDED" and t_info.get("integration_status") != "INTEGRATED":
+                return {
+                    "success": True,
+                    "skipped_pending_integration": True,
+                    "task_id": task_id,
+                    "cleanup_status": t_info.get("cleanup_status") or "NOT_REQUIRED",
+                }
+
             can_clean, reason = self.evaluator.can_cleanup_worktree(
                 task_id, state=state, require_operator_auth=effective_require_auth
             )
@@ -898,6 +914,14 @@ class WorkspaceCleaner:
                         "error": f"ERR_CLEANUP_UNAUTHORIZED: Operator cleanup authorization missing or not granted for '{task_id}'",
                     }
 
+            if curr_internal == "SUCCEEDED" and t_info.get("integration_status") != "INTEGRATED":
+                return {
+                    "success": True,
+                    "skipped_pending_integration": True,
+                    "task_id": task_id,
+                    "cleanup_status": curr_cleanup or "NOT_REQUIRED",
+                }
+
             is_success_terminal = curr_internal in ("VERIFIED_INTEGRATED", "SUCCEEDED")
         finally:
             self.scheduler.release_lock()
@@ -1067,7 +1091,7 @@ class WorkspaceCleaner:
                     rel_p = line[3:].strip()
                     if rel_p.startswith('"') and rel_p.endswith('"') and len(rel_p) >= 2:
                         rel_p = rel_p[1:-1]
-                    if not is_coordinator_exempt(rel_p, self.branch_slug):
+                    if not is_coordinator_exempt(rel_p, self.scheduler.branch_slug):
                         dirty_entries.append(rel_p)
                 if dirty_entries:
                     return self._quarantine_non_integrated_worktree(

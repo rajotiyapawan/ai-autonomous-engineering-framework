@@ -965,15 +965,11 @@ class CoordinatorIntegrationRunner:
                 "success": True,
                 "task_id": task_id,
                 "already_integrated": False,
-                "integration_status": (
-                    "INTEGRATED"
-                    if verifier is not None
-                    else "INTEGRATION_IN_PROGRESS"
-                ),
+                "integration_status": "INTEGRATED",
                 "post_integration_verification_status": (
                     "VERIFIED_INTEGRATED"
                     if verifier is not None
-                    else "NOT_STARTED"
+                    else "NOT_REQUIRED"
                 ),
                 "message": msg,
             }

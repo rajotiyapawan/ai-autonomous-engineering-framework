@@ -2127,7 +2127,7 @@ Git worktree
             t_info["operator_cleanup_authorization"] = {"status": "AUTHORIZED"}
             t_info["dispatch_timestamp_utc"] = "2026-12-15T12:00:00.000000+00:00"
             t_info["task_commit_files"] = ["outline.md"]
-            h = hashlib.sha256((Path(tmpdir) / "outline.md").read_bytes()).hexdigest()
+            h = hashlib.sha256((Path(tmpdir) / "outline.md").read_bytes().replace(b"\r\n", b"\n")).hexdigest()
             t_info["task_commit_output_hashes"] = {"outline.md": h}
             t_info["agent_reported"] = {"completion_claimed": True}
             t_info["runtime_observed"] = {"verification_passed": True, "exit_code": 0}
@@ -2150,3 +2150,10 @@ Git worktree
             t_info["post_integration_verification_status"] = "VERIFIED_INTEGRATED"
             can_clean, reason = cleaner_eval.can_cleanup_worktree("st-01", state=state, require_operator_auth=True)
             self.assertTrue(can_clean, f"Cleanup should be allowed for VERIFIED_INTEGRATED: {reason}")
+
+            # Regression: CRLF vs LF normalization validation for Condition 5 hash contract
+            (Path(tmpdir) / "outline.md").write_bytes(b"# Outline\r\n")
+            h_crlf = hashlib.sha256((Path(tmpdir) / "outline.md").read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+            t_info["task_commit_output_hashes"] = {"outline.md": h_crlf}
+            can_clean_crlf, reason_crlf = cleaner_eval.can_cleanup_worktree("st-01", state=state, require_operator_auth=True)
+            self.assertTrue(can_clean_crlf, f"Cleanup should succeed with CRLF input on outline.md due to normalization: {reason_crlf}")

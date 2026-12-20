@@ -7202,11 +7202,118 @@ class TestPhase3RetentionAndCompaction(unittest.TestCase):
             self.assertIn(p_rec_10.name, pruned_names)
 
 
+class TestWindowsAtomicStateSnapshotRetry(unittest.TestCase):
+
+    def test_windows_atomic_state_snapshot_transient_winerror_5_retry_success(self):
+        """Proves that transient Windows WinError 5 on os.replace is retried and succeeds on subsequent attempt."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sched = TaskScheduler(repo_root=tmpdir)
+            sched.bootstrap_new_run()
+
+            replace_calls = 0
+            real_replace = os.replace
+
+            def mock_replace(src, dst):
+                nonlocal replace_calls
+                replace_calls += 1
+                if replace_calls == 1:
+                    err = PermissionError(13, "Access is denied")
+                    err.winerror = 5
+                    raise err
+                return real_replace(src, dst)
+
+            with unittest.mock.patch("os.replace", side_effect=mock_replace):
+                sched.acquire_lock()
+                try:
+                    state = sched.load_state()
+                    state["test_key"] = "test_val"
+                    sched.save_state_atomic(state)
+                finally:
+                    sched.release_lock()
+
+            self.assertEqual(replace_calls, 2)
+            loaded = sched.load_state()
+            self.assertEqual(loaded.get("test_key"), "test_val")
+
+    def test_windows_atomic_state_snapshot_winerror_5_max_attempts_exceeded(self):
+        """Proves that exactly 5 replacement attempts are made when WinError 5 persists."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sched = TaskScheduler(repo_root=tmpdir)
+            sched.bootstrap_new_run()
+
+            replace_calls = 0
+
+            def mock_replace(src, dst):
+                nonlocal replace_calls
+                replace_calls += 1
+                err = PermissionError(13, "Access is denied")
+                err.winerror = 5
+                raise err
+
+            with unittest.mock.patch("os.replace", side_effect=mock_replace):
+                sched.acquire_lock()
+                try:
+                    state = sched.load_state()
+                    with self.assertRaises(PermissionError):
+                        sched.save_state_atomic(state)
+                finally:
+                    sched.release_lock()
+
+            self.assertEqual(replace_calls, 5)
+
+    def test_atomic_state_snapshot_non_winerror_5_not_retried(self):
+        """Proves that non-WinError 5 Windows error codes (e.g. WinError 32) fail immediately without retrying."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sched = TaskScheduler(repo_root=tmpdir)
+            sched.bootstrap_new_run()
+
+            replace_calls = 0
+
+            def mock_replace(src, dst):
+                nonlocal replace_calls
+                replace_calls += 1
+                err = PermissionError(13, "The process cannot access the file")
+                err.winerror = 32
+                raise err
+
+            with unittest.mock.patch("os.replace", side_effect=mock_replace):
+                sched.acquire_lock()
+                try:
+                    state = sched.load_state()
+                    with self.assertRaises(PermissionError):
+                        sched.save_state_atomic(state)
+                finally:
+                    sched.release_lock()
+
+            self.assertEqual(replace_calls, 1)
+
+    def test_atomic_state_snapshot_non_windows_error_not_retried(self):
+        """Proves that non-Windows PermissionErrors (winerror is None) fail immediately without retrying."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sched = TaskScheduler(repo_root=tmpdir)
+            sched.bootstrap_new_run()
+
+            replace_calls = 0
+
+            def mock_replace(src, dst):
+                nonlocal replace_calls
+                replace_calls += 1
+                err = PermissionError(13, "Permission denied")
+                err.winerror = None
+                raise err
+
+            with unittest.mock.patch("os.replace", side_effect=mock_replace):
+                sched.acquire_lock()
+                try:
+                    state = sched.load_state()
+                    with self.assertRaises(PermissionError):
+                        sched.save_state_atomic(state)
+                finally:
+                    sched.release_lock()
+
+            self.assertEqual(replace_calls, 1)
+
+
 if __name__ == "__main__":
     unittest.main()
-
-
-
-
-
 
