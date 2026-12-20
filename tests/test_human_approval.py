@@ -2640,7 +2640,7 @@ Shared
             import ctypes
             from ctypes import wintypes
             from unittest.mock import patch
-            from scripts.schedule_task_dag import _validate_windows_approval_key_acl
+            from scripts.schedule_task_dag import _safe_create_secure_file, _validate_windows_approval_key_acl
 
             class FakeFunc:
                 def __init__(self, ret=0, callback=None):
@@ -2664,6 +2664,10 @@ Shared
                     self.GetCurrentProcess = FakeFunc(999)
                     self.CloseHandle = FakeFunc(True)
                     self.LocalFree = FakeFunc(None)
+                def __getattr__(self, name):
+                    f = FakeFunc(0)
+                    setattr(self, name, f)
+                    return f
 
             class MatrixMockAdvApi32:
                 def __init__(self, file_owner_sid=user_sid, ace_sids=None):
@@ -2677,6 +2681,18 @@ Shared
                     self.GetAce = FakeFunc(True, self._get_ace)
                     self.MapGenericMask = FakeFunc(None)
                     self.CreateWellKnownSid = FakeFunc(True, self._create_well_known_sid)
+                    self.LookupPrivilegeValueW = FakeFunc(True)
+                    self.AdjustTokenPrivileges = FakeFunc(True)
+                    self.InitializeSecurityDescriptor = FakeFunc(True)
+                    self.SetSecurityDescriptorOwner = FakeFunc(True)
+                    self.InitializeAcl = FakeFunc(True)
+                    self.AddAccessAllowedAce = FakeFunc(True)
+                    self.SetSecurityDescriptorDacl = FakeFunc(True)
+
+                def __getattr__(self, name):
+                    f = FakeFunc(0)
+                    setattr(self, name, f)
+                    return f
 
                 def _get_sec_info(self, *args, **kwargs):
                     if len(args) >= 4 and args[3] is not None:
