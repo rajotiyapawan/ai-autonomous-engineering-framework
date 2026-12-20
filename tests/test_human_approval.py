@@ -2678,6 +2678,11 @@ Shared
                     self.MapGenericMask = FakeFunc(None)
                     self.CreateWellKnownSid = FakeFunc(True, self._create_well_known_sid)
 
+                def __getattr__(self, name):
+                    f = FakeFunc(0)
+                    setattr(self, name, f)
+                    return f
+
                 def _get_sec_info(self, *args, **kwargs):
                     if len(args) >= 4 and args[3] is not None:
                         args[3]._obj.value = self.file_owner_sid
@@ -2761,7 +2766,9 @@ Shared
                     s = self._setup_workspace(tmpdir, user_secret=None)
                     key_path = _approval_key_path(s.repo_root)
                     key_path.parent.mkdir(parents=True, exist_ok=True)
-                    key_path.write_bytes(secrets.token_bytes(32))
+                    fd = _safe_create_secure_file(key_path)
+                    os.write(fd, secrets.token_bytes(32))
+                    os.close(fd)
                     with open(key_path, "rb") as f:
                         self.assertTrue(_validate_windows_approval_key_acl(f.fileno(), key_path))
 
@@ -2772,7 +2779,9 @@ Shared
                     s = self._setup_workspace(tmpdir, user_secret=None)
                     key_path = _approval_key_path(s.repo_root)
                     key_path.parent.mkdir(parents=True, exist_ok=True)
-                    key_path.write_bytes(secrets.token_bytes(32))
+                    fd = _safe_create_secure_file(key_path)
+                    os.write(fd, secrets.token_bytes(32))
+                    os.close(fd)
                     with open(key_path, "rb") as f:
                         self.assertTrue(_validate_windows_approval_key_acl(f.fileno(), key_path))
 
@@ -2784,11 +2793,16 @@ Shared
                     s = self._setup_workspace(tmpdir, user_secret=None)
                     key_path = _approval_key_path(s.repo_root)
                     key_path.parent.mkdir(parents=True, exist_ok=True)
-                    key_path.write_bytes(secrets.token_bytes(32))
-                    with open(key_path, "rb") as f:
+                    fd = _safe_create_secure_file(key_path)
+                    os.write(fd, secrets.token_bytes(32))
+                    os.close(fd)
+                    f = open(key_path, "rb")
+                    try:
                         with self.assertRaises(ValueError) as err_ctx:
                             _validate_windows_approval_key_acl(f.fileno(), key_path)
                         self.assertIn("owner does not match", str(err_ctx.exception))
+                    finally:
+                        f.close()
 
             # Case 4: LocalSystem write ACE accepted -> SUCCEEDS
             mk_adv4 = MatrixMockAdvApi32(file_owner_sid=user_sid, ace_sids=[user_sid, system_sid])
@@ -2797,7 +2811,9 @@ Shared
                     s = self._setup_workspace(tmpdir, user_secret=None)
                     key_path = _approval_key_path(s.repo_root)
                     key_path.parent.mkdir(parents=True, exist_ok=True)
-                    key_path.write_bytes(secrets.token_bytes(32))
+                    fd = _safe_create_secure_file(key_path)
+                    os.write(fd, secrets.token_bytes(32))
+                    os.close(fd)
                     with open(key_path, "rb") as f:
                         self.assertTrue(_validate_windows_approval_key_acl(f.fileno(), key_path))
 
@@ -2808,11 +2824,16 @@ Shared
                     s = self._setup_workspace(tmpdir, user_secret=None)
                     key_path = _approval_key_path(s.repo_root)
                     key_path.parent.mkdir(parents=True, exist_ok=True)
-                    key_path.write_bytes(secrets.token_bytes(32))
-                    with open(key_path, "rb") as f:
+                    fd = _safe_create_secure_file(key_path)
+                    os.write(fd, secrets.token_bytes(32))
+                    os.close(fd)
+                    f = open(key_path, "rb")
+                    try:
                         with self.assertRaises(ValueError) as err_ctx:
                             _validate_windows_approval_key_acl(f.fileno(), key_path)
                         self.assertIn("grants write-capable access to non-owner principal", str(err_ctx.exception))
+                    finally:
+                        f.close()
 
 
 if __name__ == "__main__":
