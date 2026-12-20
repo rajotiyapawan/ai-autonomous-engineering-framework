@@ -2681,6 +2681,7 @@ Shared
                     self.GetAce = FakeFunc(True, self._get_ace)
                     self.MapGenericMask = FakeFunc(None)
                     self.CreateWellKnownSid = FakeFunc(True, self._create_well_known_sid)
+                    self.LookupPrivilegeValueW = FakeFunc(True)
 
                 def __getattr__(self, name):
                     f = FakeFunc(0)
