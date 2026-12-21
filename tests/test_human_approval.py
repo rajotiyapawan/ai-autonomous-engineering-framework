@@ -2830,6 +2830,37 @@ Shared
                             _validate_windows_approval_key_acl(f.fileno(), key_path)
                         self.assertIn("grants write-capable access to non-owner principal", str(err_ctx.exception))
 
+    def test_iad_includes_configured_verification_commands_and_hashes_deterministically(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo_root = Path(tmpdir)
+            work_dir = repo_root / "ai" / "work" / "feat-iad"
+            work_dir.mkdir(parents=True, exist_ok=True)
+            (work_dir / "plan.md").write_text("# Plan\n", encoding="utf-8")
+
+            cfg_path = repo_root / "ai" / "project" / "config.json"
+            cfg_path.parent.mkdir(parents=True, exist_ok=True)
+            cfg_path.write_text(
+                json.dumps({
+                    "verification": {
+                        "post_integration_commands": [
+                            {"name": "unit-tests", "command": ["python3", "-B", "-m", "unittest"]}
+                        ]
+                    }
+                }),
+                encoding="utf-8",
+            )
+
+            from scripts.schedule_task_dag import generate_iad_document, compute_iad_document_hash
+            iad_path = generate_iad_document(work_dir)
+            text = iad_path.read_text(encoding="utf-8")
+            self.assertIn("Configured command `unit-tests`: `python3 -B -m unittest`", text)
+            self.assertIn("ai/core/definition-of-done.md", text)
+
+            h1 = compute_iad_document_hash(work_dir)
+            generate_iad_document(work_dir)
+            h2 = compute_iad_document_hash(work_dir)
+            self.assertEqual(h1, h2)
+
 
 if __name__ == "__main__":
     unittest.main()

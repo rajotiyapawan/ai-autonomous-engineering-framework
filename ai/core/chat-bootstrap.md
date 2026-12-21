@@ -16,14 +16,15 @@ Copy and paste the following prompt block at the start of a chat session:
 Paste these files in order when starting a chat session:
 1. `AI_RULES.md`
 2. `PLATFORM.md`
-3. `ai/core/principles.md`
-4. `ai/core/safety.md`
-5. `ai/core/production-code.md` (for any task that changes code)
-6. `ai/core/plan-approval.md` (for any task that changes code)
-7. `ai/core/definition-of-done.md` (for any code-changing task)
-8. The flow file from `ai/core/flows/` matching the task
-9. `ai/project/overview.md`
-10. `ai/work/<branch-slug>/plan.md` and the latest handoff file from `ai/work/<branch-slug>/handoffs/`
+3. `ai/core/context.md`
+4. `ai/core/principles.md`
+5. `ai/core/safety.md`
+6. `ai/core/production-code.md` (for any task that changes code)
+7. `ai/core/plan-approval.md` (for any task that changes code)
+8. `ai/core/definition-of-done.md` (for any code-changing task)
+9. The flow file from `ai/core/flows/` matching the task
+10. `ai/project/overview.md`
+11. `ai/work/<branch-slug>/plan.md` and the latest handoff file from `ai/work/<branch-slug>/handoffs/`
 
 Paste other `ai/project/` files (`config.json`, `architecture.md`, `conventions.md`, `build-and-test.md`, `test-blockers.md`, and any configured `testing_guide_path`) only when relevant.
 

@@ -9,6 +9,7 @@ A flow that changes code is DONE only when all of the following conditions hold:
 4. **Configured Verification Suite Green**: All post-integration verification commands configured in `ai/project/config.json` (`verification.post_integration_commands`) and `ai/project/build-and-test.md` have been executed and ALL tests pass at runtime.
 5. **State Updated**: Handoff and plan files in `ai/work/<branch-slug>/` are up to date. When phases were used, the final report lists phase status.
 6. **Artifact Registration & Lifecycle Validated**: All created or modified documents are registered in `ai/work/<branch-slug>/manifest.json` via `python3 scripts/manage_ai_artifacts.py register` and platform state validation passes (`python3 scripts/validate_platform_state.py`).
+7. **Feature Documentation Complete (when triggered)**: For features introducing or materially changing a documented flow, documentation exists under `documentation.feature_docs_dir` (default: `docs/`) covering the 8-section flow structure and HLD/LLD/Mermaid criteria per `ai/core/flows/feature.md` and `ai/core/flows/investigate.md`. Non-flow refactors or bugfixes are exempt and recorded as `N/A` in `plan.md`.
 
 ## Running the Configured Verification Suite
 - Execute the full verification commands defined in `ai/project/config.json` and `ai/project/build-and-test.md`. Targeted single-test execution alone does NOT satisfy the Definition of Done.

@@ -15,7 +15,7 @@ Every plan (even for a 1-line change) must contain:
 2. **Baseline**: baseline of pre-existing changes.
 3. **Task Decomposition & Parallelization Strategy**: mandatory subtask breakdown, Category A/B/C/D classification, parametric cost-benefit evaluation, and DAG wave structure (for simple/single-file tasks, record a concise 1-paragraph assessment confirming sequential execution as optimal).
 4. **Changes Table**: `file or area | what changes | why`.
-5. **Production Changes Section**: `file or symbol | change | why | why not avoidable | behavior impact` (required for production edits per `ai/core/production-code.md`).
+5. **Production Changes Section**: `file path | module / class / function / symbol | new or existing | operation (add/modify/remove) | change & reason | why not avoidable | behavior impact` (required for production edits per `ai/core/production-code.md`; vague entries forbidden).
 6. **Found, Not Changed**: List any discovered production bugs or smells left untouched.
 7. **Ask-First Items**: List every trigger from `ai/core/safety.md` as its own line.
 8. **Testing Plan**: Tests to add or run.

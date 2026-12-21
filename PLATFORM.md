@@ -49,6 +49,7 @@ A code-changing task is **DONE** only when all conditions in [`ai/core/definitio
 3. **Proof-of-Failure**: Test-creation and bugfix workflows MUST log proof-of-failure stack traces in `plan.md` and `handoff.md` showing the test failed for the intended behavioral defect before the fix.
 4. **No Untested Exemption**: Targeted single-test checks or compilation alone DO NOT satisfy the Definition of Done.
 5. **Truthful Status**: If required verification cannot be completed, report status as `NOT DONE: verification blocked`.
+6. **Feature Documentation Complete (when triggered)**: For features introducing or materially changing a documented flow, documentation exists under `documentation.feature_docs_dir` (default: `docs/`) per [`ai/core/definition-of-done.md`](ai/core/definition-of-done.md) item 7.
 
 ---
 

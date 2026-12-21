@@ -5194,6 +5194,49 @@ class TestPhase3WorkDirectoryRetentionAdvisories(unittest.TestCase):
             self.assertEqual(errors, [])
             self.assertTrue(any("ws-35d Retention (CLEANUP_REVIEW_ELIGIBLE)" in a for a in advisories), advisories)
 
+    def test_validate_approval_manifest_fails_closed_on_missing_or_placeholder_production_changes(self):
+        from scripts.validate_platform_state import validate_approval_manifest_file
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo_root = Path(tmpdir)
+            cfg_path = repo_root / "ai" / "project" / "config.json"
+            cfg_path.parent.mkdir(parents=True, exist_ok=True)
+            cfg_path.write_text(json.dumps({"paths": {"production_paths": ["scripts/"]}}), encoding="utf-8")
+
+            work_dir = repo_root / "ai" / "work" / "feat-prod"
+            st_dir = work_dir / "subtasks" / "st-01"
+            st_dir.mkdir(parents=True, exist_ok=True)
+            (st_dir / "plan.md").write_text("- Allowed Files: scripts/app.py\n", encoding="utf-8")
+            (work_dir / ".approval_manifest.json").write_text(
+                json.dumps({"approval_record": {"status": "APPROVED"}}), encoding="utf-8"
+            )
+
+            # 1. Missing Production Changes section -> fails closed
+            (work_dir / "plan.md").write_text("# Plan\n\n## Goal\nEdit script\n", encoding="utf-8")
+            errs = validate_approval_manifest_file(work_dir, repo_root)
+            self.assertTrue(any("ERR_PRODUCTION_CHANGES_MISSING" in e for e in errs), errs)
+
+            # 2. Placeholder row only -> fails closed
+            (work_dir / "plan.md").write_text(
+                "## Production Changes\n"
+                "| file path | module / class / function / symbol | new or existing | operation | change & reason | why not avoidable | behavior impact |\n"
+                "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |\n"
+                "| `path/to/prod` | `Module#func` | existing | modify | Exact edit | Why required | Impact |\n",
+                encoding="utf-8",
+            )
+            errs2 = validate_approval_manifest_file(work_dir, repo_root)
+            self.assertTrue(any("ERR_PRODUCTION_CHANGES_INVALID" in e for e in errs2), errs2)
+
+            # 3. Real explicit entry -> passes
+            (work_dir / "plan.md").write_text(
+                "## Production Changes\n"
+                "| file path | module / class / function / symbol | new or existing | operation | change & reason | why not avoidable | behavior impact |\n"
+                "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |\n"
+                "| `scripts/app.py` | `run()` | existing | modify | Fix timeout guard | Prevents hang | Bounded wait |\n",
+                encoding="utf-8",
+            )
+            errs3 = validate_approval_manifest_file(work_dir, repo_root)
+            self.assertEqual(errs3, [])
+
 
 if __name__ == "__main__":
     unittest.main()

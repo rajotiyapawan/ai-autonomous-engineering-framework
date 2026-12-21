@@ -7,6 +7,14 @@
 ## Goal
 - Overall task goal.
 
+## Context Checkpoint
+*(Target ≤ 15 lines per `ai/core/context.md`; expand concisely if needed so essential evidence, approvals, constraints, or failure traces are never discarded.)*
+- **HEAD / Baseline**: `[branch @ SHA; pre-existing dirty paths]`
+- **Verified Facts**: `[key observation (file:line)]`
+- **Locked Decisions / Contracts**: `[approved scope, interfaces, invariants]`
+- **Active Constraints / Blockers**: `[safety gates, open questions, UNVERIFIED items]`
+- **Next Immediate Step**: `[single concrete next action]`
+
 ## Current Status
 - Summary of current progress.
 

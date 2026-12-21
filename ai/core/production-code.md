@@ -23,8 +23,8 @@ Every edit to production code requires explicit approval, regardless of size or 
 - There are no exempt or "trivial" production edits.
 
 ## Production Plan Section Required
-To request authorization for production edits, the implementation plan must contain a `Production changes` section:
-`file or symbol | change | why | why not avoidable | behavior impact`
+To request authorization for production edits, the implementation plan must contain a `Production Changes` section with no vague entries (e.g., "update scheduler" or "modify orchestration"):
+`file path | module / class / function / symbol | new or existing | operation (add/modify/remove) | change & reason | why not avoidable | behavior impact`
 - Plan approval without this section DOES NOT authorize production edits.
 - Approval covers ONLY the listed items; extra or unexpected edits require new approval.
 

@@ -15,10 +15,11 @@ Canonical entry point for all AI models, agents, and automated tools operating i
 - **Read Order**:
   1. [`AI_RULES.md`](AI_RULES.md) (this entry point)
   2. [`PLATFORM.md`](PLATFORM.md) (shared platform execution contract)
-  3. [`ai/core/orchestrator.md`](ai/core/orchestrator.md) (prompt-driven parallel task orchestrator contract for complex or multi-task requests)
-  4. [`ai/project/config.json`](ai/project/config.json) & [`ai/project/overview.md`](ai/project/overview.md) (project identity, paths, verification commands, tech stack)
-  5. [`ai/core/principles.md`](ai/core/principles.md) & [`ai/core/safety.md`](ai/core/safety.md)
-  6. The specific flow file in [`ai/core/flows/`](ai/core/flows/) matching the assigned task
+  3. [`ai/core/context.md`](ai/core/context.md) (context checkpoints, token-budget management, and truncated-context recovery)
+  4. [`ai/core/orchestrator.md`](ai/core/orchestrator.md) (prompt-driven parallel task orchestrator contract for complex or multi-task requests)
+  5. [`ai/project/config.json`](ai/project/config.json) & [`ai/project/overview.md`](ai/project/overview.md) (project identity, paths, verification commands, tech stack)
+  6. [`ai/core/principles.md`](ai/core/principles.md) & [`ai/core/safety.md`](ai/core/safety.md)
+  7. The specific flow file in [`ai/core/flows/`](ai/core/flows/) matching the assigned task
 - **Task Routing & Orchestration**:
   - **Mandatory Autonomous Strategy Evaluation**: Every incoming engineering prompt automatically triggers autonomous strategy evaluation before presenting the implementation plan for user approval. The user specifies WHAT needs to be done; the framework independently determines HOW to execute it (`DIRECT_SEQUENTIAL` vs `GOVERNED_MULTI_SUBTASK_EXECUTION`) per [`ai/core/orchestrator.md`](ai/core/orchestrator.md). The user MUST NEVER be asked to request parallel execution, workers, DAG scheduling, CLI orchestration, or Git worktrees explicitly.
   - **Deterministic Strategy Decision & Record**:

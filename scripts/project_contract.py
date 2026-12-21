@@ -96,6 +96,15 @@ class DocumentationConfig:
     optional_paths: Tuple[str, ...] = ()
     testing_guide_path: Optional[str] = None
     decisions_dir: str = "ai/project/decisions/"
+    feature_docs_dir: str = "docs/"
+
+
+@dataclass(frozen=True)
+class CommitPolicyConfig:
+    """Optional project-specific commit-message format and ticket ID pattern."""
+
+    format: str = "conventional"
+    ticket_pattern: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -181,6 +190,7 @@ class ProjectConfig:
     worktree: WorktreeConfig
     validation_adapters: ValidationAdaptersConfig = field(default_factory=ValidationAdaptersConfig)
     worker: WorkerConfig = field(default_factory=WorkerConfig)
+    commit_policy: CommitPolicyConfig = field(default_factory=CommitPolicyConfig)
 
 
 def _normalize_rel_pattern(raw_path: str) -> str:
@@ -393,6 +403,19 @@ def _validate_semantic_contract(
         validate_safe_relative_path(docs["testing_guide_path"], "documentation.testing_guide_path")
     if docs.get("decisions_dir") is not None:
         validate_safe_relative_path(docs["decisions_dir"], "documentation.decisions_dir")
+    if docs.get("feature_docs_dir") is not None:
+        validate_safe_relative_path(docs["feature_docs_dir"], "documentation.feature_docs_dir")
+
+    commit_policy_raw = data.get("commit_policy") or {}
+    ticket_pattern = commit_policy_raw.get("ticket_pattern")
+    if ticket_pattern is not None:
+        try:
+            re.compile(ticket_pattern)
+        except re.error as exc:
+            raise ProjectContractError(
+                "ERR_INVALID_CONFIG_SCHEMA",
+                f"commit_policy.ticket_pattern is not a valid regex: {exc}",
+            ) from exc
 
     cleanup = data["cleanup"]
     for idx, p in enumerate(cleanup.get("ignored_build_paths", [])):
@@ -522,6 +545,7 @@ def _build_project_config(data: Dict[str, Any], repo_root: Path, config_path: Pa
             else None
         ),
         decisions_dir=_normalize_rel_pattern(docs_raw.get("decisions_dir", "ai/project/decisions/")),
+        feature_docs_dir=_normalize_rel_pattern(docs_raw.get("feature_docs_dir", "docs/")),
     )
 
     cleanup_raw = data["cleanup"]
@@ -595,6 +619,11 @@ def _build_project_config(data: Dict[str, Any], repo_root: Path, config_path: Pa
     worker = WorkerConfig(
         worker_cmd=tuple(str(x) for x in worker_raw.get("worker_cmd", []) if str(x).strip())
     )
+    commit_policy_raw = data.get("commit_policy") or {}
+    commit_policy = CommitPolicyConfig(
+        format=str(commit_policy_raw.get("format", "conventional")),
+        ticket_pattern=commit_policy_raw.get("ticket_pattern"),
+    )
 
     return ProjectConfig(
         schema_version=data["schema_version"],
@@ -608,6 +637,7 @@ def _build_project_config(data: Dict[str, Any], repo_root: Path, config_path: Pa
         worktree=worktree,
         validation_adapters=adapters,
         worker=worker,
+        commit_policy=commit_policy,
     )
 
 
