@@ -2752,6 +2752,62 @@ def validate_approval_manifest_file(work_dir, repo_root, phase="post-approval"):
     if data.get("approval_record", {}).get("status") != "APPROVED":
         errors.append("Approval Manifest status is not APPROVED; implementation subtasks cannot execute without explicit user approval")
 
+    # Fail closed when subtask Allowed Files target configured production paths
+    # without a non-empty, non-placeholder Production Changes table in plan.md.
+    config_path = Path(repo_root) / "ai" / "project" / "config.json"
+    plan_path = Path(work_dir) / "plan.md"
+    if config_path.exists() and plan_path.exists():
+        try:
+            cfg = json.loads(config_path.read_text(encoding="utf-8"))
+            prod_prefixes = tuple(cfg.get("paths", {}).get("production_paths", []))
+        except Exception:
+            prod_prefixes = ()
+        if prod_prefixes:
+            touches_prod = False
+            for st_dir in subtasks_dir.iterdir():
+                st_plan = st_dir / "plan.md"
+                if st_dir.is_dir() and not st_dir.name.startswith(".") and st_plan.exists():
+                    for line in st_plan.read_text(encoding="utf-8").splitlines():
+                        if line.strip().lower().startswith("- allowed files:") or line.strip().lower().startswith("allowed files:"):
+                            val = line.split(":", 1)[1]
+                            for token in [t.strip().strip("`") for t in val.split(",")]:
+                                if token and any(token.startswith(p) for p in prod_prefixes):
+                                    touches_prod = True
+                                    break
+            if touches_prod:
+                plan_text = plan_path.read_text(encoding="utf-8")
+                m = re.search(r"^##\s+Production Changes\s*$", plan_text, flags=re.IGNORECASE | re.MULTILINE)
+                if not m:
+                    errors.append(
+                        "ERR_PRODUCTION_CHANGES_MISSING: Production paths are targeted in subtask Allowed Files, "
+                        "but plan.md is missing the required '## Production Changes' section."
+                    )
+                else:
+                    after = plan_text[m.end():]
+                    next_sec = re.search(r"^##\s+", after, flags=re.MULTILINE)
+                    section = after[: next_sec.start()] if next_sec else after
+                    data_rows = []
+                    for row in section.splitlines():
+                        s = row.strip()
+                        if not s.startswith("|"):
+                            continue
+                        if re.match(r"^\|\s*:?---", s):
+                            continue
+                        low = s.lower()
+                        if "file path" in low or "file or symbol" in low:
+                            continue
+                        data_rows.append(s)
+                    placeholders = ("path/to/prod", "module#func", "exact edit", "why required")
+                    valid_rows = [
+                        r for r in data_rows
+                        if not any(ph in r.lower() for ph in placeholders)
+                    ]
+                    if not valid_rows:
+                        errors.append(
+                            "ERR_PRODUCTION_CHANGES_INVALID: Production paths are targeted in subtask Allowed Files, "
+                            "but '## Production Changes' has no non-placeholder entries."
+                        )
+
     return errors
 
 

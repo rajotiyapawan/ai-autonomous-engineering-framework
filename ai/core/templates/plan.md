@@ -52,11 +52,27 @@
 - **Cost-Benefit Rationale**: [Parametric wall-time comparison: T_seq vs T_par]
 
 ## Production Changes
-*Plan approval does not authorize production changes unless this section is approved (`ai/core/production-code.md`).*
+*Plan approval does not authorize production changes unless this section is approved (`ai/core/production-code.md`). Vague entries (e.g., "update scheduler" or "modify orchestration") are forbidden.*
 
-| file or symbol | change | why | why not avoidable | behavior impact |
-| :--- | :--- | :--- | :--- | :--- |
-| `path/to/prod` | Exact edit | Reason | Why required | Impact on runtime behavior |
+| file path | module / class / function / symbol | new or existing | operation (add/modify/remove) | change & reason | why not avoidable | behavior impact |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `path/to/prod` | `Module#func` | existing | modify | Exact edit and reason | Why required | Impact on runtime behavior |
+
+## Downstream Impact
+*(Required before production fixes or behavior changes per `ai/core/flows/bugfix.md`)*
+
+| area | affected items | verification |
+| :--- | :--- | :--- |
+| Callers & Consumers | `<call sites / CLI / UI / API>` | `<test or check>` |
+| Contracts & Schemas | `<DTOs / schemas / public APIs>` | `<test or check>` |
+| Shared State & Side Effects | `<caches / locks / ledgers / migrations>` | `<test or check>` |
+
+## Documentation Impact
+*(Required when a feature introduces or materially changes a documented flow per `ai/core/flows/feature.md`; otherwise record `N/A`)*
+
+| doc path (under `documentation.feature_docs_dir`) | type (HLD / LLD / Both / N/A) | Mermaid needed? | summary |
+| :--- | :--- | :--- | :--- |
+| `docs/<feature>.md` or `N/A` | `N/A` | No | Reason |
 
 ## Found, Not Changed
 - [List any discovered production bugs or smells left untouched]

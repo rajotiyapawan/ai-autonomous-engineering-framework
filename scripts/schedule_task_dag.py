@@ -1392,6 +1392,27 @@ def generate_iad_document(work_dir):
                 if st_plan.exists():
                     subtask_sections.append(f"### Subtask: {st_dir.name}\n{st_plan.read_text(encoding='utf-8')}\n")
 
+    verification_lines = [
+        "- Run all unit and regression test suites.",
+        "- Enforce strict pre-dispatch cryptographic validation (Schema v2.1.0).",
+    ]
+    # Walk up from ai/work/<branch-slug>/ to locate ai/project/config.json if present.
+    config_candidate = work_dir.parent.parent.parent / "ai" / "project" / "config.json"
+    if config_candidate.exists():
+        try:
+            cfg_data = json.loads(config_candidate.read_text(encoding="utf-8"))
+            for cmd_entry in cfg_data.get("verification", {}).get("post_integration_commands", []):
+                cmd_name = cmd_entry.get("name", "unnamed")
+                cmd_argv = " ".join(str(tok) for tok in cmd_entry.get("command", []))
+                if cmd_argv:
+                    verification_lines.append(f"- Configured command `{cmd_name}`: `{cmd_argv}`")
+        except Exception:
+            pass
+    verification_lines.append(
+        "- Satisfy all Definition of Done conditions in `ai/core/definition-of-done.md` (including blocking feature docs when triggered)."
+    )
+    verification_text = "\n".join(verification_lines)
+
     subtasks_text = "\n".join(subtask_sections) if subtask_sections else "No subtasks declared."
     doc_text = f"""# Implementation Approval Document (IAD) — Schema v2.1.0
 
@@ -1405,8 +1426,7 @@ Implement and verify all approved engineering tasks in work directory `{work_dir
 {subtasks_text}
 
 ## 4. Verification & Validation Plan
-- Run all unit and regression test suites.
-- Enforce strict pre-dispatch cryptographic validation (Schema v2.1.0).
+{verification_text}
 
 ## 5. Security & Governance Invariants
 - Cryptographic binding of parent plan hash, subtask signatures, governance hash, and IAD document hash.

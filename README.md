@@ -15,6 +15,8 @@ A project-agnostic, fail-closed autonomous AI engineering framework built on the
 - **Structured Specifications & Acceptance Criteria Closure**: Drafts and validates specifications against [`specification.schema.json`](ai/core/schemas/specification.schema.json) and enforces completion evidence via [`closure.schema.json`](ai/core/schemas/closure.schema.json).
 - **Plan Materialization & DAG Scheduling**: Materializes implementation plans into canonical `ai/work/<branch-slug>/subtasks/<id>/plan.md` contracts (`scripts/materialize_plan.py`), detects cycles and ownership overlaps, and dispatches waves (`scripts/schedule_task_dag.py`).
 - **Single-Approval Manifest & Scope Locking**: One interactive IAD challenge creates an HMAC-SHA256 `.approval_manifest.json` (Schema `2.1.0`) bound to repository, branch, HEAD, run, plan, subtasks, governance, and worker count (`scripts/approve_plan.py`).
+- **Universal Engineering Rules v1**: Root-cause failure trail & confirmation standards ([`ai/core/debugging.md`](ai/core/debugging.md)), downstream impact analysis, 8-section flow/HLD/LLD documentation with Mermaid criteria, blocking new-feature documentation, code-comment quality rules, and mandatory per-work-unit commit/ticket confirmation ([`ai/core/principles.md`](ai/core/principles.md)).
+- **Context & Token Management**: Authoritative reload order, 15-line target context checkpoints preserving essential evidence, token-budget summarization, and truncated-context recovery ([`ai/core/context.md`](ai/core/context.md)).
 - **Isolated Execution & Sanitized Worker Environments**: Provisions `sibling` or `nested` Git worktrees, strips approval/ambient secrets from worker subprocesses (`scripts/subprocess_utils.py`), and supports two-phase host-assisted `PREPARE` / `FINALIZE` execution (`scripts/autonomous_worker_runner.py`).
 - **Coordinator Integration & Generic Verification**: Merges verified worktree commits with `--no-ff`, verifies commit ancestry, and executes configured `argv`-only verification commands (`scripts/coordinate_integration.py`).
 - **Crash Recovery & Non-Destructive Cleanup**: Maintains a hash-chained event ledger (`.scheduler_events.jsonl`), recovers interrupted runs deterministically, and preserves uncommitted developer worktrees unless all cleanup predicates and optional operator authorization pass (`scripts/workspace_cleanup.py`).
@@ -69,6 +71,8 @@ Every adopting repository configures its project identity, paths, verification c
 - `cleanup`: `ignored_build_paths`, `ignored_file_extensions`, `path_extension_allowlists`, `always_ignored_files`, and optional `retention` bounds (`ledger_compaction_threshold_events`, `max_snapshot_events`, `max_build_tombstones`, `max_run_state_files`, `max_archived_bundles`, `retention_max_age_days`)
 - `worktree`: `strategy` (`"sibling"`, `"nested"`, or `"disabled"`), `nested_dir`, `branch_prefix`, `max_workers`, `cleanup_require_operator_auth`, `auto_cleanup_on_completion`, `retire_integrated_branches`, `stale_terminal_worktree_ttl_hours`
 - `validation_adapters`: opt-in `static_mock_cleanup`, `compilation_error_detection`, and `custom_validators`
+- `documentation.feature_docs_dir`: optional relative directory for feature documentation (default: `"docs/"`)
+- `commit_policy`: optional `format` (default: `"conventional"`) and `ticket_pattern` regex (default: `null`; ticket discovery and user confirmation are universal core behavior)
 
 **Fail-Closed Guarantee**: Missing `ai/project/config.json`, unconfigured `<your-test-runner>` placeholders, empty verification commands, or path-traversal configs (`..`, absolute paths) immediately fail closed with explicit `ERR_*` diagnostics rather than guessing defaults or passing silently.
 
@@ -132,6 +136,9 @@ See the step-by-step [`docs/platform/quick-start.md`](docs/platform/quick-start.
 - [`examples/python-service/`](examples/python-service/) — Working Python (`unittest`) integration example
 - [`examples/android-gradle/`](examples/android-gradle/) — Working Android/Gradle (Kotlin + MockK adapter) integration example
 - [`AI_RULES.md`](AI_RULES.md) — Canonical agent entry point and precedence rules
+- [`ai/core/context.md`](ai/core/context.md) — Context checkpoints, token-budget management, and truncated-context recovery
+- [`ai/core/debugging.md`](ai/core/debugging.md) — Failure-trail record and root-cause confirmation standard
+- [`ai/core/principles.md`](ai/core/principles.md) — Engineering principles, code-comment quality, and per-work-unit commit policy
 - [`PLATFORM.md`](PLATFORM.md) — Platform execution contract and governance invariants
 - [`ai/core/contracts/core-project-boundary.md`](ai/core/contracts/core-project-boundary.md) — Universal Core ↔ Project Integration contract
 - [`docs/platform/architecture.md`](docs/platform/architecture.md) — System architecture and state machine

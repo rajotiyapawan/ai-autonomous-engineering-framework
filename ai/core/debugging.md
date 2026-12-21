@@ -19,6 +19,19 @@ Work on ONE issue at a time. Do not batch fixes. Reproducing and finding the roo
 9. **Verify**: Confirm the issue is gone and all related tests pass.
 10. **Record**: Log the resolution result.
 
+## Failure-Trail Record
+For bugfixes and root-cause investigations, record a concise failure trail before proposing a fix:
+- **Symptom**: Observed incorrect behavior or error message.
+- **Environment & Command**: Exact command, branch/HEAD, config, or test fixture.
+- **Trace Chain**: `entry/input -> intermediate state -> divergence point -> failing assertion/stack trace`.
+- **Ruled-Out Hypotheses**: Each tested hypothesis with the experiment result that refuted it.
+
+## Root-Cause Confirmation Standard
+A root cause is `CONFIRMED` only when:
+1. It explains **all** observed symptoms and logs with no unexplained contradictions.
+2. It is backed by **reproducible evidence**, OR — when reproduction is impossible — **documented equivalent direct evidence** (e.g., exact production stack trace plus code-path trace proving the mechanism, recording why reproduction is blocked).
+3. Any unverified link is explicitly labeled `UNVERIFIED`. Do not propose a fix on an unconfirmed root cause without calling out the gap and asking the user.
+
 ## Iteration & Cleanliness
 - After each fix, re-check remaining triaged issues (they may be resolved or changed). Update the list before starting the next issue.
 - Keep changes for each issue separable so they can be reviewed and reverted independently.

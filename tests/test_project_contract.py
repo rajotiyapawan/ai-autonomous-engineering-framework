@@ -604,6 +604,52 @@ class TestProjectContract(unittest.TestCase):
                 load_project_config(self.repo_root)
             self.assertEqual(ctx.exception.code, "ERR_PROJECT_CONFIG_SCHEMA_VIOLATION")
 
+    def test_commit_policy_and_feature_docs_dir_defaults_and_validation(self) -> None:
+        # 1. Defaults apply when optional keys are omitted.
+        base_cfg = _minimal_valid_config()
+        self._write_config(base_cfg)
+        cfg = load_project_config(self.repo_root)
+        self.assertEqual(cfg.documentation.feature_docs_dir, "docs/")
+        self.assertEqual(cfg.commit_policy.format, "conventional")
+        self.assertIsNone(cfg.commit_policy.ticket_pattern)
+
+        # 2. Valid explicit overrides pass schema and runtime validation.
+        custom_cfg = _minimal_valid_config()
+        custom_cfg["documentation"]["feature_docs_dir"] = "docs/features/"
+        custom_cfg["commit_policy"] = {
+            "format": "jira-prefix",
+            "ticket_pattern": r"^[A-Z]+-\d+$",
+        }
+        self._write_config(custom_cfg)
+        cfg2 = load_project_config(self.repo_root)
+        self.assertEqual(cfg2.documentation.feature_docs_dir, "docs/features/")
+        self.assertEqual(cfg2.commit_policy.format, "jira-prefix")
+        self.assertEqual(cfg2.commit_policy.ticket_pattern, r"^[A-Z]+-\d+$")
+
+        # 3. Removed enforcement switches fail closed due to additionalProperties: false.
+        for removed_key in ("require_ticket", "ask_once_if_missing"):
+            bad = _minimal_valid_config()
+            bad["commit_policy"] = {removed_key: True}
+            self._write_config(bad)
+            with self.assertRaises(ProjectContractError) as ctx:
+                load_project_config(self.repo_root)
+            self.assertEqual(ctx.exception.code, "ERR_PROJECT_CONFIG_SCHEMA_VIOLATION")
+
+        # 4. Unsafe feature_docs_dir fails closed.
+        for unsafe_path in ("../outside/", "/abs/docs/"):
+            bad = _minimal_valid_config()
+            bad["documentation"]["feature_docs_dir"] = unsafe_path
+            self._write_config(bad)
+            with self.assertRaises(ProjectContractError):
+                load_project_config(self.repo_root)
+
+        # 5. Invalid regex in commit_policy.ticket_pattern fails closed.
+        bad_regex = _minimal_valid_config()
+        bad_regex["commit_policy"] = {"ticket_pattern": "[unclosed"}
+        self._write_config(bad_regex)
+        with self.assertRaises(ProjectContractError):
+            load_project_config(self.repo_root)
+
 
 if __name__ == "__main__":
     unittest.main()

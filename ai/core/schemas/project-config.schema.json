@@ -218,6 +218,30 @@
           "type": "string",
           "minLength": 1,
           "description": "Repository-relative directory storing Architecture Decision Records (ADRs)."
+        },
+        "feature_docs_dir": {
+          "type": "string",
+          "minLength": 1,
+          "default": "docs/",
+          "description": "Repository-relative directory storing durable feature and flow documentation (default: 'docs/')."
+        }
+      }
+    },
+    "commit_policy": {
+      "type": "object",
+      "description": "Optional project-specific commit-message format and ticket ID detection pattern. Ticket discovery and user confirmation are universal core behavior.",
+      "additionalProperties": false,
+      "properties": {
+        "format": {
+          "type": "string",
+          "minLength": 1,
+          "default": "conventional",
+          "description": "Commit-message format convention (default: 'conventional')."
+        },
+        "ticket_pattern": {
+          "type": ["string", "null"],
+          "default": null,
+          "description": "Optional regular expression pattern used to detect ticket/Jira IDs in branch names and task context."
         }
       }
     },
