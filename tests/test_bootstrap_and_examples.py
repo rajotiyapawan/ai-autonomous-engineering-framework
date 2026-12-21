@@ -123,7 +123,7 @@ class TestBootstrapUpgradeAndExamples(unittest.TestCase):
         self.assertNotIn("MIT License", readme_text)
 
         version_text = (FRAMEWORK_ROOT / "ai" / "core" / "FRAMEWORK_VERSION").read_text(encoding="utf-8").strip()
-        self.assertEqual(version_text, "2.0.0")
+        self.assertEqual(version_text, "2.1.0")
 
         python_files = sorted(
             [
