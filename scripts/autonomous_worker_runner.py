@@ -1,7 +1,7 @@
 # Copyright 2026 Pawan Kumar Rajotiya
 # SPDX-License-Identifier: Apache-2.0
 """
-Engineering Platform v2.0 — Autonomous Worker Execution Runner & Execution Adapter Framework
+Engineering Platform v2.1.0 — Autonomous Worker Execution Runner & Execution Adapter Framework
 
 Bridges TaskScheduler ready_queue and completion of independently committed worker subtasks.
 Executes subtasks in isolated Git worktrees using a configured WorkerExecutionAdapter,

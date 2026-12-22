@@ -9,7 +9,7 @@ Production code is sacred. Do not modify production files without presenting an 
 ## Scope of Production Code
 Production code includes all repository files except test code, project documentation (`ai/project/`), and framework files (`ai/`).
 - Includes: source code, resources, manifests, build scripts, dependency configs, shrinkers, signing, and CI scripts.
-- Refer to `ai/project/conventions.md` for project-specific path lists. If unsure, treat files as production.
+- Refer to `ai/project/config.json` (`paths.production_paths`, `paths.production_config_files`, `paths.test_paths`, `paths.non_production_paths`) as the authoritative source for project-specific path classification; `ai/project/conventions.md` provides supplementary prose guidance. If unsure, treat files as production.
 
 ## Baseline
 - Before the first edit of a task, record the version-control status (modified, staged, and untracked files) as the baseline in plan.md.

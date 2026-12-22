@@ -2,7 +2,7 @@
 # Copyright 2026 Pawan Kumar Rajotiya
 # SPDX-License-Identifier: Apache-2.0
 """
-Platform State & Governance Validator (Engineering Platform v2.0)
+Platform State & Governance Validator (Engineering Platform v2.1.0)
 
 Advisory CLI tool to mechanically validate task plans, session handoffs,
 project configuration paths, production approval gates, proof-of-failure evidence,
@@ -1105,7 +1105,7 @@ def is_production_file(filepath, config=None, repo_root=None):
         return False
     if f.startswith(("build/", "__pycache__/")) or "/build/" in f or "/__pycache__/" in f:
         return False
-    return True
+    return False
 
 
 def strip_comments_and_strings(content):
@@ -2758,11 +2758,10 @@ def validate_approval_manifest_file(work_dir, repo_root, phase="post-approval"):
     plan_path = Path(work_dir) / "plan.md"
     if config_path.exists() and plan_path.exists():
         try:
-            cfg = json.loads(config_path.read_text(encoding="utf-8"))
-            prod_prefixes = tuple(cfg.get("paths", {}).get("production_paths", []))
-        except Exception:
-            prod_prefixes = ()
-        if prod_prefixes:
+            project_config = load_project_config(repo_root, verify_docs=False)
+        except ProjectContractError:
+            project_config = None
+        if project_config is not None:
             touches_prod = False
             for st_dir in subtasks_dir.iterdir():
                 st_plan = st_dir / "plan.md"
@@ -2771,7 +2770,7 @@ def validate_approval_manifest_file(work_dir, repo_root, phase="post-approval"):
                         if line.strip().lower().startswith("- allowed files:") or line.strip().lower().startswith("allowed files:"):
                             val = line.split(":", 1)[1]
                             for token in [t.strip().strip("`") for t in val.split(",")]:
-                                if token and any(token.startswith(p) for p in prod_prefixes):
+                                if token and contract_is_production_path(project_config, token):
                                     touches_prod = True
                                     break
             if touches_prod:
@@ -2924,7 +2923,7 @@ def run_validation(repo_root=None, require_plan=False, phase="post-approval"):
         changed_files = get_changed_files(root)
         modified_prod = [
             f for status, f in changed_files
-            if is_production_file(f, config=project_config, repo_root=root) and status != "??"
+            if is_production_file(f, config=project_config, repo_root=root)
         ]
 
         plan_content = ""

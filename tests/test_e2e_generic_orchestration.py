@@ -87,6 +87,22 @@ def _copy_project_templates(target_repo: Path) -> None:
     shutil.copytree(src_templates, dst_project)
 
 
+def _seed_canonical_governance_files(target_repo: Path) -> None:
+    for rel in (
+        "AI_RULES.md",
+        "PLATFORM.md",
+        "ai/core/orchestrator.md",
+        "ai/core/context.md",
+        "ai/core/safety.md",
+        "ai/core/production-code.md",
+        "ai/core/definition-of-done.md",
+    ):
+        target = target_repo / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if not target.exists():
+            target.write_text(f"# {target.name}\n", encoding="utf-8")
+
+
 def _git(repo_dir: Path, *args: str) -> subprocess.CompletedProcess:
     return subprocess.run(
         ["git", *args],
@@ -201,6 +217,7 @@ class TestGenericNonAndroidE2E(unittest.TestCase):
         self._init_git_repo(repo_dir, branch=branch)
         _copy_schemas(repo_dir)
         _copy_project_templates(repo_dir)
+        _seed_canonical_governance_files(repo_dir)
 
         (repo_dir / "src").mkdir(exist_ok=True)
         (repo_dir / "tests").mkdir(exist_ok=True)
@@ -450,6 +467,7 @@ print(f"Completed {task_id} in {cwd}")
         cfg_data["worktree"]["cleanup_require_operator_auth"] = False
         cfg_path.write_text(json.dumps(cfg_data, indent=2), encoding="utf-8")
 
+        _seed_canonical_governance_files(repo_dir)
         _git(repo_dir, "add", ".")
         _git(repo_dir, "commit", "-m", "Initial auto-cleanup repo baseline")
 

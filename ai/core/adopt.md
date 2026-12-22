@@ -26,7 +26,7 @@ Instruct an automated agent to inspect the codebase and populate the files under
 - `ai/project/config.json`: Machine-readable contract validated by `python3 -B scripts/project_contract.py --repo-root . --verify-docs`.
 - `ai/project/overview.md`: Project purpose, component inventory, tech stack facts, documentation map.
 - `ai/project/architecture.md`: Architectural patterns, package layout, entry points, dependency boundaries.
-- `ai/project/conventions.md`: Code style, naming, language policy, production paths, testing standards.
+- `ai/project/conventions.md`: Code style, naming, language policy, and testing standards (defer path classification to `ai/project/config.json`).
 - `ai/project/build-and-test.md`: Build/test commands matching `verification.post_integration_commands` in `config.json`, CI config, blockers link.
 - `ai/project/test-blockers.md`: Known test blockers and environment issues table.
 - `ai/project/decisions/README.md`: Index of Architectural Decision Records (ADRs).

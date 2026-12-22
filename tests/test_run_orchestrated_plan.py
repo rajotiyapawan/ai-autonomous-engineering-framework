@@ -119,7 +119,21 @@ class TestUnifiedOrchestratorBridge(unittest.TestCase):
 
         readme = Path(repo_dir) / "README.md"
         readme.write_text("# Test Repo\n", encoding="utf-8")
-        subprocess.run(["git", "add", "README.md", "ai/project/config.json"], cwd=repo_dir, check=True, capture_output=True)
+        gov_files = [
+            "AI_RULES.md",
+            "PLATFORM.md",
+            "ai/core/orchestrator.md",
+            "ai/core/context.md",
+            "ai/core/safety.md",
+            "ai/core/production-code.md",
+            "ai/core/definition-of-done.md",
+        ]
+        for rel in gov_files:
+            target = Path(repo_dir) / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if not target.exists():
+                target.write_text(f"# {target.name}\n", encoding="utf-8")
+        subprocess.run(["git", "add", "README.md", "ai/project/config.json", *gov_files], cwd=repo_dir, check=True, capture_output=True)
         subprocess.run(["git", "commit", "-m", "Initial commit"], cwd=repo_dir, check=True, capture_output=True)
         subprocess.run(["git", "branch", "-M", self.branch_slug], cwd=repo_dir, check=True, capture_output=True)
 

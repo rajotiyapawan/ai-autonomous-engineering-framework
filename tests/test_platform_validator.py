@@ -190,11 +190,11 @@ def _build_test_project_config_dict(
 class TestPlatformValidator(unittest.TestCase):
 
     def test_is_production_file_classification(self):
-        # Fallback path classification without config
-        self.assertTrue(is_production_file("app/src/main/java/com/example/MainActivity.kt"))
-        self.assertTrue(is_production_file("corelib/src/main/res/layout/activity_main.xml"))
-        self.assertTrue(is_production_file("build.gradle.kts"))
-        self.assertTrue(is_production_file("app/build.gradle.kts"))
+        # Fallback path classification without config defaults to False (RC-07 canonical alignment)
+        self.assertFalse(is_production_file("app/src/main/java/com/example/MainActivity.kt"))
+        self.assertFalse(is_production_file("corelib/src/main/res/layout/activity_main.xml"))
+        self.assertFalse(is_production_file("build.gradle.kts"))
+        self.assertFalse(is_production_file("app/build.gradle.kts"))
 
         # Non-production files
         self.assertFalse(is_production_file("app/src/test/java/com/example/MainActivityTest.kt"))
@@ -219,6 +219,20 @@ class TestPlatformValidator(unittest.TestCase):
             self.assertFalse(is_production_file("tests/test_service.py", config=cfg))
             self.assertFalse(is_production_file("docs/guide.md", config=cfg))
             self.assertFalse(is_production_file(".idea/workspace.xml", config=cfg))
+
+            # Positive coverage for Android/Gradle paths under canonical ProjectConfig
+            android_cfg_dict = _build_test_project_config_dict()
+            android_cfg_dict["paths"]["production_paths"] = ["app/src/main/", "corelib/src/main/"]
+            android_cfg_dict["paths"]["test_paths"] = ["app/src/test/", "corelib/src/androidTest/"]
+            android_cfg_dict["paths"]["production_config_files"] = ["build.gradle.kts", "app/build.gradle.kts"]
+            (ai_proj / "config.json").write_text(json.dumps(android_cfg_dict), encoding="utf-8")
+            android_cfg = load_project_config(tmp_path, verify_docs=True)
+            self.assertTrue(is_production_file("app/src/main/java/com/example/MainActivity.kt", config=android_cfg))
+            self.assertTrue(is_production_file("corelib/src/main/res/layout/activity_main.xml", config=android_cfg))
+            self.assertTrue(is_production_file("build.gradle.kts", config=android_cfg))
+            self.assertTrue(is_production_file("app/build.gradle.kts", config=android_cfg))
+            self.assertFalse(is_production_file("app/src/test/java/com/example/MainActivityTest.kt", config=android_cfg))
+            self.assertFalse(is_production_file("corelib/src/androidTest/java/com/example/Test.kt", config=android_cfg))
 
     def test_validate_project_paths_success(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -2111,6 +2125,19 @@ Worktree
 
 def _setup_canonical_mock_workspace(tmpdir, subtask_plans, branch_slug="test-branch", user_secret=DEFAULT_TEST_SECRET):
     tmp_path = Path(tmpdir)
+    for rel in (
+        "AI_RULES.md",
+        "PLATFORM.md",
+        "ai/core/orchestrator.md",
+        "ai/core/context.md",
+        "ai/core/safety.md",
+        "ai/core/production-code.md",
+        "ai/core/definition-of-done.md",
+    ):
+        gov_file = tmp_path / rel
+        gov_file.parent.mkdir(parents=True, exist_ok=True)
+        if not gov_file.exists():
+            gov_file.write_text(f"# {gov_file.name}\n", encoding="utf-8")
     work_dir = tmp_path / "ai" / "work" / branch_slug
     subtasks_dir = work_dir / "subtasks"
     subtasks_dir.mkdir(parents=True, exist_ok=True)
@@ -5200,7 +5227,27 @@ class TestPhase3WorkDirectoryRetentionAdvisories(unittest.TestCase):
             repo_root = Path(tmpdir)
             cfg_path = repo_root / "ai" / "project" / "config.json"
             cfg_path.parent.mkdir(parents=True, exist_ok=True)
-            cfg_path.write_text(json.dumps({"paths": {"production_paths": ["scripts/"]}}), encoding="utf-8")
+            cfg_path.write_text(
+                json.dumps({
+                    "$schema": "http://json-schema.org/draft-07/schema#",
+                    "schema_version": "1.0.0",
+                    "project": {"name": "test-proj", "default_branch": "main"},
+                    "paths": {
+                        "production_paths": ["scripts/"],
+                        "test_paths": ["tests/"],
+                        "non_production_paths": ["ai/", "docs/"],
+                    },
+                    "verification": {
+                        "post_integration_commands": [
+                            {"name": "unit", "command": ["python3", "-B", "-m", "unittest"]}
+                        ]
+                    },
+                    "documentation": {"required_paths": ["README.md"]},
+                    "cleanup": {"ignored_build_paths": ["build/"], "ignored_file_extensions": [".pyc"]},
+                    "worktree": {"strategy": "disabled"},
+                }),
+                encoding="utf-8",
+            )
 
             work_dir = repo_root / "ai" / "work" / "feat-prod"
             st_dir = work_dir / "subtasks" / "st-01"
@@ -5236,6 +5283,149 @@ class TestPhase3WorkDirectoryRetentionAdvisories(unittest.TestCase):
             )
             errs3 = validate_approval_manifest_file(work_dir, repo_root)
             self.assertEqual(errs3, [])
+
+    def test_validate_approval_manifest_uses_canonical_production_path_classifier(self):
+        """Regression test (RC-03): avoids test/ignored false positives and catches production_config_files."""
+        from scripts.validate_platform_state import validate_approval_manifest_file
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo_root = Path(tmpdir)
+            cfg_path = repo_root / "ai" / "project" / "config.json"
+            cfg_path.parent.mkdir(parents=True, exist_ok=True)
+            cfg_path.write_text(
+                json.dumps({
+                    "$schema": "http://json-schema.org/draft-07/schema#",
+                    "schema_version": "1.0.0",
+                    "project": {"name": "android-sample", "default_branch": "main"},
+                    "paths": {
+                        "production_paths": ["app/", "*/src/main/*"],
+                        "test_paths": ["*/src/test*"],
+                        "non_production_paths": ["ai/", "docs/"],
+                        "production_config_files": [
+                            "build.gradle.kts",
+                            "settings.gradle.kts",
+                            "gradle/libs.versions.toml",
+                        ],
+                    },
+                    "verification": {
+                        "post_integration_commands": [
+                            {"name": "unit", "command": ["python3", "-B", "-m", "unittest"]}
+                        ]
+                    },
+                    "documentation": {"required_paths": ["README.md"]},
+                    "cleanup": {"ignored_build_paths": ["app/dev/"], "ignored_file_extensions": [".log"]},
+                    "worktree": {"strategy": "disabled"},
+                }),
+                encoding="utf-8",
+            )
+
+            work_dir = repo_root / "ai" / "work" / "feat-rc03"
+            st_dir = work_dir / "subtasks" / "st-01"
+            st_dir.mkdir(parents=True, exist_ok=True)
+            (work_dir / ".approval_manifest.json").write_text(
+                json.dumps({"approval_record": {"status": "APPROVED"}}), encoding="utf-8"
+            )
+            (work_dir / "plan.md").write_text("# Plan\n\n## Goal\nNon-prod test or config edit\n", encoding="utf-8")
+
+            # False positives eliminated: test path and ignored build path under app/
+            for non_prod in ("app/src/test/java/com/example/FooTest.kt", "app/dev/output.log"):
+                (st_dir / "plan.md").write_text(f"- Allowed Files: {non_prod}\n", encoding="utf-8")
+                errs = validate_approval_manifest_file(work_dir, repo_root)
+                self.assertEqual(errs, [], msg=f"Unexpected error for {non_prod}: {errs}")
+
+            # False negatives eliminated: production_config_files
+            for prod_cfg in ("build.gradle.kts", "settings.gradle.kts", "gradle/libs.versions.toml"):
+                (st_dir / "plan.md").write_text(f"- Allowed Files: {prod_cfg}\n", encoding="utf-8")
+                errs = validate_approval_manifest_file(work_dir, repo_root)
+                self.assertTrue(
+                    any("ERR_PRODUCTION_CHANGES_MISSING" in e for e in errs),
+                    msg=f"Expected ERR_PRODUCTION_CHANGES_MISSING for {prod_cfg}, got {errs}",
+                )
+
+    def test_is_production_file_fallback_defaults_false(self):
+        """Regression test (RC-07): fallback classifier defaults to False like project_contract.is_production_path()."""
+        from scripts.validate_platform_state import is_production_file
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo_root = Path(tmpdir)
+            self.assertFalse(is_production_file("unknown_dir/file.txt", config=None, repo_root=repo_root))
+            self.assertFalse(is_production_file("app/src/main/Main.kt", config=None, repo_root=repo_root))
+            self.assertFalse(is_production_file("docs/guide.md", config=None, repo_root=repo_root))
+
+    def test_run_validation_includes_untracked_production_file_and_ignores_non_prod(self):
+        """Regression test (RC-07): untracked production files are checked; untracked non-production files are ignored."""
+        from scripts.validate_platform_state import run_validation
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo_root = Path(tmpdir)
+            subprocess.run(["git", "init", "-b", "feat-rc07"], cwd=repo_root, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo_root, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "Test User"], cwd=repo_root, check=True, capture_output=True)
+            (repo_root / "README.md").write_text("# Temp Repo\n", encoding="utf-8")
+            cfg_path = repo_root / "ai" / "project" / "config.json"
+            cfg_path.parent.mkdir(parents=True, exist_ok=True)
+            cfg_path.write_text(
+                json.dumps({
+                    "$schema": "http://json-schema.org/draft-07/schema#",
+                    "schema_version": "1.0.0",
+                    "project": {"name": "temp-rc07", "default_branch": "main"},
+                    "paths": {
+                        "production_paths": ["src/"],
+                        "test_paths": ["tests/"],
+                        "non_production_paths": ["ai/", "docs/"],
+                    },
+                    "verification": {
+                        "post_integration_commands": [
+                            {"name": "unit", "command": ["python3", "-B", "-m", "unittest"]}
+                        ]
+                    },
+                    "documentation": {"required_paths": ["README.md"]},
+                    "cleanup": {"ignored_build_paths": ["build/"], "ignored_file_extensions": [".pyc"]},
+                    "worktree": {"strategy": "disabled"},
+                }),
+                encoding="utf-8",
+            )
+            schemas_dir = repo_root / "ai" / "core" / "schemas"
+            schemas_dir.mkdir(parents=True, exist_ok=True)
+            src_schemas = Path(__file__).resolve().parent.parent / "ai" / "core" / "schemas"
+            for name in ("subtask-telemetry.schema.json", "specification.schema.json"):
+                (schemas_dir / name).write_text((src_schemas / name).read_text(encoding="utf-8"), encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo_root, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=repo_root, check=True, capture_output=True)
+
+            # Untracked non-production file alone with a plan lacking Production Changes passes
+            work_dir = repo_root / "ai" / "work" / "feat-rc07"
+            work_dir.mkdir(parents=True, exist_ok=True)
+            (work_dir / "plan.md").write_text(
+                "# Plan\n\n"
+                "## Goal\nDocs only\n\n"
+                "## Out of Scope\nNone\n\n"
+                "## Baseline (pre-existing changes)\nNone\n\n"
+                "## Proposed Changes\n- `docs/note.md`\n\n"
+                "## Task Decomposition & Parallelization Strategy\nSequential single-file docs note.\n\n"
+                "## Production Changes\nNone\n\n"
+                "## Found, Not Changed\nNone\n\n"
+                "## Ask-First Items\nNone\n\n"
+                "## Testing Plan & Proof-of-Failure Log\nN/A\n\n"
+                "## Risks & Open Questions\nNone\n\n"
+                "## Phased Execution Plan\nPhase 1: Docs note\n\n"
+                "## Approval Log\nPending\n",
+                encoding="utf-8",
+            )
+            docs_dir = repo_root / "docs"
+            docs_dir.mkdir(parents=True, exist_ok=True)
+            (docs_dir / "note.md").write_text("# Note\n", encoding="utf-8")
+            rc_non_prod = run_validation(str(repo_root), require_plan=False)
+            self.assertEqual(rc_non_prod, 0)
+
+            # Untracked production file without an approved Production Changes plan must fail closed
+            src_dir = repo_root / "src"
+            src_dir.mkdir(parents=True, exist_ok=True)
+            (src_dir / "new_prod.py").write_text("x = 1\n", encoding="utf-8")
+            out_buf = io.StringIO()
+            from unittest.mock import patch
+            with patch("sys.stdout", out_buf):
+                rc_prod = run_validation(str(repo_root), require_plan=False)
+            self.assertEqual(rc_prod, 1, msg=out_buf.getvalue())
+            self.assertIn("Production files modified", out_buf.getvalue())
+            self.assertIn("src/", out_buf.getvalue())
 
 
 if __name__ == "__main__":

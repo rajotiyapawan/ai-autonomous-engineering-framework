@@ -1,6 +1,6 @@
 # Task Scheduler & Git Worktree Lifecycle
 
-This document provides a technical guide to the DAG scheduler, worktree isolation mechanism, commit verification, coordinator integration engine, automatic cleanup/recovery lifecycle, bounded compaction, and the 9-condition cleanup predicate in **Engineering Platform v2.0**.
+This document provides a technical guide to the DAG scheduler, worktree isolation mechanism, commit verification, coordinator integration engine, automatic cleanup/recovery lifecycle, bounded compaction, and the 9-condition cleanup predicate in **Engineering Platform v2.1.0**.
 
 ---
 
