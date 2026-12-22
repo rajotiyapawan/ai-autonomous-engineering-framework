@@ -12,17 +12,30 @@ See also the developer-focused [`docs/platform/quick-start.md`](quick-start.md),
    ```bash
    python3 -B /path/to/ai-autonomous-engineering-framework/scripts/bootstrap_project.py --target-repo .
    ```
-2. **Verify Starter Structure**: Inspect the generated `ai/project/` files (seeded from [`templates/project/`](../../templates/project/)).
-3. **Configure `ai/project/config.json`**:
+2. **Optional — Read-Only Project Discovery (Evidence-Based Assistance)**:
+   Inspect repository structure, build manifests, source/test paths, and candidate verification commands before editing configuration manually:
+   ```bash
+   # Default dry-run (zero filesystem writes; add --json for structured evidence/confidence output)
+   python3 -B scripts/discover_project.py --target-repo . --json
+
+   # Write proposal drafts into a separate directory (never overwrites existing files or live ai/project/)
+   python3 -B scripts/discover_project.py --target-repo . --write-proposal ai/work/adopt-proposal
+   ```
+   - **Read-only & non-destructive**: Default mode produces zero disk writes. `--write-proposal <dir>` rejects the repo root, symlinked directories, and live `ai/project/`, and fails closed on any filename collision without overwriting existing files.
+   - **No command execution**: Inferred verification commands are derived statically and never executed; review every `(not run)` command before adopting it.
+   - **Strict check (`--strict`)**: Exits non-zero if the generated proposal has schema/semantic errors, unresolved `<...>` placeholders, or multi-stack ambiguity.
+   - **Sensitive-file & symlink safety**: Skips `.env*`, `local.properties`, key/keystore files, `.git/`, and escaping symlinks.
+3. **Verify Starter Structure**: Inspect the generated `ai/project/` files (seeded from [`templates/project/`](../../templates/project/)).
+4. **Configure `ai/project/config.json`**:
    Update:
    - `project.name`, `project.default_branch`, `project.primary_languages`, `project.build_system`
    - `paths.production_paths`, `paths.test_paths`, `paths.production_config_files`, `paths.default_forbidden_paths`
    - `verification.post_integration_commands` with at least one real `argv` test command (no shell strings)
    - `cleanup.ignored_build_paths` and `cleanup.ignored_file_extensions`
    - `worktree.strategy` (`"sibling"` recommended for clean repo trees, or `"nested"` with `.worktrees` in `.gitignore`)
-4. **Fill In Declarative Docs**:
+5. **Fill In Declarative Docs**:
    Replace `<...>` placeholders in `ai/project/overview.md`, `architecture.md`, `conventions.md`, `build-and-test.md`, and `test-blockers.md`.
-5. **Validate Fail-Closed Contract**:
+6. **Validate Fail-Closed Contract**:
    ```bash
    python3 -B scripts/project_contract.py --repo-root . --verify-docs
    ```

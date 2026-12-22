@@ -9,6 +9,14 @@
 
 ## 2. Configure and Validate
 
+For a fresh repository, you can optionally run read-only discovery ([`scripts/discover_project.py`](../../scripts/discover_project.py)) first to gather static facts and open decisions without writing files or executing inferred commands (use `--json`, `--strict`, or `--write-proposal <separate-dir>` for non-overwriting proposal drafts; live `ai/project/` is never modified):
+
+```bash
+python3 -B scripts/discover_project.py --target-repo . --json
+```
+
+Validate your configured contract and platform state:
+
 ```bash
 python3 -B scripts/project_contract.py --repo-root . --verify-docs --json
 python3 -B scripts/validate_platform_state.py --repo-root .

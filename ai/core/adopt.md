@@ -11,10 +11,23 @@ python3 -B /path/to/ai-autonomous-engineering-framework/scripts/bootstrap_projec
 
 This copies `AI_RULES.md`, `PLATFORM.md`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `ai/core/`, `ai/work/README.md`, `ai/work/.gitignore`, `scripts/`, and starter `templates/project/` files into `ai/project/` **without overwriting any pre-existing repository files**.
 
-## Step 2: Configure Project Integration
-Configure [`ai/project/config.json`](../project/config.json) per [`docs/platform/quick-start.md`](../../docs/platform/quick-start.md) and [`docs/platform/project-adoption-guide.md`](../../docs/platform/project-adoption-guide.md). To upgrade Universal Core files later without altering `ai/project/` or `ai/work/`, re-run with `--upgrade`.
+## Step 2: Optional Read-Only Project Discovery
+Before editing `ai/project/config.json` manually, you may run the optional read-only discovery helper ([`scripts/discover_project.py`](../../scripts/discover_project.py)) to gather static repository facts, confidence/evidence metadata, and open decisions:
 
-## Step 3: Populate Declarative Project Docs
+```bash
+# Default dry-run (zero filesystem writes; add --json for machine-readable output)
+python3 -B scripts/discover_project.py --target-repo . --json
+
+# Optionally write proposal drafts into a separate directory (never overwrites existing files)
+python3 -B scripts/discover_project.py --target-repo . --write-proposal ai/work/adopt-proposal
+```
+
+Discovery never executes target-repository code or inferred verification commands (all commands are reported as `(not run)`), refuses to write into live `ai/project/`, and skips sensitive files and escaping symlinks. Pass `--strict` to exit non-zero when a proposal is incomplete, invalid, or ambiguous.
+
+## Step 3: Configure Project Integration
+Configure [`ai/project/config.json`](../project/config.json) per [`docs/platform/quick-start.md`](../../docs/platform/quick-start.md) and [`docs/platform/project-adoption-guide.md`](../../docs/platform/project-adoption-guide.md). To upgrade Universal Core files later without altering `ai/project/` or `ai/work/`, re-run `scripts/bootstrap_project.py` with `--upgrade`.
+
+## Step 4: Populate Declarative Project Docs
 Instruct an automated agent to inspect the codebase and populate the files under `ai/project/`:
 - **Facts Only**: Verify every claim against code or build files. Tag unconfirmed items as "(unverified)".
 - **Do Not Invent Policy**: Describe existing patterns as observed. Where multiple patterns exist, document both.

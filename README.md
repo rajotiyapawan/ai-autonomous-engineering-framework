@@ -88,6 +88,14 @@ python3 -B /path/to/ai-autonomous-engineering-framework/scripts/bootstrap_projec
 
 This creates `ai/project/` templates, `ai/work/` gitignores, and Universal Core files **without overwriting any pre-existing files** in your repository.
 
+Optionally, run read-only project discovery ([`scripts/discover_project.py`](scripts/discover_project.py)) to gather static repository facts, evidence/confidence metadata, and non-overwriting adoption drafts before configuring `ai/project/config.json`:
+
+```bash
+# Dry-run by default (zero writes; never executes inferred commands)
+python3 -B scripts/discover_project.py --target-repo . --json
+# Optional: --strict (fail on incomplete/ambiguous proposals) and --write-proposal <separate-dir>
+```
+
 Next steps:
 1. Configure `ai/project/config.json` (see [`examples/python-service/`](examples/python-service/) and [`examples/android-gradle/`](examples/android-gradle/)).
 2. Populate declarative docs (`overview.md`, `architecture.md`, `conventions.md`, `build-and-test.md`, `test-blockers.md`).
