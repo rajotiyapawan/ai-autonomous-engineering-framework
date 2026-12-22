@@ -132,7 +132,7 @@ class TestBootstrapUpgradeAndExamples(unittest.TestCase):
                 *(FRAMEWORK_ROOT / "examples" / "python-service").rglob("*.py"),
             ]
         )
-        self.assertEqual(len(python_files), 35)
+        self.assertEqual(len(python_files), 37)
         for py_file in python_files:
             header = "\n".join(py_file.read_text(encoding="utf-8").splitlines()[:5])
             self.assertIn(
