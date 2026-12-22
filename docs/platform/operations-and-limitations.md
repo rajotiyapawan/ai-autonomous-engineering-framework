@@ -2,7 +2,7 @@
 
 ## 1. Operating Model
 
-Engineering Platform v2.1.1 is designed for a single-operator developer workflow on macOS, Linux, or Windows.
+Engineering Platform v2.2.0 is designed for a single-operator developer workflow on macOS, Linux, or Windows.
 
 - Operations are scoped to one active branch.
 - The operator reviews the IAD and supplies one dynamic approval challenge.
