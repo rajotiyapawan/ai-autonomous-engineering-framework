@@ -2,7 +2,7 @@
 # Copyright 2026 Pawan Kumar Rajotiya
 # SPDX-License-Identifier: Apache-2.0
 """
-Automatic DAG-Based Task Scheduler Engine (Engineering Platform v2.1.1)
+Automatic DAG-Based Task Scheduler Engine (Engineering Platform v2.2.0)
 
 Pure Python scheduler engine, state machine, queue generator, cross-process lock manager,
 event ingestion protocol, and telemetry recorder driven by the Project Integration Contract.
@@ -2688,7 +2688,7 @@ def sign_manifest_with_user_confirmation(
     # Format Human Review Summary
     review_lines = [
         "=" * 78,
-        "TASK-PLAN HUMAN APPROVAL REVIEW (Engineering Platform v2.1.1 - Schema v2.1.0)",
+        "TASK-PLAN HUMAN APPROVAL REVIEW (Engineering Platform v2.2.0 - Schema v2.1.0)",
         "=" * 78,
         f"Work Directory:     {work_dir}",
         f"Parent Plan Hash:   {parent_plan_hash}",
@@ -8250,7 +8250,7 @@ class TaskScheduler:
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Automatic DAG Task Scheduler Engine v2.1.1")
+    parser = argparse.ArgumentParser(description="Automatic DAG Task Scheduler Engine v2.2.0")
     parser.add_argument("--repo-root", type=str, help="Repository root path")
     parser.add_argument("--branch-slug", type=str, default=None, help="Branch slug for work directory")
     parser.add_argument("--max-workers", type=int, default=None, help="Max worker slots capacity")

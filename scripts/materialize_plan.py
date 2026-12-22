@@ -1,7 +1,7 @@
 # Copyright 2026 Pawan Kumar Rajotiya
 # SPDX-License-Identifier: Apache-2.0
 """
-Engineering Platform v2.1.1 — Plan Materializer Engine (Phase 2)
+Engineering Platform v2.2.0 — Plan Materializer Engine (Phase 2)
 
 Parses an approved Markdown implementation plan (from chat or artifact),
 validates Category A/B/C/D metadata, Allowed/Forbidden file boundaries,

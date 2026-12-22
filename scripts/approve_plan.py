@@ -2,7 +2,7 @@
 # Copyright 2026 Pawan Kumar Rajotiya
 # SPDX-License-Identifier: Apache-2.0
 """
-Interactive Task-Plan Human Approval Tool (Engineering Platform v2.1.1)
+Interactive Task-Plan Human Approval Tool (Engineering Platform v2.2.0)
 
 Provides a dedicated interactive CLI for a human developer to inspect, verify,
 and cryptographically sign task-plan implementation manifests (.approval_manifest.json).
@@ -39,7 +39,7 @@ from scripts.validate_platform_state import get_git_branch, get_git_root
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Interactive Human Task-Plan Approval Tool (Engineering Platform v2.1.1)"
+        description="Interactive Human Task-Plan Approval Tool (Engineering Platform v2.2.0)"
     )
     parser.add_argument("--repo-root", type=str, default=None, help="Repository root path")
     parser.add_argument("--branch-slug", type=str, default=None, help="Branch slug for work directory")
