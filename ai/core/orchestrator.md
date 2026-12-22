@@ -107,10 +107,10 @@ graph TD
 
 ### Stage 8: Delegate & Execute Bridge
 - **Role**: Coordinator / Execution Bridge
-- **Inputs**: Approved parent plan Markdown file (`ai/work/<branch-slug>/plan.md`), target branch slug.
-- **Outputs**: Governed CLI invocation of `python3 scripts/run_orchestrated_plan.py --plan-file <path> --branch <slug>`.
-- **Preconditions**: Parent implementation plan approved by explicit user consent in chat.
-- **Decision Rules**: For `GOVERNED_MULTI_SUBTASK_EXECUTION` plans, the agent signs `.approval_manifest.json` (Schema v2.1.0) bound to approved plan hashes and delegates execution to `python3 scripts/run_orchestrated_plan.py --plan-file <path> --branch <slug>`. Direct file modifications in the main repository are forbidden during orchestrated execution.
+- **Inputs**: Approved parent plan Markdown file (`ai/work/<branch-slug>/plan.md`), target branch slug, and existing human-signed `.approval_manifest.json` created by interactive `scripts/approve_plan.py`.
+- **Outputs**: Governed CLI invocation of `python3 scripts/run_orchestrated_plan.py --plan-file <path> --branch <slug> --run-id <run-id>`.
+- **Preconditions**: Human completes interactive TTY approval through `scripts/approve_plan.py` (`APPROVE {approval_context_hash[:8]}`). Chat text or agent-provided input streams do not authorize manifest signing.
+- **Decision Rules**: For `GOVERNED_MULTI_SUBTASK_EXECUTION` plans, `scripts/run_orchestrated_plan.py` validates and atomically claims the existing `.approval_manifest.json` (Schema v2.1.0) bound to approved plan hashes and delegates execution. Direct file modifications in the main repository are forbidden during orchestrated execution.
 - **Failure/Recovery**: If `run_orchestrated_plan.py` returns a non-zero exit code or `NEEDS_REVIEW`, stop and report failure evidence from `EXECUTION_REPORT.md` to the user without attempting direct workspace edits.
 
 ### Stage 9: Monitor
@@ -296,7 +296,8 @@ The Coordinator MUST:
   - Clock skew protection: Manifests with `approved_utc` exceeding current time by more than 300 seconds are rejected (`ERR_APPROVAL_MANIFEST_FUTURE`). Approvals not yet valid or expired (`now >= expires_utc`) fail closed.
 - **Nonce Authentication Semantics**:
   - A pseudo-random `nonce` is included in the canonical payload and authenticated by the HMAC signature.
-  - Before scheduling, the nonce and approval identity are atomically claimed in scheduler state under the existing lock. The same claim is reusable only for the same run; reuse by another run fails closed.
+  - Before scheduling (`scripts/run_orchestrated_plan.py` and `scripts/schedule_task_dag.py --schedule`), `claim_approval_manifest()` validates the manifest, requires `manifest.run_id == scheduler.run_id` (`ERR_APPROVAL_RUN_ID_MISMATCH`), and atomically persists a single `state["approval_claim"]` record (`approval_id`, `approval_context_hash`, `key_id`, `nonce`, `run_id`, `claimed_utc`) in the active scheduler state file (`.scheduler_state.json` or run-scoped `scheduler_run_<run_id>.json`) under the scheduler lock.
+  - Within that state file, reusing the claim with identical fields for the same run is idempotent, while any conflicting claim fails closed with `ERR_APPROVAL_REPLAY_REJECTED`. This is a per-state-file claim lock, **not** a global historical nonce revocation registry across separate run-scoped state files.
 - **Dependency Readiness vs. Authorization**: Dependency readiness (`READY`) is strictly distinct from implementation authorization (`AUTHORIZED`). A task meeting dependency conditions remains blocked from dispatch unless covered by a valid, explicitly user-approved manifest.
 - **Invalidation**: Modifying plan files, subtask metadata (allowed files, dependencies), or underlying governance files post-approval invalidates the cryptographic signature (`ERR_APPROVAL_MANIFEST_INVALIDATED`), requiring renewed interactive human approval.
 - **Atomic File Writing & Restrictive Permissions**: Manifests are written atomically via temporary files with restrictive `0600` POSIX permissions, preventing half-written states and world-readable exposure.

@@ -1,6 +1,6 @@
 # Testing & Validation Guide
 
-This document covers how to execute the test suite, run the platform state validator, inspect probe evidence, and understand validation semantics in **Engineering Platform v2.0**.
+This document covers how to execute the test suite, run the platform state validator, inspect probe evidence, and understand validation semantics in **Engineering Platform v2.1.0**.
 
 ---
 

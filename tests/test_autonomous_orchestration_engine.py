@@ -57,6 +57,24 @@ class TestAutonomousOrchestrationEngine(unittest.TestCase):
     Comprehensive test suite for AutonomousOrchestrationEngine.
     """
 
+    def _seed_canonical_governance_files(self, repo_dir):
+        root = Path(repo_dir)
+        rel_paths = [
+            "AI_RULES.md",
+            "PLATFORM.md",
+            "ai/core/orchestrator.md",
+            "ai/core/context.md",
+            "ai/core/safety.md",
+            "ai/core/production-code.md",
+            "ai/core/definition-of-done.md",
+        ]
+        for rel in rel_paths:
+            target = root / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if not target.exists():
+                target.write_text(f"# {target.name}\n", encoding="utf-8")
+        return rel_paths
+
     def _init_git_repo(self, repo_dir, write_config=True):
         import subprocess
         subprocess.run(["git", "init"], cwd=repo_dir, check=True, capture_output=True)
@@ -64,7 +82,7 @@ class TestAutonomousOrchestrationEngine(unittest.TestCase):
         subprocess.run(["git", "config", "user.name", "Test User"], cwd=repo_dir, check=True, capture_output=True)
         readme = Path(repo_dir) / "README.md"
         readme.write_text("# Test Repo\n", encoding="utf-8")
-        files_to_add = ["README.md"]
+        files_to_add = ["README.md"] + self._seed_canonical_governance_files(repo_dir)
         if write_config:
             self._write_project_config(repo_dir)
             files_to_add.append("ai/project/config.json")
@@ -82,7 +100,7 @@ class TestAutonomousOrchestrationEngine(unittest.TestCase):
         readme.write_text("# Test Repo\n", encoding="utf-8")
         target = Path(repo_dir) / "target1.txt"
         target.write_text("Baseline target1 content\n", encoding="utf-8")
-        files_to_add = ["README.md", "target1.txt"]
+        files_to_add = ["README.md", "target1.txt"] + self._seed_canonical_governance_files(repo_dir)
         if write_config:
             self._write_project_config(repo_dir)
             files_to_add.append("ai/project/config.json")

@@ -154,6 +154,7 @@ class TestTrustedHumanApproval(unittest.TestCase):
         (ai_core / "safety.md").write_text("# Safety\n", encoding="utf-8")
         (ai_core / "production-code.md").write_text("# Production Code\n", encoding="utf-8")
         (ai_core / "orchestrator.md").write_text("# Orchestrator\n", encoding="utf-8")
+        (ai_core / "context.md").write_text("# Context\n", encoding="utf-8")
         (ai_core / "plan-approval.md").write_text("# Plan Approval\n", encoding="utf-8")
         (ai_core / "definition-of-done.md").write_text("# DoD\n", encoding="utf-8")
 
@@ -2860,6 +2861,106 @@ Shared
             generate_iad_document(work_dir)
             h2 = compute_iad_document_hash(work_dir)
             self.assertEqual(h1, h2)
+
+
+class _TtyChallengeStream:
+    """In-memory TTY stdin wrapper returning the displayed Approval Context challenge once."""
+
+    def __init__(self, stdout_buf, override_response=None):
+        self.stdout_buf = stdout_buf
+        self.override_response = override_response
+        self.reads = 0
+
+    def isatty(self):
+        return True
+
+    def readline(self):
+        self.reads += 1
+        if self.override_response is not None:
+            return self.override_response
+        return _ApprovalChallengeInput(self.stdout_buf).readline()
+
+
+class _TtyStringIO(io.StringIO):
+    def isatty(self):
+        return True
+
+
+class TestApprovePlanSinglePrompt(unittest.TestCase):
+    """Regression coverage (RC-02): approve_plan.py prompts once and validates the displayed challenge."""
+
+    def _init_temp_repo(self, tmpdir, branch_slug="feat-rc02"):
+        repo_root = Path(tmpdir)
+        subprocess.run(["git", "init", "-b", branch_slug], cwd=repo_root, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo_root, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "Test User"], cwd=repo_root, check=True, capture_output=True)
+        (repo_root / "README.md").write_text("# Temp Repo\n", encoding="utf-8")
+        (repo_root / "AI_RULES.md").write_text("# AI Rules\n", encoding="utf-8")
+        (repo_root / "PLATFORM.md").write_text("# Platform\n", encoding="utf-8")
+        core = repo_root / "ai" / "core"
+        core.mkdir(parents=True, exist_ok=True)
+        for name in ("orchestrator.md", "context.md", "safety.md", "production-code.md", "definition-of-done.md"):
+            (core / name).write_text(f"# {name}\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=repo_root, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=repo_root, check=True, capture_output=True)
+        work_dir = repo_root / "ai" / "work" / branch_slug
+        work_dir.mkdir(parents=True, exist_ok=True)
+        (work_dir / "plan.md").write_text("# Plan\n\n## Goal\n- Verify single prompt\n", encoding="utf-8")
+        return repo_root, work_dir
+
+    def test_single_prompt_accepts_displayed_context_challenge_and_signs_manifest(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            branch_slug = "feat-rc02"
+            repo_root, work_dir = self._init_temp_repo(tmpdir, branch_slug)
+            out_buf = _TtyStringIO()
+            err_buf = io.StringIO()
+            in_stream = _TtyChallengeStream(out_buf)
+            argv = [
+                "approve_plan.py",
+                "--repo-root", str(repo_root),
+                "--branch-slug", branch_slug,
+                "--run-id", "run_rc02_ok",
+            ]
+            with patch.object(sys, "argv", argv), \
+                 patch.object(sys, "stdin", in_stream), \
+                 patch.object(sys, "stdout", out_buf), \
+                 patch.object(sys, "stderr", err_buf):
+                rc = approve_plan.main()
+
+            self.assertEqual(rc, 0, msg=err_buf.getvalue())
+            output = out_buf.getvalue()
+            self.assertEqual(in_stream.reads, 1)
+            self.assertEqual(output.count("to authorize this plan and sign the manifest:"), 1)
+            scheduler = TaskScheduler(repo_root=repo_root, branch_slug=branch_slug, run_id="run_rc02_ok")
+            manifest, err = scheduler.load_approval_manifest()
+            self.assertIsNone(err)
+            self.assertIsNotNone(manifest)
+            self.assertIn(f"APPROVE {manifest['approval_context_hash'][:8]}", output)
+
+    def test_single_prompt_rejects_invalid_challenge_fail_closed(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            branch_slug = "feat-rc02"
+            repo_root, work_dir = self._init_temp_repo(tmpdir, branch_slug)
+            out_buf = _TtyStringIO()
+            err_buf = io.StringIO()
+            in_stream = _TtyChallengeStream(out_buf, override_response="APPROVE 00000000\n")
+            argv = [
+                "approve_plan.py",
+                "--repo-root", str(repo_root),
+                "--branch-slug", branch_slug,
+                "--run-id", "run_rc02_bad",
+            ]
+            with patch.object(sys, "argv", argv), \
+                 patch.object(sys, "stdin", in_stream), \
+                 patch.object(sys, "stdout", out_buf), \
+                 patch.object(sys, "stderr", err_buf):
+                rc = approve_plan.main()
+
+            self.assertEqual(rc, 1)
+            self.assertEqual(in_stream.reads, 1)
+            self.assertEqual(out_buf.getvalue().count("to authorize this plan and sign the manifest:"), 1)
+            self.assertIn("ERR_APPROVAL_REJECTED", err_buf.getvalue())
+            self.assertFalse((work_dir / ".approval_manifest.json").exists())
 
 
 if __name__ == "__main__":

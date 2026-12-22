@@ -42,41 +42,42 @@ The framework fails closed when secure descriptor-based ownership or permission 
 
 ## 3. Manifest Binding
 
-Schema v2.1.0 manifests include:
+Schema v2.1.0 `.approval_manifest.json` files are validated imperatively by `TaskScheduler.load_approval_manifest()` in `scripts/schedule_task_dag.py` (no separate JSON Schema file exists under `ai/core/schemas/`). Required emitted top-level and `approval_record` fields:
 
+- `schema_version` (`"2.1.0"`)
 - `approval_id`
-- `authorization_method`
+- `authorization_method` (`"INTERACTIVE_IAD_CHALLENGE"`)
 - `key_id`
 - `repository_identity`
 - `approval_context_hash`
-- parent plan hash
-- subtask manifests
-- IAD hash
-- governance sources hash
-- branch slug
-- coordinator HEAD
-- maximum workers
-- run ID
-- approval nonce
-- approval and expiry timestamps
-- HMAC-SHA256 signature
+- `parent_plan_hash`
+- `subtask_manifests`
+- `iad_document_hash`
+- `governance_sources_hash` *(emitted when resolved; mandatory under strict RC-06 governance resolution)*
+- `branch_slug`
+- `coordinator_head` *(empty string `""` if HEAD cannot be resolved at signing time)*
+- `max_workers`
+- `run_id`
+- `approval_record.status` (`"APPROVED"`), `approval_record.approver`, `approval_record.nonce`, `approval_record.approved_utc`, `approval_record.expires_utc`, `approval_record.user_approval_signature` (HMAC-SHA256)
 
 The approval-context digest covers the complete execution context. A change to any bound field invalidates the approval.
 
 ## 4. Run Claim and Replay Prevention
 
-Before scheduling, `run_orchestrated_plan.py` validates and atomically claims the manifest using the existing scheduler lock and state file.
+Before scheduling, `run_orchestrated_plan.py` (and `scripts/schedule_task_dag.py --schedule`) calls `claim_approval_manifest()`, which validates the manifest, enforces `manifest.run_id == scheduler.run_id` (`ERR_APPROVAL_RUN_ID_MISMATCH`), and atomically persists a single `state["approval_claim"]` record in the active scheduler state file (`.scheduler_state.json` or run-scoped `scheduler_run_<run_id>.json`) under the existing scheduler lock.
 
 The durable claim records:
 
-- approval ID;
-- approval-context hash;
-- key ID;
-- nonce;
-- run ID;
-- claim timestamp.
+- approval ID (`approval_id`);
+- approval-context hash (`approval_context_hash`);
+- key ID (`key_id`);
+- nonce (`nonce`);
+- run ID (`run_id`);
+- claim timestamp (`claimed_utc`).
 
-The same approval may be recovered only for the same run. A different run, changed context, or different approval is rejected. Concurrent claims are serialized by the existing scheduler lock and persisted with the state checksum.
+Within that state file, recovering the same claim for the same run is idempotent, while a different run, changed context, or different approval fails closed with `ERR_APPROVAL_REPLAY_REJECTED`. Concurrent claims on the same state file are serialized by the existing scheduler lock and persisted with the state checksum.
+
+*Boundary note:* `state["approval_claim"]` is a single-claim lock per scheduler state file — **not** a global historical nonce revocation registry across separate run-scoped state files.
 
 ## 5. Model A and Model B
 

@@ -22,6 +22,8 @@ When instructions conflict across files or prompts, agents MUST resolve them in 
 1. **FileSystem Integrated Agents**: Must inspect Git baseline (`git --no-pager status --short`) and read:
    - [`AI_RULES.md`](AI_RULES.md)
    - [`PLATFORM.md`](PLATFORM.md)
+   - [`ai/core/context.md`](ai/core/context.md)
+   - [`ai/core/orchestrator.md`](ai/core/orchestrator.md)
    - [`ai/project/config.json`](ai/project/config.json) & [`ai/project/overview.md`](ai/project/overview.md)
    - [`ai/core/principles.md`](ai/core/principles.md) & [`ai/core/safety.md`](ai/core/safety.md)
    - Matching workflow in [`ai/core/flows/`](ai/core/flows/)

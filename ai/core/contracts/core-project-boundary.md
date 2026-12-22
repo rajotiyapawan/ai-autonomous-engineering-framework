@@ -57,14 +57,29 @@ Every adopting repository MUST provide `ai/project/config.json` conforming to `s
    - `optional_paths` (`string[]`, optional): Advisory documentation paths.
    - `testing_guide_path` (`string | null`, optional): Optional mocking/testing guide path (replaces hardcoded language-specific filenames).
    - `decisions_dir` (`string`, optional, default `"ai/project/decisions/"`).
+   - `feature_docs_dir` (`string`, optional, default `"docs/"`): Repository-relative directory storing durable feature and flow documentation.
 
-5. **`cleanup`** — Ignored build directories and artifact allowlists
+5. **`commit_policy`** — Optional commit-message convention and ticket detection
+   - `format` (`string`, optional, default `"conventional"`): Commit-message format convention.
+   - `ticket_pattern` (`string | null`, optional, default `null`): Optional regex pattern for detecting ticket/Jira IDs in branch names and task context.
+
+6. **`cleanup`** — Ignored build directories, artifact allowlists, and bounded retention
    - `ignored_build_paths` (`string[]`, required): Build/cache directories excluded from main-repo leakage detection.
    - `ignored_file_extensions` (`string[]`, required): Benign extensions allowed inside `ignored_build_paths`.
    - `path_extension_allowlists` (`Record<string, string[]>`, optional): Per-directory extension overrides (consumed by workspace cleanup evaluation).
    - `always_ignored_files` (`string[]`, optional): Exact filenames/paths always treated as benign (default: `[".DS_Store", "Thumbs.db"]`).
+   - `retention` (`object`, optional, `additionalProperties: false`): Bounded retention and compaction limits:
+     - `ledger_compaction_threshold_events` (`integer`, `1..100000`, default `500`)
+     - `max_snapshot_events` (`integer`, `1..10000`, default `100`)
+     - `max_build_tombstones` (`integer`, `1..10000`, default `200`)
+     - `max_run_state_files` (`integer`, `1..1000`, default `20`)
+     - `max_archived_bundles` (`integer`, `1..1000`, default `20`)
+     - `retention_max_age_days` (`integer`, `1..3650`, default `180`)
 
-6. **`worktree`** — Subtask filesystem isolation policy
+7. **`worker`** — Optional default implementation-capable worker command
+   - `worker_cmd` (`string[]`, optional, `minItems: 1`, default `[]`): Default argv command array for subtask implementation execution.
+
+8. **`worktree`** — Subtask filesystem isolation policy
    - `strategy` (`"sibling" | "nested" | "disabled"`, required):
      - `"sibling"`: `<repo_parent>/<repo_name>-<task_id>`
      - `"nested"`: `<repo_root>/<nested_dir>/<task_id>`
@@ -73,8 +88,11 @@ Every adopting repository MUST provide `ai/project/config.json` conforming to `s
    - `branch_prefix` (`string`, optional, default `"worktree"`): Branch namespace for worker commits.
    - `max_workers` (`integer`, optional, `1..32`, default `4`).
    - `cleanup_require_operator_auth` (`boolean`, optional, default `false`).
+   - `auto_cleanup_on_completion` (`boolean`, optional, default `true`): Whether normal orchestration automatically cleans up eligible terminal subtask worktrees.
+   - `retire_integrated_branches` (`boolean`, optional, default `true`): Whether integrated worker branches are safely retired via non-forced `git branch -d` after worktree removal and ancestry verification.
+   - `stale_terminal_worktree_ttl_hours` (`integer | null`, optional, `1..8760`, default `null`): Optional TTL in hours before clean terminal worktrees may be reclaimed (`null` disables age-based reclamation).
 
-7. **`validation_adapters`** — Optional toolchain & language plugins
+9. **`validation_adapters`** — Optional toolchain & language plugins
    - `static_mock_cleanup` (`{ enabled, file_extensions, test_path_patterns, setup_patterns, cleanup_patterns }`, optional): Opt-in check for static/global mock teardown in specified languages. Disabled unless explicitly enabled.
    - `compilation_error_detection` (`{ enabled, error_patterns }`, optional): Opt-in compiler/environment failure signature list rejecting invalid proof-of-failure traces.
    - `custom_validators` (`array`, optional): Project-defined validator commands (`{ id, enabled, description, command, timeout_seconds, fail_on_error }`).
