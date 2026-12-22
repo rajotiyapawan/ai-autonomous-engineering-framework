@@ -1,7 +1,7 @@
 # Copyright 2026 Pawan Kumar Rajotiya
 # SPDX-License-Identifier: Apache-2.0
 """
-Engineering Platform v2.1.0 — Centralized Subprocess Environment Sanitization & Governed Git Execution
+Engineering Platform v2.1.1 — Centralized Subprocess Environment Sanitization & Governed Git Execution
 
 Provides get_safe_subprocess_env(base_env=None), run_sanitized_subprocess_run(cmd, **kwargs),
 normalize_git_cmd(cmd), and run_governed_git_cmd(cmd, **kwargs) to ensure approval tokens/secrets
