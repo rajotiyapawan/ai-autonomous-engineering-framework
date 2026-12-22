@@ -2,7 +2,7 @@
 # Copyright 2026 Pawan Kumar Rajotiya
 # SPDX-License-Identifier: Apache-2.0
 """
-Engineering Platform v2.1.0 — Autonomous AI Artifact Lifecycle Manager
+Engineering Platform v2.1.1 — Autonomous AI Artifact Lifecycle Manager
 
 Provides scan, register, validate, promote, archive, cleanup, restore, and report commands for managing
 AI artifacts and branch workspaces across the repository lifecycle while enforcing mandatory
@@ -1586,7 +1586,7 @@ def cmd_report(args, repo_root):
     artifacts = scan_repository_artifacts(repo_root)
     errors, warnings = validate_artifacts(repo_root)
 
-    print("=== Engineering Platform v2.1.0 Artifact Lifecycle Report ===")
+    print("=== Engineering Platform v2.1.1 Artifact Lifecycle Report ===")
     print(f"Repository Root: {repo_root}")
     print(f"Total Discovered Artifacts: {len(artifacts)}")
     print(f"Validation Errors: {len(errors)}")

@@ -1,7 +1,7 @@
 # Copyright 2026 Pawan Kumar Rajotiya
 # SPDX-License-Identifier: Apache-2.0
 """
-Engineering Platform v2.1.0 — Unified Orchestrator Execution Bridge
+Engineering Platform v2.1.1 — Unified Orchestrator Execution Bridge
 
 Connects Plan Materializer, SubprocessWorkerExecutionAdapter,
 TaskScheduler DAG Engine, Trusted Approval Validator/Claim, Coordinator Integration,
