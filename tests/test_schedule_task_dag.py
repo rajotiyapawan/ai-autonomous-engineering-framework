@@ -105,6 +105,25 @@ def _make_event(event_seq, event_type, task_id, attempt_id=None, payload=None, p
     }
 
 
+def _seed_canonical_governance_files(repo_root):
+    root = Path(repo_root)
+    rel_paths = [
+        "AI_RULES.md",
+        "PLATFORM.md",
+        "ai/core/orchestrator.md",
+        "ai/core/context.md",
+        "ai/core/safety.md",
+        "ai/core/production-code.md",
+        "ai/core/definition-of-done.md",
+    ]
+    for rel in rel_paths:
+        target = root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if not target.exists():
+            target.write_text(f"# {target.name}\n", encoding="utf-8")
+    return rel_paths
+
+
 class TestAgentEnvironmentIsolation(unittest.TestCase):
 
     @unittest.mock.patch.dict(os.environ, {
@@ -475,14 +494,28 @@ class TestConsolidatedApprovalGateAndAuthenticity(unittest.TestCase):
 
     def test_3_explicit_user_approval_authorizes_exact_manifest(self):
         with tempfile.TemporaryDirectory() as tmpdir:
+            repo_root = Path(tmpdir)
+            (repo_root / "AI_RULES.md").write_text("# AI Rules\n", encoding="utf-8")
+            (repo_root / "PLATFORM.md").write_text("# Platform\n", encoding="utf-8")
+            core = repo_root / "ai" / "core"
+            core.mkdir(parents=True, exist_ok=True)
+            for name in ("orchestrator.md", "context.md", "safety.md", "production-code.md", "definition-of-done.md"):
+                (core / name).write_text(f"# {name}\n", encoding="utf-8")
             s = self._setup_subtask(tmpdir, "ST-01")
             self._create_signed_manifest(s, ["ST-01"])
 
             ok, msg = s.validate_task_authorization("ST-01")
-            self.assertTrue(ok)
+            self.assertTrue(ok, msg=msg)
 
     def test_4_changing_manifest_invalidates_approval(self):
         with tempfile.TemporaryDirectory() as tmpdir:
+            repo_root = Path(tmpdir)
+            (repo_root / "AI_RULES.md").write_text("# AI Rules\n", encoding="utf-8")
+            (repo_root / "PLATFORM.md").write_text("# Platform\n", encoding="utf-8")
+            core = repo_root / "ai" / "core"
+            core.mkdir(parents=True, exist_ok=True)
+            for name in ("orchestrator.md", "context.md", "safety.md", "production-code.md", "definition-of-done.md"):
+                (core / name).write_text(f"# {name}\n", encoding="utf-8")
             s = self._setup_subtask(tmpdir, "ST-01")
             self._create_signed_manifest(s, ["ST-01"])
 
@@ -641,6 +674,7 @@ class TestDispatchBoundAuthorization(unittest.TestCase):
 class TestBatchDispatchIdempotency(unittest.TestCase):
 
     def _setup_authorized_subtask(self, tmpdir, task_id="ST-01", user_secret=DEFAULT_TEST_SECRET):
+        _seed_canonical_governance_files(tmpdir)
         s = TaskScheduler(repo_root=tmpdir, branch_slug="test-branch")
         s._test_user_secret = user_secret
         s.subtasks_dir.mkdir(parents=True, exist_ok=True)
@@ -1623,13 +1657,23 @@ class TestMandatoryGovernanceContextContract(TestConsolidatedApprovalGateAndAuth
             (ai_dir / "safety.md").write_text("# Safety\n", encoding="utf-8")
             (ai_dir / "production-code.md").write_text("# Production\n", encoding="utf-8")
             (ai_dir / "definition-of-done.md").write_text("# DoD\n", encoding="utf-8")
+            (ai_dir / "orchestrator.md").write_text("# Orchestrator\n", encoding="utf-8")
+            (ai_dir / "context.md").write_text("# Context\n", encoding="utf-8")
 
             resolver = GovernanceContextResolver(repo_root)
-            context, err = resolver.resolve_governance_context()
+            context, err = resolver.resolve_governance_context(strict=True)
             self.assertIsNone(err)
             self.assertIsNotNone(context)
-            self.assertIn("sources", context)
-            self.assertTrue(len(context["sources"]) >= 5)
+            resolved_paths = {s["path"] for s in context["sources"]}
+            self.assertTrue({
+                "AI_RULES.md",
+                "PLATFORM.md",
+                "ai/core/orchestrator.md",
+                "ai/core/context.md",
+                "ai/core/safety.md",
+                "ai/core/production-code.md",
+                "ai/core/definition-of-done.md",
+            }.issubset(resolved_paths))
 
     def test_governance_context_resolver_fails_on_missing_source(self):
         from scripts.schedule_task_dag import GovernanceContextResolver
@@ -1640,6 +1684,108 @@ class TestMandatoryGovernanceContextContract(TestConsolidatedApprovalGateAndAuth
             self.assertIsNone(context)
             self.assertIsNotNone(err)
             self.assertIn("ERR_GOVERNANCE_SOURCE_MISSING", err)
+
+    def test_rc06_orchestrator_and_context_strict_integrity(self):
+        """Regression test (RC-06): orchestrator.md and context.md are hashed and fail closed when missing, modified, or unreadable."""
+        from scripts.schedule_task_dag import GovernanceContextResolver, TaskScheduler, sign_manifest_with_user_confirmation
+
+        def _seed_repo(root: Path, branch_slug: str = "feat-rc06"):
+            (root / "AI_RULES.md").write_text("# AI Rules\n", encoding="utf-8")
+            (root / "PLATFORM.md").write_text("# Platform\n", encoding="utf-8")
+            core = root / "ai" / "core"
+            core.mkdir(parents=True, exist_ok=True)
+            for name in ("safety.md", "production-code.md", "definition-of-done.md", "orchestrator.md", "context.md"):
+                (core / name).write_text(f"# {name} v1\n", encoding="utf-8")
+            work_dir = root / "ai" / "work" / branch_slug
+            work_dir.mkdir(parents=True, exist_ok=True)
+            (work_dir / "plan.md").write_text("# Plan\n\n## Goal\nRC-06\n", encoding="utf-8")
+            return work_dir
+
+        class _CtxInput:
+            def __init__(self, buf):
+                self.buf = buf
+            def readline(self):
+                marker = "Approval Context:"
+                ctx_hash = self.buf.getvalue().split(marker, 1)[1].strip().splitlines()[0].strip()
+                return f"APPROVE {ctx_hash[:8]}\n"
+
+        # 1. Missing orchestrator.md or context.md fails closed on signing
+        for missing_name in ("orchestrator.md", "context.md"):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                root = Path(tmpdir)
+                work_dir = _seed_repo(root)
+                (root / "ai" / "core" / missing_name).unlink()
+                out_buf = io.StringIO()
+                with self.assertRaises(ValueError) as ctx:
+                    sign_manifest_with_user_confirmation(
+                        work_dir=work_dir,
+                        user_secret="a" * 64,
+                        interactive=True,
+                        input_stream=_CtxInput(out_buf),
+                        output_stream=out_buf,
+                        repo_root=root,
+                        branch_slug="feat-rc06",
+                        max_workers=2,
+                        run_id="run_rc06_missing",
+                    )
+                self.assertIn("ERR_GOVERNANCE_SOURCE_MISSING", str(ctx.exception))
+                self.assertIn(missing_name, str(ctx.exception))
+
+        # 2. Modifying or deleting orchestrator.md or context.md post-signing invalidates validation
+        for target_name in ("orchestrator.md", "context.md"):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                root = Path(tmpdir)
+                subprocess.run(["git", "init", "-b", "feat-rc06"], cwd=root, check=True, capture_output=True)
+                subprocess.run(["git", "config", "user.email", "t@e.com"], cwd=root, check=True, capture_output=True)
+                subprocess.run(["git", "config", "user.name", "T"], cwd=root, check=True, capture_output=True)
+                work_dir = _seed_repo(root)
+                subprocess.run(["git", "add", "."], cwd=root, check=True, capture_output=True)
+                subprocess.run(["git", "commit", "-m", "init"], cwd=root, check=True, capture_output=True)
+
+                out_buf = io.StringIO()
+                sign_manifest_with_user_confirmation(
+                    work_dir=work_dir,
+                    user_secret="b" * 64,
+                    interactive=True,
+                    input_stream=_CtxInput(out_buf),
+                    output_stream=out_buf,
+                    repo_root=root,
+                    branch_slug="feat-rc06",
+                    max_workers=2,
+                    run_id=f"run_rc06_{target_name.replace('.', '_')}",
+                )
+                s = TaskScheduler(repo_root=root, branch_slug="feat-rc06", max_workers=2, run_id=f"run_rc06_{target_name.replace('.', '_')}")
+                s._verification_token = bytes.fromhex("b" * 64)
+                ok_data, ok_err = s.load_approval_manifest()
+                self.assertIsNotNone(ok_data, msg=ok_err)
+
+                # Modify -> invalidated
+                target = root / "ai" / "core" / target_name
+                target.write_text(f"# {target_name} TAMPERED\n", encoding="utf-8")
+                bad_data, bad_err = s.load_approval_manifest()
+                self.assertIsNone(bad_data)
+                self.assertIn("ERR_APPROVAL_MANIFEST_INVALIDATED", bad_err)
+
+                # Delete -> strict fail closed
+                target.unlink()
+                miss_data, miss_err = s.load_approval_manifest()
+                self.assertIsNone(miss_data)
+                self.assertIn("ERR_GOVERNANCE_SOURCE_MISSING", miss_err)
+
+        # 3. Unreadable canonical source fails closed
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _seed_repo(root)
+            resolver = GovernanceContextResolver(root)
+            orig_read_text = Path.read_text
+            def _deny_orchestrator(self_path, *args, **kwargs):
+                if self_path.name == "orchestrator.md":
+                    raise PermissionError("Permission denied")
+                return orig_read_text(self_path, *args, **kwargs)
+            with unittest.mock.patch.object(Path, "read_text", _deny_orchestrator):
+                ctx, err = resolver.resolve_governance_context(strict=True)
+            self.assertIsNone(ctx)
+            self.assertIn("ERR_GOVERNANCE_SOURCE_UNREADABLE", err)
 
     def test_dispatch_validation_fails_on_tampered_governance(self):
         from scripts.schedule_task_dag import TaskScheduler
@@ -1652,6 +1798,8 @@ class TestMandatoryGovernanceContextContract(TestConsolidatedApprovalGateAndAuth
             (ai_dir / "safety.md").write_text("# Safety v1\n", encoding="utf-8")
             (ai_dir / "production-code.md").write_text("# Production v1\n", encoding="utf-8")
             (ai_dir / "definition-of-done.md").write_text("# DoD v1\n", encoding="utf-8")
+            (ai_dir / "orchestrator.md").write_text("# Orchestrator v1\n", encoding="utf-8")
+            (ai_dir / "context.md").write_text("# Context v1\n", encoding="utf-8")
 
             s = TaskScheduler(repo_root=repo_root, branch_slug="test-branch")
             ok_init, _ = s.validate_dispatch_governance_context()
@@ -1693,6 +1841,8 @@ class TestMandatoryGovernanceContextContract(TestConsolidatedApprovalGateAndAuth
             (ai_dir / "safety.md").write_text("# Safety v1\n", encoding="utf-8")
             (ai_dir / "production-code.md").write_text("# Production v1\n", encoding="utf-8")
             (ai_dir / "definition-of-done.md").write_text("# DoD v1\n", encoding="utf-8")
+            (ai_dir / "orchestrator.md").write_text("# Orchestrator v1\n", encoding="utf-8")
+            (ai_dir / "context.md").write_text("# Context v1\n", encoding="utf-8")
 
             s = self._setup_subtask(tmpdir, "ST-01", scheduler=TaskScheduler(repo_root=repo_root, branch_slug="test-branch"))
             self._create_signed_manifest_with_governance(s, ["ST-01"])
@@ -2090,6 +2240,7 @@ class TestSubtaskSignatureHardening(unittest.TestCase):
         """Req: Substituting st-02's signature into st-01's manifest slot must be rejected fail-closed."""
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp_path = Path(tmpdir)
+            _seed_canonical_governance_files(tmp_path)
             branch_slug = "test-branch"
             work_dir = tmp_path / "ai" / "work" / branch_slug
             subtasks_dir = work_dir / "subtasks"
@@ -2428,7 +2579,8 @@ class TestSchedulerWorktreeGate(unittest.TestCase):
         run_governed_git_cmd(["git", "config", "user.name", "Test User"], cwd=repo_dir, check=True, capture_output=True)
         readme = Path(repo_dir) / "README.md"
         readme.write_text("# Test Repo\n", encoding="utf-8")
-        run_governed_git_cmd(["git", "add", "README.md"], cwd=repo_dir, check=True, capture_output=True)
+        gov_files = _seed_canonical_governance_files(repo_dir)
+        run_governed_git_cmd(["git", "add", "README.md", *gov_files], cwd=repo_dir, check=True, capture_output=True)
         run_governed_git_cmd(["git", "commit", "-m", "Initial commit"], cwd=repo_dir, check=True, capture_output=True)
         res = run_governed_git_cmd(["git", "rev-parse", "HEAD"], cwd=repo_dir, check=True, capture_output=True, text=True)
         return res.stdout.strip()
@@ -5642,7 +5794,8 @@ class TestDependencyIntegrationGate(unittest.TestCase):
         run_governed_git_cmd(["git", "config", "user.email", "test@example.com"], cwd=repo_dir, check=True, capture_output=True)
         readme = Path(repo_dir) / "README.md"
         readme.write_text("# Test Repo\n", encoding="utf-8")
-        run_governed_git_cmd(["git", "add", "README.md"], cwd=repo_dir, check=True, capture_output=True)
+        gov_files = _seed_canonical_governance_files(repo_dir)
+        run_governed_git_cmd(["git", "add", "README.md", *gov_files], cwd=repo_dir, check=True, capture_output=True)
         run_governed_git_cmd(["git", "commit", "-m", "Initial commit"], cwd=repo_dir, check=True, capture_output=True)
         res = run_governed_git_cmd(["git", "rev-parse", "HEAD"], cwd=repo_dir, check=True, capture_output=True, text=True)
         return res.stdout.strip()
@@ -6007,7 +6160,8 @@ class TestEventDrivenOrchestratorReplenishment(unittest.TestCase):
         run_governed_git_cmd(["git", "config", "user.email", "test@example.com"], cwd=repo_dir, check=True, capture_output=True)
         readme = Path(repo_dir) / "README.md"
         readme.write_text("# Test Repo\n", encoding="utf-8")
-        run_governed_git_cmd(["git", "add", "README.md"], cwd=repo_dir, check=True, capture_output=True)
+        gov_files = _seed_canonical_governance_files(repo_dir)
+        run_governed_git_cmd(["git", "add", "README.md", *gov_files], cwd=repo_dir, check=True, capture_output=True)
         run_governed_git_cmd(["git", "commit", "-m", "Initial commit"], cwd=repo_dir, check=True, capture_output=True)
         res = run_governed_git_cmd(["git", "rev-parse", "HEAD"], cwd=repo_dir, check=True, capture_output=True, text=True)
         return res.stdout.strip()
@@ -7312,6 +7466,30 @@ class TestWindowsAtomicStateSnapshotRetry(unittest.TestCase):
                     sched.release_lock()
 
             self.assertEqual(replace_calls, 1)
+
+
+class TestSchedulerCliArgs(unittest.TestCase):
+    def test_cli_without_schedule_flag_does_not_reference_removed_approve_arg(self):
+        """Regression test (RC-01): CLI invocations with args.schedule=False must not raise AttributeError for args.approve."""
+        script_path = Path(__file__).resolve().parent.parent / "scripts" / "schedule_task_dag.py"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            help_proc = subprocess.run(
+                [sys.executable, "-B", str(script_path), "--repo-root", tmpdir],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(help_proc.returncode, 0, msg=help_proc.stderr)
+            self.assertNotIn("AttributeError", help_proc.stderr)
+            self.assertIn("--schedule", help_proc.stdout)
+
+            serial_proc = subprocess.run(
+                [sys.executable, "-B", str(script_path), "--repo-root", tmpdir, "--run-serialized-task", "echo ok"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(serial_proc.returncode, 1, msg=serial_proc.stderr)
+            self.assertNotIn("AttributeError", serial_proc.stderr)
+            self.assertIn("Project Contract Error", serial_proc.stderr)
 
 
 if __name__ == "__main__":

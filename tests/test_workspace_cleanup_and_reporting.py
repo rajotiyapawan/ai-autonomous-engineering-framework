@@ -113,7 +113,21 @@ class TestPhase4WorkspaceCleanupAndReporting(unittest.TestCase):
         # Initial commit on main branch
         readme = self.repo_root / "README.md"
         readme.write_text("# Test Repo\n", encoding="utf-8")
-        subprocess.run(["git", "add", "README.md", "ai/project/config.json"], cwd=self.repo_root, capture_output=True, check=True)
+        gov_files = [
+            "AI_RULES.md",
+            "PLATFORM.md",
+            "ai/core/orchestrator.md",
+            "ai/core/context.md",
+            "ai/core/safety.md",
+            "ai/core/production-code.md",
+            "ai/core/definition-of-done.md",
+        ]
+        for rel in gov_files:
+            target = self.repo_root / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if not target.exists():
+                target.write_text(f"# {target.name}\n", encoding="utf-8")
+        subprocess.run(["git", "add", "README.md", "ai/project/config.json", *gov_files], cwd=self.repo_root, capture_output=True, check=True)
         subprocess.run(["git", "commit", "-m", "Initial commit"], cwd=self.repo_root, capture_output=True, check=True)
 
         self.plan_path = self.work_dir / "plan.md"

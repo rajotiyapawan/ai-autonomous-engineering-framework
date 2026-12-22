@@ -2,7 +2,7 @@
 # Copyright 2026 Pawan Kumar Rajotiya
 # SPDX-License-Identifier: Apache-2.0
 """
-Automatic DAG-Based Task Scheduler Engine (Engineering Platform v2.0)
+Automatic DAG-Based Task Scheduler Engine (Engineering Platform v2.1.0)
 
 Pure Python scheduler engine, state machine, queue generator, cross-process lock manager,
 event ingestion protocol, and telemetry recorder driven by the Project Integration Contract.
@@ -2601,17 +2601,16 @@ def sign_manifest_with_user_confirmation(
                         "forbidden_files": meta.get("forbidden_files", [])
                     })
 
-    # Resolve Governance Context
-    gov_sources_hash = ""
-    try:
-        resolver = GovernanceContextResolver(repo_root)
-        gov_ctx, _ = resolver.resolve_governance_context()
-        if gov_ctx:
-            gov_sources_hash = hashlib.sha256(
-                json.dumps(gov_ctx.get("sources", []), sort_keys=True).encode("utf-8")
-            ).hexdigest()
-    except Exception:
-        pass
+    # Resolve Governance Context strictly (fail closed on missing/unreadable canonical sources)
+    resolver = GovernanceContextResolver(repo_root)
+    gov_ctx, gov_err = resolver.resolve_governance_context(strict=True)
+    if gov_err or not gov_ctx:
+        raise ValueError(
+            gov_err or "ERR_GOVERNANCE_SOURCE_MISSING: Failed to resolve canonical governance sources"
+        )
+    gov_sources_hash = hashlib.sha256(
+        json.dumps(gov_ctx.get("sources", []), sort_keys=True).encode("utf-8")
+    ).hexdigest()
 
     repo_head, _ = _get_repo_head(repo_root)
     run_id_val = run_id
@@ -2689,7 +2688,7 @@ def sign_manifest_with_user_confirmation(
     # Format Human Review Summary
     review_lines = [
         "=" * 78,
-        "TASK-PLAN HUMAN APPROVAL REVIEW (Engineering Platform v2.0 - Schema v2.1.0)",
+        "TASK-PLAN HUMAN APPROVAL REVIEW (Engineering Platform v2.1.0 - Schema v2.1.0)",
         "=" * 78,
         f"Work Directory:     {work_dir}",
         f"Parent Plan Hash:   {parent_plan_hash}",
@@ -3675,6 +3674,8 @@ class GovernanceContextResolver:
     CANONICAL_SOURCES = [
         {"path": "AI_RULES.md", "mandatory": True, "role": "Global"},
         {"path": "PLATFORM.md", "mandatory": True, "role": "Platform"},
+        {"path": "ai/core/orchestrator.md", "mandatory": True, "role": "Orchestrator"},
+        {"path": "ai/core/context.md", "mandatory": True, "role": "Context"},
         {"path": "ai/core/safety.md", "mandatory": True, "role": "Safety"},
         {"path": "ai/core/production-code.md", "mandatory": True, "role": "Production"},
         {"path": "ai/core/definition-of-done.md", "mandatory": True, "role": "DoD"}
@@ -4058,7 +4059,7 @@ class TaskScheduler:
 
     def load_approval_manifest(self):
         """
-        Loads and validates .approval_manifest.json (Schema v2.0.0).
+        Loads and validates .approval_manifest.json (Schema v2.1.0).
         Fails closed on missing manifests, unapproved status, unsupported schema version,
         missing or invalid user credentials, malformed/expired/future/inverted timestamps,
         invalid HMAC signatures, tampered governance sources, or modified parent/subtask plans.
@@ -4269,10 +4270,12 @@ class TaskScheduler:
             return None, f"ERR_APPROVAL_MANIFEST_EXPIRED: Plan approval expired at {exp_str} (current UTC: {now_utc.isoformat()})"
 
         resolver = GovernanceContextResolver(self.repo_root)
-        gov_ctx, _ = resolver.resolve_governance_context()
-        gov_sources_hash = hashlib.sha256(json.dumps(gov_ctx.get("sources", []), sort_keys=True).encode("utf-8")).hexdigest() if gov_ctx else ""
+        gov_ctx, gov_err = resolver.resolve_governance_context(strict=True)
+        if gov_err or not gov_ctx:
+            return None, gov_err or "ERR_GOVERNANCE_SOURCE_MISSING: Failed to resolve canonical governance sources"
+        gov_sources_hash = hashlib.sha256(json.dumps(gov_ctx.get("sources", []), sort_keys=True).encode("utf-8")).hexdigest()
 
-        if manifest_gov_hash and gov_sources_hash and manifest_gov_hash != gov_sources_hash:
+        if manifest_gov_hash and manifest_gov_hash != gov_sources_hash:
             return None, "ERR_APPROVAL_MANIFEST_INVALIDATED: Canonical governance sources modified after approval"
 
         # Revalidate parent plan hash
@@ -8247,7 +8250,7 @@ class TaskScheduler:
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Automatic DAG Task Scheduler Engine v2.0")
+    parser = argparse.ArgumentParser(description="Automatic DAG Task Scheduler Engine v2.1.0")
     parser.add_argument("--repo-root", type=str, help="Repository root path")
     parser.add_argument("--branch-slug", type=str, default=None, help="Branch slug for work directory")
     parser.add_argument("--max-workers", type=int, default=None, help="Max worker slots capacity")
@@ -8265,7 +8268,7 @@ if __name__ == "__main__":
             branch_slug=args.branch_slug,
             max_workers=args.max_workers,
             run_id=args.run_id,
-            require_project_config=bool(args.schedule or args.approve or args.run_serialized_task),
+            require_project_config=bool(args.schedule or args.run_serialized_task),
         )
     except ProjectContractError as err:
         print(f"❌ Project Contract Error: {err}", file=sys.stderr)

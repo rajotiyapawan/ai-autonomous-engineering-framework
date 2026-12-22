@@ -109,5 +109,5 @@
 - **Approval**: [Approved by who, when]
 
 ## Approval Log
-*(Single-Approval Product Lifecycle: User reviews and approves this plan EXACTLY ONCE in IDE chat. Framework executes approved strategy autonomously under Model B trust governance).*
+*(Human authorization requires interactive TTY approval via `scripts/approve_plan.py` using `APPROVE {approval_context_hash[:8]}` to create and sign `.approval_manifest.json`; `scripts/run_orchestrated_plan.py` validates and atomically claims that manifest using `--run-id`. Chat text or agent-provided input does not authorize manifest signing.)*
 - [Date/Time] - Plan presented to [User]. Status: Pending Approval.
