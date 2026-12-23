@@ -37,6 +37,7 @@ from scripts.review_plan import (
     _safe_read_utf8,
     _target_exists_in_plan,
     diff_plan_snapshot,
+    parse_plan_review,
     update_review_decision,
     upsert_comment,
     validate_plan_review,
@@ -56,43 +57,115 @@ _INDEX_HTML = """<!DOCTYPE html>
 <meta charset="utf-8">
 <title>Interactive Plan Review</title>
 <style>
-  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; margin: 0; background: #0f172a; color: #e2e8f0; }
-  header { background: #1e293b; padding: 12px 20px; border-bottom: 1px solid #334155; display: flex; justify-content: space-between; align-items: center; }
-  .banner { background: #1e3a8a; color: #dbeafe; padding: 8px 20px; font-size: 13px; border-bottom: 1px solid #3b82f6; }
-  .stale-banner { background: #7f1d1d; color: #fecaca; padding: 8px 20px; font-size: 13px; display: none; }
-  .auth-panel { max-width: 460px; margin: 48px auto; background: #1e293b; border: 1px solid #334155; border-radius: 8px; padding: 20px; display: none; }
-  .auth-error { color: #fca5a5; font-size: 13px; margin-bottom: 10px; }
+  :root {
+    --bg-page: #0f172a;
+    --bg-surface: #1e293b;
+    --bg-code: #020617;
+    --text-main: #f8fafc;
+    --text-muted: #cbd5e1;
+    --border: #334155;
+    --primary: #2563eb;
+    --on-primary: #ffffff;
+    --primary-hover: #1d4ed8;
+    --secondary: #334155;
+    --on-secondary: #f8fafc;
+    --secondary-hover: #475569;
+    --info-bg: #1e3a8a;
+    --info-fg: #dbeafe;
+    --warning-bg: #78350f;
+    --warning-fg: #fef3c7;
+    --error-bg: #7f1d1d;
+    --error-fg: #fecaca;
+    --success-bg: #064e3b;
+    --success-fg: #d1fae5;
+    --focus-ring: #93c5fd;
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      --bg-page: #f8fafc;
+      --bg-surface: #ffffff;
+      --bg-code: #f1f5f9;
+      --text-main: #0f172a;
+      --text-muted: #334155;
+      --border: #cbd5e1;
+      --primary: #1d4ed8;
+      --on-primary: #ffffff;
+      --primary-hover: #1e40af;
+      --secondary: #e2e8f0;
+      --on-secondary: #0f172a;
+      --secondary-hover: #cbd5e1;
+      --info-bg: #eff6ff;
+      --info-fg: #1e3a8a;
+      --warning-bg: #fef3c7;
+      --warning-fg: #78350f;
+      --error-bg: #fee2e2;
+      --error-fg: #7f1d1d;
+      --success-bg: #d1fae5;
+      --success-fg: #064e3b;
+      --focus-ring: #1d4ed8;
+    }
+  }
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; margin: 0; background: var(--bg-page); color: var(--text-main); }
+  header { background: var(--bg-surface); padding: 12px 20px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .banner { background: var(--info-bg); color: var(--info-fg); padding: 8px 20px; font-size: 13px; border-bottom: 1px solid var(--border); }
+  .stale-banner { background: var(--error-bg); color: var(--error-fg); padding: 8px 20px; font-size: 13px; display: none; }
+  .auth-panel { max-width: 460px; margin: 48px auto; background: var(--bg-surface); border: 1px solid var(--border); border-radius: 8px; padding: 20px; display: none; }
+  .auth-error { color: var(--error-fg); font-size: 13px; margin-bottom: 10px; }
   .layout { display: grid; grid-template-columns: 1.3fr 1fr; height: calc(100vh - 95px); }
-  .pane { overflow-y: auto; padding: 16px; border-right: 1px solid #334155; }
-  .line { display: flex; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; line-height: 1.5; cursor: pointer; padding: 1px 6px; border-radius: 3px; }
-  .line:hover { background: #1e293b; }
-  .line.selected { background: #1d4ed8; color: #fff; }
-  .lno { width: 42px; color: #64748b; user-select: none; flex-shrink: 0; }
-  .card { background: #1e293b; border: 1px solid #334155; border-radius: 6px; padding: 12px; margin-bottom: 12px; }
+  @media (max-width: 900px) { .layout { grid-template-columns: 1fr; height: auto; } .pane { border-right: none; border-bottom: 1px solid var(--border); } }
+  .pane { overflow-y: auto; padding: 16px 20px; border-right: 1px solid var(--border); min-width: 0; }
+  .md-doc { font-size: 14px; line-height: 1.65; color: var(--text-main); }
+  .md-block { position: relative; border-radius: 4px; padding: 2px 6px; margin-bottom: 4px; cursor: pointer; }
+  .md-block:hover { background: rgba(148, 163, 184, 0.15); }
+  .md-doc h1, .md-doc h2, .md-doc h3, .md-doc h4, .md-doc h5, .md-doc h6 { margin: 16px 0 8px; font-weight: 600; line-height: 1.3; color: var(--text-main); }
+  .md-doc h1 { font-size: 1.5em; border-bottom: 1px solid var(--border); padding-bottom: 6px; }
+  .md-doc h2 { font-size: 1.25em; border-bottom: 1px solid var(--border); padding-bottom: 4px; }
+  .md-doc h3 { font-size: 1.1em; }
+  .md-doc p { margin: 6px 0; }
+  .md-doc ul, .md-doc ol { margin: 6px 0; padding-left: 22px; }
+  .md-doc li { margin: 3px 0; }
+  .md-doc blockquote { margin: 8px 0; padding: 6px 12px; border-left: 4px solid var(--primary); background: var(--info-bg); color: var(--info-fg); border-radius: 0 4px 4px 0; }
+  .md-doc hr.md-hr { border: none; border-top: 1px solid var(--border); margin: 14px 0; }
+  .md-doc code.md-inline-code { background: var(--bg-code); color: var(--text-main); padding: 2px 5px; border-radius: 4px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.9em; border: 1px solid var(--border); }
+  .md-doc pre.md-code-block { background: var(--bg-code); color: var(--text-main); padding: 12px; border-radius: 6px; overflow-x: auto; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; line-height: 1.5; border: 1px solid var(--border); margin: 8px 0; }
+  .md-table-wrap { overflow-x: auto; margin: 10px 0; border: 1px solid var(--border); border-radius: 6px; }
+  table.md-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  table.md-table th, table.md-table td { padding: 8px 12px; border-bottom: 1px solid var(--border); border-right: 1px solid var(--border); }
+  table.md-table th:last-child, table.md-table td:last-child { border-right: none; }
+  table.md-table thead th { background: var(--bg-code); color: var(--text-main); font-weight: 600; text-align: left; }
+  table.md-table tbody tr:nth-child(even) { background: rgba(148, 163, 184, 0.08); }
+  table.md-table a, .md-doc a { color: var(--primary); text-decoration: underline; }
+  .card { background: var(--bg-surface); border: 1px solid var(--border); border-radius: 6px; padding: 12px; margin-bottom: 12px; }
   .badge { display: inline-block; padding: 2px 6px; border-radius: 4px; font-size: 11px; font-weight: 600; margin-right: 4px; }
-  .badge-open { background: #991b1b; color: #fecaca; }
-  .badge-addressed { background: #92400e; color: #fde68a; }
-  .badge-closed { background: #065f46; color: #a7f3d0; }
-  .badge-stale { background: #7c2d12; color: #fed7aa; }
-  input, select, textarea, button { background: #0f172a; color: #e2e8f0; border: 1px solid #475569; border-radius: 4px; padding: 6px 8px; font-size: 13px; }
-  button { background: #2563eb; border-color: #2563eb; cursor: pointer; font-weight: 600; }
-  button.secondary { background: #334155; border-color: #475569; }
-  button.danger { background: #dc2626; border-color: #dc2626; }
-  pre { background: #020617; padding: 10px; border-radius: 4px; overflow-x: auto; font-size: 12px; }
+  .badge-open { background: var(--error-bg); color: var(--error-fg); }
+  .badge-addressed { background: var(--warning-bg); color: var(--warning-fg); }
+  .badge-closed { background: var(--success-bg); color: var(--success-fg); }
+  .badge-stale { background: var(--warning-bg); color: var(--warning-fg); }
+  input, select, textarea, button { background: var(--bg-page); color: var(--text-main); border: 1px solid var(--border); border-radius: 4px; padding: 6px 10px; font-size: 13px; }
+  button { background: var(--primary); color: var(--on-primary); border-color: var(--primary); cursor: pointer; font-weight: 600; }
+  button:hover { background: var(--primary-hover); }
+  button:disabled { opacity: 0.55; cursor: not-allowed; }
+  button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+  button.secondary { background: var(--secondary); color: var(--on-secondary); border-color: var(--border); }
+  button.secondary:hover { background: var(--secondary-hover); }
+  .cta-help { font-size: 12px; color: var(--text-muted); margin: 4px 0 0; line-height: 1.4; }
+  pre { background: var(--bg-code); color: var(--text-main); padding: 10px; border-radius: 4px; overflow-x: auto; font-size: 12px; border: 1px solid var(--border); }
 </style>
 </head>
 <body>
 <header>
   <div><strong>Interactive Plan Review</strong> <span id="rev-info"></span></div>
   <div>
-    <select id="decision-select">
+    <label for="decision-select" style="font-size:12px;opacity:0.85;margin-right:4px">Decision:</label>
+    <select id="decision-select" title="Overall review readiness (never authorizes execution)">
       <option value="PENDING">PENDING</option>
       <option value="CHANGES_REQUESTED">CHANGES_REQUESTED</option>
       <option value="READY_FOR_APPROVAL">READY_FOR_APPROVAL</option>
     </select>
-    <button onclick="saveDecision()">Update Decision</button>
-    <button class="secondary" onclick="loadDiff()">Diff</button>
-    <button class="danger" onclick="shutdownServer()">Shutdown</button>
+    <button onclick="saveDecision()" title="Saves the selected Review Decision to plan_review.md (never authorizes execution)">Save Review Decision</button>
+    <button onclick="submitFeedback()" title="Packages comments into a prompt, copies to clipboard, and invalidates this session">Submit Feedback &amp; Copy to Agent</button>
+    <button class="secondary" onclick="loadDiff()" title="Shows unified diff between the archived snapshot and current plan.md">View Plan Diff</button>
+    <button class="secondary" onclick="shutdownServer()" title="Invalidates this review session and stops the local server">Close Review Session</button>
   </div>
 </header>
 <div class="banner">
@@ -115,13 +188,27 @@ _INDEX_HTML = """<!DOCTYPE html>
   <div class="pane">
     <div class="card">
       <h4 style="margin-top:0">New Comment</h4>
-      <div style="display:flex;gap:6px;margin-bottom:6px">
-        <input id="c-target" placeholder="Target (e.g. L12 or ## Goal)" style="flex:1">
-        <select id="c-type"><option>CHANGE_REQUEST</option><option>QUESTION</option><option>RISK</option><option>NOTE</option></select>
-        <select id="c-sev"><option>BLOCKING</option><option>ADVISORY</option></select>
+      <div style="display:flex;gap:6px;margin-bottom:6px;align-items:center;flex-wrap:wrap">
+        <input id="c-target" placeholder="Target (e.g. L12, # Title, or ## Goal)" style="flex:1;min-width:140px">
+        <label for="c-type" style="font-size:12px;opacity:0.85">Type:</label>
+        <select id="c-type" title="Kind of feedback"><option value="CHANGE_REQUEST">Change Request</option><option value="QUESTION">Question</option><option value="RISK">Concern</option><option value="NOTE">General Comment</option></select>
+        <label for="c-sev" style="font-size:12px;opacity:0.85">Severity:</label>
+        <select id="c-sev" title="Whether this comment blocks approval"><option>BLOCKING</option><option>ADVISORY</option></select>
       </div>
       <textarea id="c-text" rows="3" style="width:100%;box-sizing:border-box;margin-bottom:6px" placeholder="Comment..."></textarea>
-      <button onclick="addComment()">Add Comment</button>
+      <button onclick="addComment()" aria-describedby="comment-help" title="Saves your feedback against the selected plan section. Does not modify plan.md.">Save Comment to Review</button>
+      <p id="comment-help" class="cta-help">Saves your feedback against the selected plan section or line. It does not modify the implementation plan.</p>
+    </div>
+    <div class="card">
+      <h4 style="margin-top:0;margin-bottom:6px">Review Decision &amp; Agent Handoff</h4>
+      <p class="cta-help" style="margin-bottom:8px"><strong>Pending:</strong> Review in progress. <strong>Changes Requested:</strong> Agent must revise. <strong>Ready for Approval:</strong> Review complete; Model B TTY approval is still required (none of these authorizes implementation).</p>
+      <button onclick="submitFeedback()" aria-describedby="submit-help" title="Packages comments into a prompt, copies to clipboard, and invalidates this session">Submit Feedback &amp; Copy to Agent</button>
+      <p id="submit-help" class="cta-help">Packages your comments into a prompt, copies it to your clipboard for pasting into Antigravity chat, and closes &amp; invalidates this review session.</p>
+    </div>
+    <div id="handoff-box" class="card" style="display:none;border-color:#3b82f6;background:#0f172a;color:#f8fafc">
+      <h4 id="handoff-title" style="margin-top:0;color:#93c5fd">Feedback Submitted</h4>
+      <p id="handoff-msg" style="font-size:13px;color:#e2e8f0"></p>
+      <textarea id="handoff-prompt" rows="8" readonly style="width:100%;box-sizing:border-box;display:none;background:#020617;color:#f8fafc;border-color:#475569"></textarea>
     </div>
     <div id="diff-box" class="card" style="display:none"><h4>Plan Diff</h4><pre id="diff-pre"></pre></div>
     <div id="comments-pane"></div>
@@ -246,27 +333,204 @@ async function loadState() {
   renderComments(STATE.comments || []);
 }
 
+function escapeHtml(str) {
+  return String(str)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function sanitizeUrl(url) {
+  const trimmed = String(url || "").trim();
+  if (!trimmed) return "";
+  if (trimmed.startsWith("#") || trimmed.startsWith("/") || trimmed.startsWith("./") || trimmed.startsWith("../")) {
+    return trimmed;
+  }
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith("https://") || lower.startsWith("http://") || lower.startsWith("mailto:")) {
+    return trimmed;
+  }
+  return "";
+}
+
+function renderInlineMarkdown(text) {
+  const codeTokens = [];
+  let s = String(text).replace(/`([^`]+)`/g, (_, code) => {
+    const idx = codeTokens.length;
+    codeTokens.push(`<code class="md-inline-code">${escapeHtml(code)}</code>`);
+    return `@@CODE${idx}@@`;
+  });
+  s = escapeHtml(s);
+  s = s.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_, label, url) => {
+    const safe = sanitizeUrl(url);
+    if (!safe) return label;
+    return `<a href="${escapeHtml(safe)}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+  });
+  s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  s = s.replace(/__([^_]+)__/g, "<strong>$1</strong>");
+  s = s.replace(/\*([^*]+)\*/g, "<em>$1</em>");
+  s = s.replace(/(^|\W)_([^_]+)_(?=\W|$)/g, "$1<em>$2</em>");
+  s = s.replace(/@@CODE(\d+)@@/g, (_, idx) => codeTokens[Number(idx)] || "");
+  return s;
+}
+
+function isTableSeparator(line) {
+  const t = line.trim();
+  if (!t.includes("-")) return false;
+  const cells = t.replace(/^\|/, "").replace(/\|$/, "").split("|");
+  return cells.length > 0 && cells.every(c => /^:?-{3,}:?$/.test(c.trim()));
+}
+
+function parseTableRow(line) {
+  return line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map(c => c.trim());
+}
+
+function bindBlockClick(el, startLno, endLno, targetText) {
+  el.className = "md-block";
+  el.onclick = (e) => {
+    if (e.target && e.target.tagName === "A") return;
+    if (e.shiftKey && selStart !== null) {
+      const a = Math.min(selStart, startLno), b = Math.max(selStart, endLno);
+      document.getElementById("c-target").value = a === b ? `L${a}` : `L${a}-L${b}`;
+    } else {
+      selStart = startLno;
+      document.getElementById("c-target").value = targetText || (startLno === endLno ? `L${startLno}` : `L${startLno}-L${endLno}`);
+    }
+  };
+}
+
 function renderPlan(lines) {
   const pane = document.getElementById("plan-pane");
   pane.innerHTML = "";
-  lines.forEach((txt, idx) => {
-    const lno = idx + 1;
-    const div = document.createElement("div");
-    div.className = "line";
-    div.innerHTML = `<span class="lno">${lno}</span><span></span>`;
-    div.children[1].textContent = txt;
-    div.onclick = (e) => {
-      if (e.shiftKey && selStart !== null) {
-        const a = Math.min(selStart, lno), b = Math.max(selStart, lno);
-        document.getElementById("c-target").value = a === b ? `L${a}` : `L${a}-L${b}`;
-      } else {
-        selStart = lno;
-        const m = txt.match(/^#{1,6}\\s+(.+)$/);
-        document.getElementById("c-target").value = m ? txt.trim() : `L${lno}`;
+  const doc = document.createElement("div");
+  doc.className = "md-doc";
+  let currentHeading = "general";
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    const trimmed = line.trim();
+    if (!trimmed) { i++; continue; }
+
+    // Fenced code block
+    if (/^```/.test(trimmed)) {
+      const start = i + 1;
+      i++;
+      const codeLines = [];
+      while (i < lines.length && !/^```/.test(lines[i].trim())) {
+        codeLines.push(lines[i]);
+        i++;
       }
-    };
-    pane.appendChild(div);
-  });
+      if (i < lines.length) i++;
+      const wrap = document.createElement("div");
+      wrap.innerHTML = `<pre class="md-code-block"><code>${escapeHtml(codeLines.join("\\n"))}</code></pre>`;
+      bindBlockClick(wrap, start, i, currentHeading);
+      doc.appendChild(wrap);
+      continue;
+    }
+
+    // Horizontal rule (not commentable)
+    if (/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
+      const wrap = document.createElement("div");
+      wrap.innerHTML = `<hr class="md-hr">`;
+      doc.appendChild(wrap);
+      i++;
+      continue;
+    }
+
+    // Heading
+    const hm = line.match(/^(#{1,6})\s+(.+)$/);
+    if (hm) {
+      const level = hm[1].length;
+      currentHeading = trimmed;
+      const wrap = document.createElement("div");
+      wrap.innerHTML = `<h${level}>${renderInlineMarkdown(hm[2])}</h${level}>`;
+      bindBlockClick(wrap, i + 1, i + 1, currentHeading);
+      doc.appendChild(wrap);
+      i++;
+      continue;
+    }
+
+    // Table
+    if (line.includes("|") && i + 1 < lines.length && isTableSeparator(lines[i + 1])) {
+      const start = i + 1;
+      const headers = parseTableRow(line);
+      const aligns = parseTableRow(lines[i + 1]).map(c => {
+        if (c.startsWith(":") && c.endsWith(":")) return "center";
+        if (c.endsWith(":")) return "right";
+        return "left";
+      });
+      i += 2;
+      const rows = [];
+      while (i < lines.length && lines[i].includes("|") && lines[i].trim() !== "") {
+        rows.push(parseTableRow(lines[i]));
+        i++;
+      }
+      const thead = `<thead><tr>${headers.map((h, idx) => `<th style="text-align:${aligns[idx] || "left"}">${renderInlineMarkdown(h)}</th>`).join("")}</tr></thead>`;
+      const tbody = `<tbody>${rows.map(r => `<tr>${headers.map((_, idx) => `<td style="text-align:${aligns[idx] || "left"}">${renderInlineMarkdown(r[idx] || "")}</td>`).join("")}</tr>`).join("")}</tbody>`;
+      const wrap = document.createElement("div");
+      wrap.innerHTML = `<div class="md-table-wrap"><table class="md-table">${thead}${tbody}</table></div>`;
+      bindBlockClick(wrap, start, i, null);
+      doc.appendChild(wrap);
+      continue;
+    }
+
+    // Blockquote
+    if (/^>\s?/.test(trimmed)) {
+      const start = i + 1;
+      const qLines = [];
+      while (i < lines.length && /^>\s?/.test(lines[i].trim())) {
+        qLines.push(lines[i].trim().replace(/^>\s?/, ""));
+        i++;
+      }
+      const wrap = document.createElement("div");
+      wrap.innerHTML = `<blockquote>${qLines.map(renderInlineMarkdown).join("<br>")}</blockquote>`;
+      bindBlockClick(wrap, start, i, null);
+      doc.appendChild(wrap);
+      continue;
+    }
+
+    // Lists (ordered & unordered, including nested)
+    if (/^(\s*)([-*+]|\d+\.)\s+/.test(line)) {
+      const start = i + 1;
+      const listItems = [];
+      while (i < lines.length && /^(\s*)([-*+]|\d+\.)\s+/.test(lines[i])) {
+        const m = lines[i].match(/^(\s*)([-*+]|\d+\.)\s+(.*)$/);
+        listItems.push({ indent: m[1].length, ordered: /\d+\./.test(m[2]), text: m[3] });
+        i++;
+      }
+      const tag = listItems[0].ordered ? "ol" : "ul";
+      const html = listItems.map(it => `<li style="margin-left:${Math.min(it.indent * 8, 48)}px">${renderInlineMarkdown(it.text)}</li>`).join("");
+      const wrap = document.createElement("div");
+      wrap.innerHTML = `<${tag}>${html}</${tag}>`;
+      bindBlockClick(wrap, start, i, null);
+      doc.appendChild(wrap);
+      continue;
+    }
+
+    // Paragraph
+    const start = i + 1;
+    const pLines = [];
+    while (
+      i < lines.length &&
+      lines[i].trim() !== "" &&
+      !/^```/.test(lines[i].trim()) &&
+      !/^(#{1,6})\s+/.test(lines[i]) &&
+      !/^>\s?/.test(lines[i].trim()) &&
+      !/^(\s*)([-*+]|\d+\.)\s+/.test(lines[i]) &&
+      !/^(-{3,}|\*{3,}|_{3,})$/.test(lines[i].trim()) &&
+      !(lines[i].includes("|") && i + 1 < lines.length && isTableSeparator(lines[i + 1]))
+    ) {
+      pLines.push(lines[i].trim());
+      i++;
+    }
+    const wrap = document.createElement("div");
+    wrap.innerHTML = `<p>${pLines.map(renderInlineMarkdown).join(" ")}</p>`;
+    bindBlockClick(wrap, start, i, null);
+    doc.appendChild(wrap);
+  }
+  pane.appendChild(doc);
 }
 
 function renderComments(comments) {
@@ -323,7 +587,39 @@ async function loadDiff() {
 
 async function shutdownServer() {
   await api("/api/shutdown", "POST", {});
-  document.body.innerHTML = "<h3 style='padding:20px'>Review server shut down cleanly.</h3>";
+  document.body.innerHTML = `
+    <div style="max-width:520px;margin:64px auto;padding:24px;border-radius:8px;border:1px solid #334155;background:#1e293b;color:#f8fafc;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif">
+      <h2 style="margin-top:0;color:#93c5fd">Review session closed successfully.</h2>
+      <p style="line-height:1.5;color:#cbd5e1">The local review server is no longer accepting requests. You can safely close this browser tab.</p>
+    </div>
+  `;
+}
+
+async function submitFeedback() {
+  const res = await api("/api/submit", "POST", {});
+  const box = document.getElementById("handoff-box");
+  const msg = document.getElementById("handoff-msg");
+  const ta = document.getElementById("handoff-prompt");
+  box.style.display = "block";
+  let copied = false;
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(res.prompt);
+      copied = true;
+    }
+  } catch (e) {
+    copied = false;
+  }
+  if (copied) {
+    msg.textContent = "Feedback prompt copied to clipboard. Paste it into Antigravity chat. Review session closed and invalidated — you can safely close this browser tab.";
+    ta.style.display = "none";
+  } else {
+    msg.textContent = "Clipboard copy unavailable. Copy the structured prompt below manually and paste it into Antigravity chat (review session closed — you can safely close this tab after copying):";
+    ta.value = res.prompt;
+    ta.style.display = "block";
+  }
+  document.getElementById("decision-select").disabled = true;
+  document.getElementById("c-text").disabled = true;
 }
 
 initAuth();
@@ -594,7 +890,13 @@ class ReviewRequestHandler(BaseHTTPRequestHandler):
             sid = self._get_session_cookie()
             csrf = self.server.get_session_csrf(sid)
             if csrf is None:
-                self._send_json(401, {"error": "ERR_UNAUTHORIZED: No active browser session."})
+                if self.headers.get("Sec-Fetch-Site") == "cross-site":
+                    self._send_json(403, {"error": "ERR_FORBIDDEN: Cross-site session request rejected."})
+                    return
+                pair, _ = self.server.mint_session_from_token(self.server.token)
+                sid, csrf = pair
+                cookie_val = f"{SESSION_COOKIE_NAME}={sid}; HttpOnly; SameSite=Strict; Path=/"
+                self._send_json(200, {"ok": True, "csrf_token": csrf}, extra_headers=[("Set-Cookie", cookie_val)])
                 return
             self._send_json(200, {"ok": True, "csrf_token": csrf})
             return
@@ -710,6 +1012,52 @@ class ReviewRequestHandler(BaseHTTPRequestHandler):
             threading.Thread(target=self.server.shutdown, daemon=True).start()
             return
 
+        if self.path == "/api/submit":
+            with self.server.lock:
+                res = validate_plan_review(self.server.work_dir, self.server.repo_root, require_ready=False)
+                if res.get("missing") or res.get("malformed"):
+                    self._send_json(409, {"ok": False, "error": "; ".join(res.get("errors", []))})
+                    return
+                if expected_sha and expected_sha != res.get("review_sha256"):
+                    self._send_json(409, {"ok": False, "error": "ERR_CONFLICT: Review file changed concurrently. Reload state."})
+                    return
+                if any(e.startswith("ERR_PLAN_REVIEW_STALE") for e in res.get("errors", [])):
+                    self._send_json(409, {"ok": False, "error": "; ".join(res.get("errors", []))})
+                    return
+                branch_slug = self.server.work_dir.name
+                plan_rel = f"ai/work/{branch_slug}/plan.md"
+                lines = [
+                    f"Process interactive plan review feedback for branch `{branch_slug}`:",
+                    f"- Plan Path: `{plan_rel}`",
+                    f"- Plan Revision: {res.get('plan_revision', 1)}",
+                    f"- Plan SHA-256: `{res.get('current_plan_sha256', '')}`",
+                    "",
+                    "### Submitted Comments",
+                ]
+                review_path = Path(res["review_path"])
+                review_text, _ = _safe_read_utf8(review_path, "plan review")
+                parsed, _ = parse_plan_review(review_text or "")
+                comments = parsed.get("comments", []) if parsed else []
+                if not comments:
+                    lines.append("- (No comments)")
+                else:
+                    for c in comments:
+                        lines.append(
+                            f"- **{c['id']}** [{c['type']} / {c['severity']}] Target: `{c['target']}` — {c['comment']}"
+                        )
+                lines.extend([
+                    "",
+                    "### Required Agent Actions",
+                    "1. Evaluate every comment above.",
+                    "2. Record each comment's disposition (`Pending`, `Accepted`, `Rejected`, `Deferred`, or `Addressed`).",
+                    "3. Update `plan.md` for accepted requests, publish a new plan revision, and provide a fresh optional review link.",
+                ])
+                prompt = "\n".join(lines)
+            self.server.clear_sessions()
+            self._send_json(200, {"ok": True, "submitted": True, "prompt": prompt})
+            threading.Thread(target=self.server.shutdown, daemon=True).start()
+            return
+
         if self.path == "/api/comment":
             with self.server.lock:
                 res, err = upsert_comment(
@@ -806,21 +1154,21 @@ def start_review_server(
     except ValueError:
         pass  # Not in main thread
 
+    bootstrap_code = server.issue_bootstrap_code()
+    launch_url = f"{base_url}#bootstrap={bootstrap_code}"
+
     if open_browser:
-        bootstrap_code = server.issue_bootstrap_code()
-        launch_url = f"{base_url}#bootstrap={bootstrap_code}"
         opened = False
         try:
-            opened = bool(webbrowser.open(launch_url))
+            opened = bool(webbrowser.open(base_url))
         except Exception:
             opened = False
         if opened:
-            print("Browser session opened with single-use authentication.")
+            print(f"Open Interactive Review: {base_url}")
         else:
-            print("Browser could not be opened automatically. Open the URL above and enter the manual fallback token:")
-            print(f"X-Review-Token: {server.token}")
+            print(f"Open Interactive Review: {base_url}")
     else:
-        print(f"X-Review-Token: {server.token}")
+        print(f"Open Interactive Review: {base_url}")
 
     print("Note: READY_FOR_APPROVAL never authorizes execution; use scripts/approve_plan.py.")
 

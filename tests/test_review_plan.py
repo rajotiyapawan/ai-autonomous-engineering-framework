@@ -519,7 +519,7 @@ Approved once rollback note is added.
             cfg["project"]["default_branch"] = "feat-review"
             cfg["validation_adapters"]["custom_validators"] = []
             (proj_dir / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
-            for doc in ("overview.md", "architecture.md", "conventions.md", "build-and-test.md", "test-blockers.md"):
+            for doc in ("overview.md", "architecture.md", "conventions.md", "build-and-test.md", "test-blockers.md", "TEST_MOCKING_GUIDE.md"):
                 (proj_dir / doc).write_text(f"# {doc}\n", encoding="utf-8")
             (proj_dir / "decisions").mkdir(parents=True, exist_ok=True)
             schemas_dst = root / "ai" / "core" / "schemas"
@@ -880,9 +880,13 @@ class TestReviewPlanUI(unittest.TestCase):
                 )
                 self.assertEqual(code_cross_site, 403)
 
-                # Page reload rehydrates CSRF via GET /api/auth/session
-                code_no_sess, _ = self._req(port, "/api/auth/session")
-                self.assertEqual(code_no_sess, 401)
+                # Same-origin session auto-issued without manual token; cross-site rejected (403)
+                code_cross_sess, _ = self._req(
+                    port,
+                    "/api/auth/session",
+                    headers={"Sec-Fetch-Site": "cross-site"},
+                )
+                self.assertEqual(code_cross_sess, 403)
                 code_sess, raw_sess = self._req(
                     port,
                     "/api/auth/session",
@@ -920,6 +924,162 @@ class TestReviewPlanUI(unittest.TestCase):
                     body=b"{}",
                 )
                 self.assertEqual(code_sd, 200)
+                t.join(timeout=3)
+            finally:
+                srv.server_close()
+
+    def test_markdown_rendering_and_xss_safety(self) -> None:
+        from scripts.review_plan_ui import _INDEX_HTML
+
+        for token in (
+            "table.md-table",
+            "pre.md-code-block",
+            "code.md-inline-code",
+            "prefers-color-scheme: light",
+            "function escapeHtml(",
+            "function sanitizeUrl(",
+            "function renderInlineMarkdown(",
+            "function renderPlan(",
+        ):
+            self.assertIn(token, _INDEX_HTML)
+
+        import shutil
+        if shutil.which("node"):
+            import subprocess
+            js_start = _INDEX_HTML.index("function escapeHtml(")
+            js_end = _INDEX_HTML.index("function renderComments(")
+            js_code = _INDEX_HTML[js_start:js_end]
+            harness = f"""
+const elements = [];
+const docObj = {{
+  createElement: (tag) => ({{
+    tag, className: "", _innerHTML: "", children: [], style: {{}}, onclick: null,
+    set innerHTML(v) {{ this._innerHTML = v; }},
+    get innerHTML() {{ return this._innerHTML; }},
+    appendChild(c) {{ this.children.push(c); }}
+  }}),
+  getElementById: (id) => ({{ innerHTML: "", value: "", appendChild(c) {{ elements.push(c); }} }})
+}};
+global.document = docObj;
+let selStart = null;
+{js_code}
+renderPlan([
+  "# Heading 1",
+  "Text with **bold**, *italic*, `code`, [safe](https://example.com), [xss](javascript:alert(1))",
+  "<script>alert(1)</script>",
+  "| Col A | Col B |",
+  "| :--- | ---: |",
+  "| val1 | val2 |",
+  "- item 1",
+  "  - nested item",
+  "> quote line",
+  "---",
+  "```python",
+  "print('hi')",
+  "```"
+]);
+const out = elements[0].children.map(c => c.innerHTML).join("\\n");
+console.log(out);
+"""
+            proc = subprocess.run(["node"], input=harness, capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            out = proc.stdout
+            self.assertIn("<h1>Heading 1</h1>", out)
+            self.assertIn("<strong>bold</strong>", out)
+            self.assertIn("<em>italic</em>", out)
+            self.assertIn('<code class="md-inline-code">code</code>', out)
+            self.assertIn('<table class="md-table">', out)
+            self.assertIn('<pre class="md-code-block"><code>print(&#39;hi&#39;)</code></pre>', out)
+            self.assertIn("<blockquote>quote line</blockquote>", out)
+            self.assertIn('<hr class="md-hr">', out)
+            self.assertNotIn("<script>", out)
+            self.assertNotIn("javascript:", out)
+
+    def test_submit_feedback_clipboard_handoff_and_session_invalidation(self) -> None:
+        import tempfile
+        from scripts.review_plan_ui import _INDEX_HTML
+
+        self.assertIn("submitFeedback()", _INDEX_HTML)
+        self.assertIn("navigator.clipboard", _INDEX_HTML)
+        self.assertIn("handoff-prompt", _INDEX_HTML)
+        self.assertIn("Save Comment to Review", _INDEX_HTML)
+        self.assertIn("Submit Feedback &amp; Copy to Agent", _INDEX_HTML)
+        self.assertIn("Save Review Decision", _INDEX_HTML)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            srv, t, _, _ = self._start_server(tmp)
+            try:
+                port = srv.server_port
+                hdrs = {"X-Review-Token": srv.token}
+                code_st, raw_st = self._req(port, "/api/state", headers=hdrs)
+                self.assertEqual(code_st, 200)
+                sha = json.loads(raw_st)["review_sha256"]
+
+                # Add a comment against H1 title
+                code_c, raw_c = self._req(
+                    port,
+                    "/api/comment",
+                    method="POST",
+                    headers={**hdrs, "Content-Type": "application/json", "If-Match": sha},
+                    body=json.dumps({
+                        "target": "# Feat UI Plan",
+                        "type": "CHANGE_REQUEST",
+                        "severity": "BLOCKING",
+                        "comment": "Clarify scope",
+                    }).encode(),
+                )
+                self.assertEqual(code_c, 200)
+                sha2 = json.loads(raw_c)["review_sha256"]
+
+                # Add a second comment
+                code_c2, raw_c2 = self._req(
+                    port,
+                    "/api/comment",
+                    method="POST",
+                    headers={**hdrs, "Content-Type": "application/json", "If-Match": sha2},
+                    body=json.dumps({
+                        "target": "L1",
+                        "type": "QUESTION",
+                        "severity": "ADVISORY",
+                        "comment": "Check timeline",
+                    }).encode(),
+                )
+                self.assertEqual(code_c2, 200)
+                sha3 = json.loads(raw_c2)["review_sha256"]
+
+                # Stale If-Match returns 409 without closing session
+                code_stale, _ = self._req(
+                    port,
+                    "/api/submit",
+                    method="POST",
+                    headers={**hdrs, "Content-Type": "application/json", "If-Match": sha},
+                    body=b"{}",
+                )
+                self.assertEqual(code_stale, 409)
+
+                # Submit feedback -> returns structured prompt and invalidates session
+                code_sub, raw_sub = self._req(
+                    port,
+                    "/api/submit",
+                    method="POST",
+                    headers={**hdrs, "Content-Type": "application/json", "If-Match": sha3},
+                    body=b"{}",
+                )
+                self.assertEqual(code_sub, 200)
+                sub_data = json.loads(raw_sub)
+                self.assertTrue(sub_data["submitted"])
+                prompt = sub_data["prompt"]
+                self.assertIn("feat-ui", prompt)
+                self.assertIn("ai/work/feat-ui/plan.md", prompt)
+                self.assertIn("Plan Revision: 1", prompt)
+                self.assertIn("C-001", prompt)
+                self.assertIn("Clarify scope", prompt)
+                self.assertIn("CHANGE_REQUEST", prompt)
+                self.assertIn("# Feat UI Plan", prompt)
+                self.assertIn("C-002", prompt)
+                self.assertIn("Check timeline", prompt)
+                self.assertIn("QUESTION", prompt)
+                self.assertFalse((Path(tmp) / "ai" / "work" / "feat-ui" / ".approval_manifest.json").exists())
                 t.join(timeout=3)
             finally:
                 srv.server_close()
@@ -1055,7 +1215,7 @@ class TestReviewPlanUI(unittest.TestCase):
                 rc = start_review_server(work_dir, root, open_browser=True)
             self.assertEqual(rc, 0)
             self.assertEqual(len(opened_urls), 1)
-            self.assertIn("/#bootstrap=", opened_urls[0])
+            self.assertTrue(opened_urls[0].startswith("http://127.0.0.1:"))
             self.assertNotIn("X-Review-Token:", out_ok.getvalue())
             self.assertNotIn("#bootstrap=", out_ok.getvalue())
 
@@ -1066,7 +1226,7 @@ class TestReviewPlanUI(unittest.TestCase):
             ), patch("sys.stdout", out_fail):
                 rc = start_review_server(work_dir, root, open_browser=True)
             self.assertEqual(rc, 0)
-            self.assertIn("X-Review-Token:", out_fail.getvalue())
+            self.assertIn("Open Interactive Review: http://127.0.0.1:", out_fail.getvalue())
 
             # D-1: --no-open prints X-Review-Token and does not call webbrowser.open
             out_no_open = io.StringIO()
@@ -1076,7 +1236,7 @@ class TestReviewPlanUI(unittest.TestCase):
                 rc = start_review_server(work_dir, root, open_browser=False)
             self.assertEqual(rc, 0)
             mock_open.assert_not_called()
-            self.assertIn("X-Review-Token:", out_no_open.getvalue())
+            self.assertIn("Open Interactive Review: http://127.0.0.1:", out_no_open.getvalue())
 
 
 if __name__ == "__main__":

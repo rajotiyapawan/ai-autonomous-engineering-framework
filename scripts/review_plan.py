@@ -518,8 +518,8 @@ def _is_valid_target_syntax(target: str) -> bool:
         return False
     if target.lower() == "general":
         return True
-    if target.startswith("## ") or target.startswith("### "):
-        return bool(target.split(" ", 1)[1].strip())
+    if re.match(r"^#{1,6}\s+\S", target):
+        return True
     m_line = LINE_TARGET_REGEX.match(target)
     if m_line:
         start = int(m_line.group(1))
