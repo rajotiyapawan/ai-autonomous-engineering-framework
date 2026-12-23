@@ -281,6 +281,7 @@ The Coordinator MUST:
 ---
 
 ## 9. Consolidated Approval Authenticity & Dispatch Enforcement (Schema v2.1.0)
+- **Mandatory Pre-Signing Plan Review Gate**: `sign_manifest_with_user_confirmation()` invokes `validate_plan_review(work_dir, repo_root, require_ready=True)`. Missing, malformed, stale, unresolved-comment, or non-`READY_FOR_APPROVAL` reviews fail closed before signing. Reviewers may use `python3 -B scripts/review_plan.py ui` for host-independent interactive review; `READY_FOR_APPROVAL` never grants execution authority.
 - **Cryptographic Approval Authenticity**: Subtasks cannot be dispatched for implementation without an explicitly approved and cryptographically signed manifest (`.approval_manifest.json`, Schema `2.1.0`). Implementation agents running under autonomous code execution cannot forge or manufacture approval.
 - **Interactive Human Boundary & Credential Entry**:
   - `scripts/approve_plan.py` requires an interactive human developer terminal session (`sys.stdin.isatty()`).
