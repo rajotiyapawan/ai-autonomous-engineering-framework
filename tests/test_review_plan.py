@@ -611,7 +611,7 @@ Approved once rollback note is added.
 class TestReviewPlanUI(unittest.TestCase):
     """Tests for localhost-only interactive plan review UI server and security controls."""
 
-    def _start_server(self, tmp_dir: str, ttl_seconds: int = 3600):
+    def _start_server(self, tmp_dir: str, ttl_seconds: int = 3600, bootstrap_ttl_seconds: int = 60):
         import threading
         from scripts.review_plan_ui import ReviewServer
 
@@ -622,12 +622,18 @@ class TestReviewPlanUI(unittest.TestCase):
         (root / "ai" / "project" / "config.json").write_text('{"project_name": "test"}\n', encoding="utf-8")
         (work_dir / "plan.md").write_text("# Plan\n\n## Goal\nTest UI.\n", encoding="utf-8")
         review_plan.init_plan_review(work_dir, root, reviewer="tester")
-        srv = ReviewServer(("127.0.0.1", 0), work_dir, root, ttl_seconds=ttl_seconds)
+        srv = ReviewServer(
+            ("127.0.0.1", 0),
+            work_dir,
+            root,
+            ttl_seconds=ttl_seconds,
+            bootstrap_ttl_seconds=bootstrap_ttl_seconds,
+        )
         t = threading.Thread(target=srv.serve_forever, daemon=True)
         t.start()
         return srv, t, work_dir, root
 
-    def _req(self, port: int, path: str, method: str = "GET", headers=None, body: bytes = None):
+    def _req_full(self, port: int, path: str, method: str = "GET", headers=None, body: bytes = None):
         import urllib.request
         import urllib.error
 
@@ -636,9 +642,18 @@ class TestReviewPlanUI(unittest.TestCase):
             req.add_header(k, v)
         try:
             with urllib.request.urlopen(req, timeout=5) as resp:
-                return resp.status, resp.read().decode("utf-8")
+                return resp.status, dict(resp.headers.items()), resp.read().decode("utf-8")
         except urllib.error.HTTPError as exc:
-            return exc.code, exc.read().decode("utf-8")
+            return exc.code, dict(exc.headers.items()), exc.read().decode("utf-8")
+
+    def _req(self, port: int, path: str, method: str = "GET", headers=None, body: bytes = None):
+        code, _, raw = self._req_full(port, path, method=method, headers=headers, body=body)
+        return code, raw
+
+    @staticmethod
+    def _extract_cookie_pair(resp_headers: dict) -> str:
+        set_cookie = resp_headers.get("Set-Cookie", "")
+        return set_cookie.split(";", 1)[0].strip()
 
     def test_security_and_lifecycle(self) -> None:
         import json as _json
@@ -748,13 +763,320 @@ class TestReviewPlanUI(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             srv, t, _, _ = self._start_server(tmp, ttl_seconds=1)
             try:
+                code_b = srv.issue_bootstrap_code()
+                status, hdrs, raw = self._req_full(
+                    srv.server_port,
+                    "/api/auth/bootstrap",
+                    method="POST",
+                    headers={"Content-Type": "application/json"},
+                    body=json.dumps({"code": code_b}).encode(),
+                )
+                self.assertEqual(status, 200)
+                cookie = self._extract_cookie_pair(hdrs)
+                csrf = json.loads(raw)["csrf_token"]
+
                 srv.created_at = time.monotonic() - 10
                 code, _ = self._req(srv.server_port, "/api/state", headers={"X-Review-Token": srv.token})
                 self.assertEqual(code, 401)
+                code2, _ = self._req(
+                    srv.server_port,
+                    "/api/state",
+                    headers={"Cookie": cookie, "X-CSRF-Token": csrf},
+                )
+                self.assertEqual(code2, 401)
+                code3, _ = self._req(srv.server_port, "/api/auth/session", headers={"Cookie": cookie})
+                self.assertEqual(code3, 401)
             finally:
                 srv.shutdown()
                 srv.server_close()
                 t.join(timeout=3)
+
+    def test_bootstrap_cookie_csrf_reload_and_replay_rejection(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            srv, t, work_dir, _ = self._start_server(tmp)
+            try:
+                port = srv.server_port
+                # HTML includes security headers, replaceState, and no prompt/sessionStorage
+                code, html_hdrs, html = self._req_full(port, "/")
+                self.assertEqual(code, 200)
+                self.assertEqual(html_hdrs.get("Cache-Control"), "no-store")
+                self.assertEqual(html_hdrs.get("Referrer-Policy"), "no-referrer")
+                self.assertEqual(html_hdrs.get("X-Content-Type-Options"), "nosniff")
+                self.assertEqual(html_hdrs.get("X-Frame-Options"), "DENY")
+                self.assertIn("history.replaceState", html)
+                self.assertNotIn("window.prompt(", html)
+                self.assertNotIn('prompt("Enter X-Review-Token', html)
+                self.assertNotIn("sessionStorage", html)
+
+                bootstrap_code = srv.issue_bootstrap_code()
+                # Exchange single-use bootstrap code
+                code, hdrs, raw = self._req_full(
+                    port,
+                    "/api/auth/bootstrap",
+                    method="POST",
+                    headers={
+                        "Content-Type": "application/json",
+                        "Origin": f"http://127.0.0.1:{port}",
+                        "Sec-Fetch-Site": "same-origin",
+                    },
+                    body=json.dumps({"code": bootstrap_code}).encode(),
+                )
+                self.assertEqual(code, 200)
+                set_cookie = hdrs.get("Set-Cookie", "")
+                self.assertIn("mb_review_session=", set_cookie)
+                self.assertIn("HttpOnly", set_cookie)
+                self.assertIn("SameSite=Strict", set_cookie)
+                self.assertIn("Path=/", set_cookie)
+                self.assertEqual(hdrs.get("Referrer-Policy"), "no-referrer")
+                self.assertEqual(hdrs.get("X-Frame-Options"), "DENY")
+                csrf = json.loads(raw)["csrf_token"]
+                cookie = self._extract_cookie_pair(hdrs)
+
+                # Replay of same bootstrap code rejected
+                code_replay, raw_replay = self._req(
+                    port,
+                    "/api/auth/bootstrap",
+                    method="POST",
+                    headers={"Content-Type": "application/json"},
+                    body=json.dumps({"code": bootstrap_code}).encode(),
+                )
+                self.assertEqual(code_replay, 401)
+                self.assertIn("ERR_BOOTSTRAP_ALREADY_USED", raw_replay)
+
+                # Cookie without CSRF header rejected (403)
+                code_no_csrf, _ = self._req(port, "/api/state", headers={"Cookie": cookie})
+                self.assertEqual(code_no_csrf, 403)
+
+                # Cookie with wrong CSRF header rejected (403)
+                code_bad_csrf, _ = self._req(
+                    port,
+                    "/api/decision",
+                    method="POST",
+                    headers={"Cookie": cookie, "X-CSRF-Token": "wrong", "Content-Type": "application/json"},
+                    body=b'{"decision":"PENDING"}',
+                )
+                self.assertEqual(code_bad_csrf, 403)
+
+                # Origin: null and Sec-Fetch-Site: cross-site rejected (403)
+                code_null_origin, _ = self._req(
+                    port,
+                    "/api/decision",
+                    method="POST",
+                    headers={
+                        "Cookie": cookie,
+                        "X-CSRF-Token": csrf,
+                        "Origin": "null",
+                        "Content-Type": "application/json",
+                    },
+                    body=b'{"decision":"PENDING"}',
+                )
+                self.assertEqual(code_null_origin, 403)
+                code_cross_site, _ = self._req(
+                    port,
+                    "/api/state",
+                    headers={"Cookie": cookie, "X-CSRF-Token": csrf, "Sec-Fetch-Site": "cross-site"},
+                )
+                self.assertEqual(code_cross_site, 403)
+
+                # Page reload rehydrates CSRF via GET /api/auth/session
+                code_no_sess, _ = self._req(port, "/api/auth/session")
+                self.assertEqual(code_no_sess, 401)
+                code_sess, raw_sess = self._req(
+                    port,
+                    "/api/auth/session",
+                    headers={"Cookie": cookie, "Sec-Fetch-Site": "same-origin"},
+                )
+                self.assertEqual(code_sess, 200)
+                self.assertEqual(json.loads(raw_sess)["csrf_token"], csrf)
+
+                # Authenticated API workflow via cookie + CSRF
+                code_st, raw_st = self._req(port, "/api/state", headers={"Cookie": cookie, "X-CSRF-Token": csrf})
+                self.assertEqual(code_st, 200)
+                sha = json.loads(raw_st)["review_sha256"]
+
+                code_dec, _ = self._req(
+                    port,
+                    "/api/decision",
+                    method="POST",
+                    headers={
+                        "Cookie": cookie,
+                        "X-CSRF-Token": csrf,
+                        "Content-Type": "application/json",
+                        "If-Match": sha,
+                    },
+                    body=b'{"decision":"READY_FOR_APPROVAL"}',
+                )
+                self.assertEqual(code_dec, 200)
+                self.assertFalse((work_dir / ".approval_manifest.json").exists())
+
+                # Authenticated shutdown via cookie + CSRF
+                code_sd, _ = self._req(
+                    port,
+                    "/api/shutdown",
+                    method="POST",
+                    headers={"Cookie": cookie, "X-CSRF-Token": csrf, "Content-Type": "application/json"},
+                    body=b"{}",
+                )
+                self.assertEqual(code_sd, 200)
+                t.join(timeout=3)
+            finally:
+                srv.server_close()
+
+    def test_bootstrap_concurrency_expiry_lockout_and_manual_fallback(self) -> None:
+        import concurrent.futures
+        import tempfile
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            srv, t, _, _ = self._start_server(tmp, bootstrap_ttl_seconds=10)
+            try:
+                port = srv.server_port
+                # 1. Concurrent bootstrap attempts: strictly one succeeds
+                code_b = srv.issue_bootstrap_code()
+
+                def _try_exchange() -> int:
+                    st, _ = self._req(
+                        port,
+                        "/api/auth/bootstrap",
+                        method="POST",
+                        headers={"Content-Type": "application/json"},
+                        body=json.dumps({"code": code_b}).encode(),
+                    )
+                    return st
+
+                with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+                    statuses = list(pool.map(lambda _: _try_exchange(), range(8)))
+                self.assertEqual(statuses.count(200), 1, f"Expected exactly 1 success, got {statuses}")
+                self.assertEqual(statuses.count(401), 7, f"Expected 7 rejections, got {statuses}")
+
+                # 2. Bootstrap expiry
+                code_exp = srv.issue_bootstrap_code()
+                srv._bootstrap_expires_at = time.monotonic() - 1.0
+                st_exp, raw_exp = self._req(
+                    port,
+                    "/api/auth/bootstrap",
+                    method="POST",
+                    headers={"Content-Type": "application/json"},
+                    body=json.dumps({"code": code_exp}).encode(),
+                )
+                self.assertEqual(st_exp, 401)
+                self.assertIn("ERR_BOOTSTRAP_EXPIRED", raw_exp)
+
+                # 3. Lockout after 5 failed attempts burns valid code
+                code_lock = srv.issue_bootstrap_code()
+                for _ in range(5):
+                    st_fail, _ = self._req(
+                        port,
+                        "/api/auth/bootstrap",
+                        method="POST",
+                        headers={"Content-Type": "application/json"},
+                        body=b'{"code":"wrong-attempt"}',
+                    )
+                    self.assertEqual(st_fail, 401)
+                st_after_lock, raw_lock = self._req(
+                    port,
+                    "/api/auth/bootstrap",
+                    method="POST",
+                    headers={"Content-Type": "application/json"},
+                    body=json.dumps({"code": code_lock}).encode(),
+                )
+                self.assertEqual(st_after_lock, 401)
+                self.assertIn("ERR_BOOTSTRAP_LOCKED", raw_lock)
+
+                # 4. Manual fallback token endpoint
+                st_bad_tok, _ = self._req(
+                    port,
+                    "/api/auth/token",
+                    method="POST",
+                    headers={"Content-Type": "application/json"},
+                    body=b'{"token":"invalid-token"}',
+                )
+                self.assertEqual(st_bad_tok, 401)
+
+                st_ok_tok, hdrs_tok, raw_tok = self._req_full(
+                    port,
+                    "/api/auth/token",
+                    method="POST",
+                    headers={"Content-Type": "application/json"},
+                    body=json.dumps({"token": srv.token}).encode(),
+                )
+                self.assertEqual(st_ok_tok, 200)
+                cookie_tok = self._extract_cookie_pair(hdrs_tok)
+                csrf_tok = json.loads(raw_tok)["csrf_token"]
+                st_state, _ = self._req(
+                    port,
+                    "/api/state",
+                    headers={"Cookie": cookie_tok, "X-CSRF-Token": csrf_tok},
+                )
+                self.assertEqual(st_state, 200)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=3)
+
+    def test_start_review_server_browser_launch_and_cli_bounds(self) -> None:
+        import io
+        import tempfile
+        from unittest.mock import patch
+        from scripts.review_plan_ui import ReviewServer, start_review_server
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work_dir = root / "ai" / "work" / "feat-launch"
+            work_dir.mkdir(parents=True, exist_ok=True)
+            (root / "ai" / "project").mkdir(parents=True, exist_ok=True)
+            (root / "ai" / "project" / "config.json").write_text('{"project_name": "test"}\n', encoding="utf-8")
+            (work_dir / "plan.md").write_text("# Plan\n\n## Goal\nLaunch test.\n", encoding="utf-8")
+            review_plan.init_plan_review(work_dir, root, reviewer="tester")
+
+            # Bounds validation in ReviewServer & CLI
+            with self.assertRaises(ValueError):
+                ReviewServer(("127.0.0.1", 0), work_dir, root, bootstrap_ttl_seconds=4)
+            with self.assertRaises(ValueError):
+                ReviewServer(("127.0.0.1", 0), work_dir, root, bootstrap_ttl_seconds=301)
+            rc_low = review_plan.main(
+                ["ui", "--repo-root", str(root), "--branch-slug", "feat-launch", "--bootstrap-ttl-seconds", "4"]
+            )
+            self.assertEqual(rc_low, 2)
+
+            # D-1: Successful browser open suppresses X-Review-Token in stdout and opens #bootstrap=
+            opened_urls = []
+
+            def _fake_open_ok(url: str) -> bool:
+                opened_urls.append(url)
+                return True
+
+            out_ok = io.StringIO()
+            with patch("scripts.review_plan_ui.webbrowser.open", side_effect=_fake_open_ok), patch(
+                "scripts.review_plan_ui.ReviewServer.serve_forever", return_value=None
+            ), patch("sys.stdout", out_ok):
+                rc = start_review_server(work_dir, root, open_browser=True)
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(opened_urls), 1)
+            self.assertIn("/#bootstrap=", opened_urls[0])
+            self.assertNotIn("X-Review-Token:", out_ok.getvalue())
+            self.assertNotIn("#bootstrap=", out_ok.getvalue())
+
+            # D-1: Failed browser open prints manual fallback X-Review-Token
+            out_fail = io.StringIO()
+            with patch("scripts.review_plan_ui.webbrowser.open", return_value=False), patch(
+                "scripts.review_plan_ui.ReviewServer.serve_forever", return_value=None
+            ), patch("sys.stdout", out_fail):
+                rc = start_review_server(work_dir, root, open_browser=True)
+            self.assertEqual(rc, 0)
+            self.assertIn("X-Review-Token:", out_fail.getvalue())
+
+            # D-1: --no-open prints X-Review-Token and does not call webbrowser.open
+            out_no_open = io.StringIO()
+            with patch("scripts.review_plan_ui.webbrowser.open") as mock_open, patch(
+                "scripts.review_plan_ui.ReviewServer.serve_forever", return_value=None
+            ), patch("sys.stdout", out_no_open):
+                rc = start_review_server(work_dir, root, open_browser=False)
+            self.assertEqual(rc, 0)
+            mock_open.assert_not_called()
+            self.assertIn("X-Review-Token:", out_no_open.getvalue())
 
 
 if __name__ == "__main__":

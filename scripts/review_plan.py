@@ -1084,6 +1084,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_ui.add_argument("--port", type=int, default=0, help="Localhost port (default: ephemeral 0)")
     p_ui.add_argument("--no-open", action="store_true", help="Do not automatically open browser")
     p_ui.add_argument("--ttl-seconds", type=int, default=3600, help="Session TTL in seconds (default: 3600)")
+    p_ui.add_argument(
+        "--bootstrap-ttl-seconds",
+        type=int,
+        default=60,
+        help="Single-use browser bootstrap TTL in seconds (5-300, default: 60)",
+    )
 
     args = parser.parse_args(argv)
     repo_root, work_dir = _resolve_repo_and_work_dir(args.repo_root, args.branch_slug)
@@ -1130,7 +1136,18 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     if args.command == "ui":
-        from scripts.review_plan_ui import start_review_server
+        from scripts.review_plan_ui import (
+            MAX_BOOTSTRAP_TTL_SECONDS,
+            MIN_BOOTSTRAP_TTL_SECONDS,
+            start_review_server,
+        )
+
+        if args.bootstrap_ttl_seconds < MIN_BOOTSTRAP_TTL_SECONDS or args.bootstrap_ttl_seconds > MAX_BOOTSTRAP_TTL_SECONDS:
+            print(
+                f"Error: --bootstrap-ttl-seconds must be between {MIN_BOOTSTRAP_TTL_SECONDS} and {MAX_BOOTSTRAP_TTL_SECONDS}.",
+                file=sys.stderr,
+            )
+            return 2
 
         return start_review_server(
             work_dir,
@@ -1138,6 +1155,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             port=args.port,
             open_browser=not args.no_open,
             ttl_seconds=args.ttl_seconds,
+            bootstrap_ttl_seconds=args.bootstrap_ttl_seconds,
         )
 
     print(f"Error: Unknown command '{args.command}'", file=sys.stderr)
