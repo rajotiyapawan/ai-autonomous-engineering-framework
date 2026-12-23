@@ -418,9 +418,16 @@ class TestProjectContract(unittest.TestCase):
         self.assertTrue(is_allowlisted_cleanup_path(cfg, ".gradle/caches/foo.bin"))
         self.assertEqual(resolve_worktree_dir(cfg, "st-02"), (self.repo_root.parent / f"{self.repo_root.name}-st-02").resolve())
 
+    @staticmethod
+    def _is_excluded_workspace_artifact(file_path: Path, root: Path) -> bool:
+        rel_parts = file_path.relative_to(root).parts
+        return len(rel_parts) >= 4 and rel_parts[:2] == ("ai", "work")
+
     def test_17_no_proprietary_or_personal_references_in_framework_repo(self) -> None:
         for file_path in sorted(FRAMEWORK_ROOT.rglob("*")):
             if not file_path.is_file() or "__pycache__" in file_path.parts or ".git" in file_path.parts:
+                continue
+            if self._is_excluded_workspace_artifact(file_path, FRAMEWORK_ROOT):
                 continue
             content = file_path.read_text(encoding="utf-8", errors="ignore")
             matches = _find_forbidden_digest_matches(content)
@@ -438,6 +445,24 @@ class TestProjectContract(unittest.TestCase):
         self.assertFalse(_match_path_rule("./gradle/wrapper/gradle-wrapper.properties", "./.gradle/"))
 
         self.assertTrue(_match_path_rule("./.gradle/caches/foo.bin", ".gradle/"))
+
+    def test_19_public_scan_excludes_only_workspace_subdirectories(self) -> None:
+        # Direct files under ai/work/ (3 components) remain scanned
+        self.assertFalse(self._is_excluded_workspace_artifact(FRAMEWORK_ROOT / "ai" / "work" / "README.md", FRAMEWORK_ROOT))
+        self.assertFalse(self._is_excluded_workspace_artifact(FRAMEWORK_ROOT / "ai" / "work" / ".gitignore", FRAMEWORK_ROOT))
+        self.assertFalse(self._is_excluded_workspace_artifact(FRAMEWORK_ROOT / "ai" / "work" / "notes.md", FRAMEWORK_ROOT))
+        # Branch workspace directories and nested descendants (4+ components) are excluded
+        self.assertTrue(self._is_excluded_workspace_artifact(FRAMEWORK_ROOT / "ai" / "work" / "branch-slug" / "plan.md", FRAMEWORK_ROOT))
+        self.assertTrue(self._is_excluded_workspace_artifact(FRAMEWORK_ROOT / "ai" / "work" / "branch-slug" / "sub" / "plan.md", FRAMEWORK_ROOT))
+        # Public framework files remain scanned
+        for rel in (
+            "scripts/review_plan.py",
+            "ai/core/orchestrator.md",
+            "docs/platform/workflow-guide.md",
+            "tests/test_review_plan.py",
+            "examples/python-service/app.py",
+        ):
+            self.assertFalse(self._is_excluded_workspace_artifact(FRAMEWORK_ROOT / rel, FRAMEWORK_ROOT))
         self.assertTrue(_match_path_rule("./.gradle/caches/foo.bin", "./.gradle/"))
         self.assertTrue(_match_path_rule("./src/app.py", "./src/"))
         self.assertTrue(_match_path_rule("././src/sub/app.py", "./src/"))
