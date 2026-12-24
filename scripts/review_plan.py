@@ -887,6 +887,7 @@ def _atomic_write_utf8(path: Path, content: str, label: str) -> Optional[str]:
         with tempfile.NamedTemporaryFile(
             mode="w",
             encoding="utf-8",
+            newline="\n",
             dir=str(path.parent),
             prefix=f".{path.name}.",
             suffix=".tmp",
