@@ -619,8 +619,10 @@ class TestReviewPlanUI(unittest.TestCase):
         work_dir = root / "ai" / "work" / "feat-ui"
         work_dir.mkdir(parents=True, exist_ok=True)
         (root / "ai" / "project").mkdir(parents=True, exist_ok=True)
-        (root / "ai" / "project" / "config.json").write_text('{"project_name": "test"}\n', encoding="utf-8")
-        (work_dir / "plan.md").write_text("# Plan\n\n## Goal\nTest UI.\n", encoding="utf-8")
+        with open(root / "ai" / "project" / "config.json", "w", encoding="utf-8", newline="\n") as _f:
+            _f.write('{"project_name": "test"}\n')
+        with open(work_dir / "plan.md", "w", encoding="utf-8", newline="\n") as _f:
+            _f.write("# Plan\n\n## Goal\nTest UI.\n")
         review_plan.init_plan_review(work_dir, root, reviewer="tester")
         srv = ReviewServer(
             ("127.0.0.1", 0),
