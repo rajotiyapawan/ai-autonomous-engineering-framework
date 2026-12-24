@@ -1289,7 +1289,11 @@ class ReviewRequestHandler(BaseHTTPRequestHandler):
                             trigger_source="callback",
                         )
                     except Exception as exec_exc:
-                        execution_result = {"success": False, "error": str(exec_exc)}
+                        execution_result = {"success": False, "error": f"ERR_COORDINATOR_EXCEPTION: {exec_exc}"}
+                    print(f"EXECUTION_COORDINATOR_RESULT: {json.dumps(execution_result, sort_keys=True)}", flush=True)
+                    if isinstance(execution_result, dict) and not execution_result.get("success", False):
+                        err_detail = execution_result.get("error") or execution_result.get("terminal_status") or "Unknown coordinator failure"
+                        msg = f"{msg} (Execution coordinator failed: {err_detail})"
                     self.server.clear_sessions()
                     self._send_json(
                         200,
