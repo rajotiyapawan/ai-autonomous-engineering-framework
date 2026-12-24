@@ -416,6 +416,57 @@ def parse_clipboard_approval_trigger(clipboard_text: str) -> Optional[Dict[str, 
     }
 
 
+def _is_pid_alive(pid: int) -> bool:
+    """Return True if *pid* is active or its state is uncertain (fail-closed)."""
+    import os
+
+    if pid <= 0:
+        return False
+    if os.name != "nt":
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        except Exception:
+            return True
+
+    # Windows: OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION) + GetExitCodeProcess
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        ERROR_INVALID_PARAMETER = 87
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            err = ctypes.get_last_error()
+            if err == ERROR_INVALID_PARAMETER:
+                return False
+            return True
+        try:
+            exit_code = wintypes.DWORD()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return True
+            return exit_code.value == STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        return True
+
+
 def coordinate_approved_execution(
     repo_root: Path,
     branch_slug: str,
@@ -490,15 +541,8 @@ def coordinate_approved_execution(
             try:
                 lock_data = json.loads(lock_path.read_text(encoding="utf-8"))
                 lock_pid = int(lock_data.get("pid", 0))
-                if lock_pid <= 0:
+                if not _is_pid_alive(lock_pid):
                     stale = True
-                else:
-                    try:
-                        _os.kill(lock_pid, 0)
-                    except ProcessLookupError:
-                        stale = True
-                    except PermissionError:
-                        stale = False
             except Exception:
                 stale = False
             if stale and _attempt == 0:

@@ -1820,6 +1820,32 @@ vm.runInNewContext(process.env.REVIEW_SCRIPT, sandbox);
             self.assertIn(ctx.exception.code, (400, 409))
             self.assertEqual(hashlib.sha256(manifest_path.read_bytes()).hexdigest(), sha1)
 
+    def test_lf_newline_determinism_in_review_and_handoff_files(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            srv, t, _, _ = self._start_server(tmp)
+            work_dir = Path(tmp) / "ai" / "work" / "feat-ui"
+            try:
+                p = srv.server_port
+                h = {"X-Review-Token": srv.token}
+                _, r_st = self._req(p, "/api/state", headers=h)
+                sha = json.loads(r_st)["review_sha256"]
+                _, r_c = self._req(
+                    p, "/api/comment", method="POST",
+                    headers={**h, "Content-Type": "application/json", "If-Match": sha},
+                    body=json.dumps({"target": "# Feat UI Plan", "type": "CHANGE_REQUEST", "severity": "BLOCKING", "comment": "LF check"}).encode(),
+                )
+                sha = json.loads(r_c)["review_sha256"]
+                code_sub, _ = self._req(p, "/api/submit", method="POST", headers={**h, "Content-Type": "application/json", "If-Match": sha}, body=b"{}")
+                self.assertEqual(code_sub, 200)
+                t.join(timeout=3)
+            finally:
+                srv.server_close()
+
+            self.assertNotIn(b"\r\n", (work_dir / "plan_review.md").read_bytes())
+            self.assertNotIn(b"\r\n", (work_dir / ".submitted_comments.json").read_bytes())
+
 
 if __name__ == "__main__":
     unittest.main()

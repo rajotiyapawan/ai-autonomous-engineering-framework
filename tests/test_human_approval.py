@@ -1666,6 +1666,7 @@ Shared
                     self.GetCurrentProcess = FakeFunc(999)
                     self.CloseHandle = FakeFunc(True)
                     self.LocalFree = FakeFunc(None)
+                    self.GetFileAttributesW = FakeFunc(0x80, lambda p: 0x10 if Path(p).is_dir() else (0x80 if Path(p).exists() else (ctypes.set_last_error(2) or 0xFFFFFFFF)))
 
             class MockAdvApi32SecErr:
                 def __init__(self):
@@ -1879,6 +1880,7 @@ Shared
                     self.GetCurrentProcess = FakeFunc(999)
                     self.CloseHandle = FakeFunc(True, lambda h: closed_handles.append(getattr(h, "value", h) if hasattr(h, "value") else h))
                     self.LocalFree = FakeFunc(None, lambda hlocal: freed_pointers.append(getattr(hlocal, "value", hlocal) if hasattr(hlocal, "value") else hlocal))
+                    self.GetFileAttributesW = FakeFunc(0x80, lambda p: 0x10 if Path(p).is_dir() else (0x80 if Path(p).exists() else (ctypes.set_last_error(2) or 0xFFFFFFFF)))
                 def __getattr__(self, name):
                     f = FakeFunc(0)
                     setattr(self, name, f)
@@ -1984,6 +1986,7 @@ Shared
                     self.GetCurrentProcess = FakeFunc(999)
                     self.CloseHandle = FakeFunc(True, lambda h: closed_handles.append(getattr(h, "value", h) if hasattr(h, "value") else h))
                     self.LocalFree = FakeFunc(None)
+                    self.GetFileAttributesW = FakeFunc(0x80, lambda p: 0x10 if Path(p).is_dir() else (0x80 if Path(p).exists() else (ctypes.set_last_error(2) or 0xFFFFFFFF)))
 
             class TokenInfoErrMockAdvApi32:
                 def __init__(self):
@@ -2057,6 +2060,7 @@ Shared
                     self.GetCurrentProcess = FakeFunc(999)
                     self.CloseHandle = FakeFunc(True, lambda h: closed_handles.append(getattr(h, "value", h) if hasattr(h, "value") else h))
                     self.LocalFree = FakeFunc(None, lambda hlocal: freed_pointers.append(getattr(hlocal, "value", hlocal) if hasattr(hlocal, "value") else hlocal))
+                    self.GetFileAttributesW = FakeFunc(0x80, lambda p: 0x10 if Path(p).is_dir() else (0x80 if Path(p).exists() else (ctypes.set_last_error(2) or 0xFFFFFFFF)))
 
             class GetAceMockAdvApi32:
                 def __init__(self):
@@ -2541,6 +2545,7 @@ Shared
                     self.GetCurrentProcess = FakeFunc(999)
                     self.CloseHandle = FakeFunc(True)
                     self.LocalFree = FakeFunc(None)
+                    self.GetFileAttributesW = FakeFunc(0x80, lambda p: 0x10 if Path(p).is_dir() else (0x80 if Path(p).exists() else (ctypes.set_last_error(2) or 0xFFFFFFFF)))
 
             user_sid_val = 10001
             owner_sid_val = 20002
@@ -2673,6 +2678,7 @@ Shared
                     self.GetCurrentProcess = FakeFunc(999)
                     self.CloseHandle = FakeFunc(True)
                     self.LocalFree = FakeFunc(None)
+                    self.GetFileAttributesW = FakeFunc(0x80, lambda p: 0x10 if Path(p).is_dir() else (0x80 if Path(p).exists() else (ctypes.set_last_error(2) or 0xFFFFFFFF)))
                 def __getattr__(self, name):
                     f = FakeFunc(0)
                     setattr(self, name, f)

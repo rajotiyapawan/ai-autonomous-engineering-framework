@@ -1425,6 +1425,31 @@ Verification Commands: python3 -c "print('ok')"
                 self.assertEqual(mock_run.call_count, 1)
                 self.assertFalse(lock_path.exists())
 
+    def test_35_uncertain_pid_liveness_never_removes_lock(self) -> None:
+        """Uncertain PID liveness (e.g. PermissionError or unexpected OS error) fails closed."""
+        from scripts.run_orchestrated_plan import _is_pid_alive, coordinate_approved_execution
+        from unittest.mock import patch
+
+        with patch("os.kill", side_effect=PermissionError("denied")):
+            if os.name != "nt":
+                self.assertTrue(_is_pid_alive(12345))
+
+        with patch("scripts.run_orchestrated_plan._is_pid_alive", return_value=True):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                work_dir = root / "ai" / "work" / "feat-lock-uncertain"
+                work_dir.mkdir(parents=True)
+                (work_dir / "plan.md").write_text("# Plan\nselected_strategy: DIRECT_SEQUENTIAL\n", encoding="utf-8")
+                (work_dir / ".approval_manifest.json").write_text('{"ok": true}', encoding="utf-8")
+                lock_path = work_dir / ".execution_trigger.lock"
+                lock_path.write_text(json.dumps({"pid": 12345, "ts": 0}), encoding="utf-8")
+
+                res = coordinate_approved_execution(root, "feat-lock-uncertain", trigger_source="callback")
+                self.assertTrue(res["success"])
+                self.assertTrue(res.get("deduplicated"))
+                self.assertEqual(res.get("terminal_status"), "IN_PROGRESS")
+                self.assertTrue(lock_path.exists())
+
 
 if __name__ == "__main__":
     main()

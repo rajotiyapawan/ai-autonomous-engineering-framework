@@ -1327,7 +1327,8 @@ class ReviewRequestHandler(BaseHTTPRequestHandler):
 
                 for c in pending_comments:
                     submitted_map[f"{plan_sha}:{c['id']}"] = c.get("comment", "")
-                handoff_file.write_text(json.dumps(submitted_map, indent=2), encoding="utf-8")
+                with open(handoff_file, "w", encoding="utf-8", newline="\n") as _hf:
+                    _hf.write(json.dumps(submitted_map, indent=2))
 
                 branch_slug = self.server.work_dir.name
                 plan_rel = f"ai/work/{branch_slug}/plan.md"
