@@ -1250,19 +1250,37 @@ class ReviewRequestHandler(BaseHTTPRequestHandler):
                         code = 409 if dec_err.startswith(("ERR_CONFLICT", "ERR_PLAN_REVIEW_STALE")) else 400
                         self._send_json(code, {"ok": False, "error": dec_err})
                         return
-                    try:
-                        from scripts.schedule_task_dag import sign_manifest_with_user_confirmation
-                        sign_manifest_with_user_confirmation(
-                            work_dir=self.server.work_dir,
-                            interactive=False,
-                            repo_root=self.server.repo_root,
-                            overwrite=False,
-                            branch_slug=self.server.work_dir.name,
-                        )
-                    except Exception as sign_exc:
-                        self._send_json(400, {"ok": False, "error": f"ERR_APPROVAL_SIGNING_FAILED: {sign_exc}"})
-                        return
-                    msg = "Review decision READY_FOR_APPROVAL recorded and approval manifest signed."
+                    manifest_path = self.server.work_dir / ".approval_manifest.json"
+                    manifest_signed = False
+                    already_approved = False
+                    if manifest_path.exists():
+                        try:
+                            from scripts.schedule_task_dag import TaskScheduler
+                            sched = TaskScheduler(self.server.repo_root, self.server.work_dir.name)
+                            _, claim_err = sched.claim_approval_manifest()
+                        except Exception as claim_exc:
+                            self._send_json(400, {"ok": False, "error": f"ERR_APPROVAL_VALIDATION_FAILED: {claim_exc}"})
+                            return
+                        if claim_err:
+                            self._send_json(400, {"ok": False, "error": claim_err})
+                            return
+                        already_approved = True
+                        msg = "Review decision READY_FOR_APPROVAL recorded; existing approval manifest verified."
+                    else:
+                        try:
+                            from scripts.schedule_task_dag import sign_manifest_with_user_confirmation
+                            sign_manifest_with_user_confirmation(
+                                work_dir=self.server.work_dir,
+                                interactive=False,
+                                repo_root=self.server.repo_root,
+                                overwrite=False,
+                                branch_slug=self.server.work_dir.name,
+                            )
+                        except Exception as sign_exc:
+                            self._send_json(400, {"ok": False, "error": f"ERR_APPROVAL_SIGNING_FAILED: {sign_exc}"})
+                            return
+                        manifest_signed = True
+                        msg = "Review decision READY_FOR_APPROVAL recorded and approval manifest signed."
                     self.server.clear_sessions()
                     self._send_json(
                         200,
@@ -1271,7 +1289,8 @@ class ReviewRequestHandler(BaseHTTPRequestHandler):
                             "submitted": True,
                             "decision": decision,
                             "approved": True,
-                            "manifest_signed": True,
+                            "manifest_signed": manifest_signed,
+                            "already_approved": already_approved,
                             "prompt": "",
                             "message": msg,
                         },

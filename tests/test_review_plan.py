@@ -1756,6 +1756,70 @@ vm.runInNewContext(process.env.REVIEW_SCRIPT, sandbox);
             finally:
                 server.shutdown()
 
+    def test_interactive_ready_for_approval_is_idempotent_and_fail_closed(self) -> None:
+        """Repeated READY_FOR_APPROVAL succeeds without overwriting manifest; tampered plan fails closed."""
+        import hashlib
+        import http.cookiejar
+        import shutil
+        import subprocess
+        import threading
+        import urllib.error
+        import urllib.request
+        from scripts.review_plan_ui import ReviewServer
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            repo_src = Path(__file__).resolve().parent.parent
+            shutil.copy(repo_src / "AI_RULES.md", root / "AI_RULES.md")
+            shutil.copy(repo_src / "PLATFORM.md", root / "PLATFORM.md")
+            shutil.copytree(repo_src / "ai" / "core", root / "ai" / "core")
+            work_dir = root / "ai" / "work" / "feat-review"
+            work_dir.mkdir(parents=True)
+            plan_path = work_dir / "plan.md"
+            plan_path.write_text("# Implementation Plan\n\n## 1. Scope\nDetails\n", encoding="utf-8")
+            self.assertEqual(review_plan.main(["init", "--branch-slug", "feat-review", "--repo-root", str(root)]), 0)
+
+            def submit_once():
+                server = ReviewServer(("127.0.0.1", 0), work_dir=work_dir, repo_root=root)
+                t = threading.Thread(target=server.serve_forever, daemon=True)
+                t.start()
+                try:
+                    base = f"http://127.0.0.1:{server.server_address[1]}"
+                    cj = http.cookiejar.CookieJar()
+                    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+                    with opener.open(f"{base}/api/auth/session") as resp:
+                        csrf = json.loads(resp.read().decode())["csrf_token"]
+                    req = urllib.request.Request(
+                        f"{base}/api/submit",
+                        data=json.dumps({"decision": "READY_FOR_APPROVAL"}).encode(),
+                        method="POST",
+                    )
+                    req.add_header("Content-Type", "application/json")
+                    req.add_header("X-CSRF-Token", csrf)
+                    with opener.open(req) as resp:
+                        return resp.status, json.loads(resp.read().decode())
+                finally:
+                    server.shutdown()
+
+            st1, body1 = submit_once()
+            self.assertEqual(st1, 200)
+            self.assertTrue(body1["manifest_signed"])
+            manifest_path = work_dir / ".approval_manifest.json"
+            sha1 = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+
+            st2, body2 = submit_once()
+            self.assertEqual(st2, 200)
+            self.assertTrue(body2["already_approved"])
+            self.assertFalse(body2["manifest_signed"])
+            self.assertEqual(hashlib.sha256(manifest_path.read_bytes()).hexdigest(), sha1)
+
+            plan_path.write_text("# Implementation Plan\n\n## 1. Scope\nTampered\n", encoding="utf-8")
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                submit_once()
+            self.assertIn(ctx.exception.code, (400, 409))
+            self.assertEqual(hashlib.sha256(manifest_path.read_bytes()).hexdigest(), sha1)
+
 
 if __name__ == "__main__":
     unittest.main()
