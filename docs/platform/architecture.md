@@ -1,12 +1,12 @@
-# Engineering Platform v2.2.0 Architecture
+# Engineering Platform v2.3.0 Architecture
 
-This document describes the concrete system architecture, component interactions, and lifecycle invariants of **Engineering Platform v2.2.0** (Universal Core).
+This document describes the concrete system architecture, component interactions, and lifecycle invariants of **Engineering Platform v2.3.0** (Universal Core).
 
 ---
 
 ## 1. System Overview & Core Philosophy
 
-Engineering Platform v2.2.0 is an evidence-backed, contract-driven execution orchestrator for software engineering across any technology stack. It bridges human developer intent and automated AI agent execution through:
+Engineering Platform v2.3.0 is an evidence-backed, contract-driven execution orchestrator for software engineering across any technology stack. It bridges human developer intent and automated AI agent execution through:
 
 1. **Cryptographic Human Authority (SEC-03):** Automated agents cannot self-authorize code implementation. Implementation requires one interactive, IAD-bound human challenge and a durable run claim.
 2. **Repository-Level Worktree Isolation:** Independent subtasks execute in isolated Git worktrees (per `worktree.strategy` in `ai/project/config.json`: sibling `<repo-parent>/<repo-name>-<task-id>` or nested `<nested_dir>/<task-id>`) on dedicated task branches (`worktree/<slug>/<task-id>`), preventing file-system collisions and dirtying of the developer's coordinator root.

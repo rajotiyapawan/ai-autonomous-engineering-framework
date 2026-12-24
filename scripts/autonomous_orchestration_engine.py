@@ -1,7 +1,7 @@
 # Copyright 2026 Pawan Kumar Rajotiya
 # SPDX-License-Identifier: Apache-2.0
 """
-Engineering Platform v2.2.0 — Phase 5 Autonomous End-to-End Orchestration Engine
+Engineering Platform v2.3.0 — Phase 5 Autonomous End-to-End Orchestration Engine
 
 Connects TaskScheduler, AutonomousWorkerRunner, CoordinatorIntegrationRunner,
 CoordinatorVerifier, ExecutionReporter, and WorkspaceCleaner into a unified,

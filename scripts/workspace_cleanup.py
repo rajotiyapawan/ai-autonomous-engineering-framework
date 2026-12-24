@@ -1,7 +1,7 @@
 # Copyright 2026 Pawan Kumar Rajotiya
 # SPDX-License-Identifier: Apache-2.0
 """
-Engineering Platform v2.2.0 — Phase 4 Workspace Cleanup, Worktree Removal, & Execution Reporting Layer
+Engineering Platform v2.3.0 — Phase 4 Workspace Cleanup, Worktree Removal, & Execution Reporting Layer
 
 Implements:
 1. WorkspaceCleanupEvaluator: Evaluates 9-Condition Cleanup Eligibility Predicate with Fine-Grained Ignored-File Path Inspection & Allowlist Policy.

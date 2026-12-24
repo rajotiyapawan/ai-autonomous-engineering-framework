@@ -2,7 +2,7 @@
 # Copyright 2026 Pawan Kumar Rajotiya
 # SPDX-License-Identifier: Apache-2.0
 """
-Platform State & Governance Validator (Engineering Platform v2.2.0)
+Platform State & Governance Validator (Engineering Platform v2.3.0)
 
 Advisory CLI tool to mechanically validate task plans, session handoffs,
 project configuration paths, production approval gates, proof-of-failure evidence,
