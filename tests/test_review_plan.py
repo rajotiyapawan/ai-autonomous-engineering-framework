@@ -519,7 +519,7 @@ Approved once rollback note is added.
             cfg["project"]["default_branch"] = "feat-review"
             cfg["validation_adapters"]["custom_validators"] = []
             (proj_dir / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
-            for doc in ("overview.md", "architecture.md", "conventions.md", "build-and-test.md", "test-blockers.md", "TEST_MOCKING_GUIDE.md"):
+            for doc in ("overview.md", "architecture.md", "conventions.md", "build-and-test.md", "test-blockers.md", "testing-guide.md"):
                 (proj_dir / doc).write_text(f"# {doc}\n", encoding="utf-8")
             (proj_dir / "decisions").mkdir(parents=True, exist_ok=True)
             schemas_dst = root / "ai" / "core" / "schemas"
@@ -1553,7 +1553,7 @@ const sandbox = {
     if (url === "/api/state") return {
       ok: true, status: 200,
       json: async () => ({
-        branch_slug: "pawan_anagile_33265",
+        branch_slug: "feat_sample_review",
         plan_revision: 2,
         decision: "READY_FOR_APPROVAL",
         review_sha256: "sha-1",

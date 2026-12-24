@@ -2990,6 +2990,32 @@ def run_validation(repo_root=None, require_plan=False, phase="post-approval"):
                 plan_content = plan_path.read_text(encoding="utf-8")
             except Exception:
                 pass
+
+            # Interactive file-based plan review validation (preserves legacy Schema v2.1.0 manifests).
+            review_path = work_dir / "plan_review.md"
+            app_manifest_path = work_dir / ".approval_manifest.json"
+            if review_path.exists() or review_path.is_symlink():
+                from scripts.review_plan import validate_plan_review
+                review_res = validate_plan_review(work_dir, root, require_ready=True)
+                if review_res["malformed"]:
+                    all_errors.extend(review_res["errors"])
+                elif not review_res["ok"]:
+                    if phase == "pre-approval":
+                        for err in review_res["errors"]:
+                            _safe_print(f"ℹ️  [Plan Review Pending] {err}")
+                    else:
+                        all_errors.extend(review_res["errors"])
+                else:
+                    _safe_print(f"✅ Plan Review verified: {review_path.relative_to(root)} (READY_FOR_APPROVAL)")
+            elif app_manifest_path.exists():
+                _safe_print(
+                    "ℹ️  [Plan Review] No plan_review.md found alongside existing .approval_manifest.json "
+                    "(legacy pre-review manifest compatibility; new approval attempts require plan_review.md)."
+                )
+            elif phase == "pre-approval":
+                _safe_print(
+                    "ℹ️  [Plan Review] No plan_review.md found yet; run 'python3 -B scripts/review_plan.py init' before approval."
+                )
         else:
             if require_plan:
                 all_errors.append(f"Active task plan required (--require-plan) but missing at {plan_path.relative_to(root)}")

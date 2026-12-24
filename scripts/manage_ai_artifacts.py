@@ -63,6 +63,7 @@ PLATFORM_CONTROL_FILES = {
     "manifest.json",
     ".approval_manifest.json",
     ".baseline_manifest.json",
+    "implementation_approval_document.md",
     ".scheduler_state.json",
     ".scheduler_events.jsonl",
     ".scheduler_state.lock",
@@ -177,6 +178,10 @@ def classify_artifact_type(rel_path):
         return "SUBTASK_PLAN"
     if filename == "plan.md":
         return "PLAN"
+    if filename == "plan_review.md":
+        return "PLAN_REVIEW"
+    if "/reviews/" in rel_path and filename.startswith("plan-rev-") and filename.endswith(".md"):
+        return "PLAN_REVIEW_SNAPSHOT"
     if "/handoffs/" in rel_path and filename.endswith(".md"):
         return "HANDOFF"
     if filename == "telemetry.json":

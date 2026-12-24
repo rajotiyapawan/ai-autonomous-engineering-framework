@@ -590,12 +590,26 @@ class TestConsolidatedApprovalGateAndAuthenticity(unittest.TestCase):
     def test_12_agent_self_signing_fails_closed(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             s = self._setup_subtask(tmpdir, "ST-01")
+            (s.repo_root / "AI_RULES.md").write_text("# AI Rules\n", encoding="utf-8")
+            (s.repo_root / "PLATFORM.md").write_text("# Platform\n", encoding="utf-8")
+            ai_core = s.repo_root / "ai" / "core"
+            ai_core.mkdir(parents=True, exist_ok=True)
+            for name in ("orchestrator.md", "context.md", "safety.md", "production-code.md", "definition-of-done.md"):
+                (ai_core / name).write_text(f"# {name}\n", encoding="utf-8")
+            from scripts.review_plan import init_plan_review
+            review_path, review_err = init_plan_review(s.work_dir, s.repo_root, reviewer="Test Reviewer")
+            self.assertIsNone(review_err)
+            review_path.write_text(
+                review_path.read_text(encoding="utf-8").replace("`PENDING`", "`READY_FOR_APPROVAL`", 1),
+                encoding="utf-8",
+            )
             with self.assertRaises(RuntimeError) as ctx:
                 sign_manifest_with_user_confirmation(
                     s.work_dir,
                     DEFAULT_TEST_SECRET,
                     input_stream=io.StringIO(),
                     output_stream=io.StringIO(),
+                    repo_root=s.repo_root,
                     branch_slug=s.work_dir.name,
                     max_workers=1,
                     run_id="run_12_test"
@@ -1714,6 +1728,13 @@ class TestMandatoryGovernanceContextContract(TestConsolidatedApprovalGateAndAuth
             with tempfile.TemporaryDirectory() as tmpdir:
                 root = Path(tmpdir)
                 work_dir = _seed_repo(root)
+                from scripts.review_plan import init_plan_review
+                review_path, review_err = init_plan_review(work_dir, root, reviewer="Test Reviewer")
+                self.assertIsNone(review_err)
+                review_path.write_text(
+                    review_path.read_text(encoding="utf-8").replace("`PENDING`", "`READY_FOR_APPROVAL`", 1),
+                    encoding="utf-8",
+                )
                 (root / "ai" / "core" / missing_name).unlink()
                 out_buf = io.StringIO()
                 with self.assertRaises(ValueError) as ctx:
@@ -1739,6 +1760,13 @@ class TestMandatoryGovernanceContextContract(TestConsolidatedApprovalGateAndAuth
                 subprocess.run(["git", "config", "user.email", "t@e.com"], cwd=root, check=True, capture_output=True)
                 subprocess.run(["git", "config", "user.name", "T"], cwd=root, check=True, capture_output=True)
                 work_dir = _seed_repo(root)
+                from scripts.review_plan import init_plan_review
+                review_path, review_err = init_plan_review(work_dir, root, reviewer="Test Reviewer")
+                self.assertIsNone(review_err)
+                review_path.write_text(
+                    review_path.read_text(encoding="utf-8").replace("`PENDING`", "`READY_FOR_APPROVAL`", 1),
+                    encoding="utf-8",
+                )
                 subprocess.run(["git", "add", "."], cwd=root, check=True, capture_output=True)
                 subprocess.run(["git", "commit", "-m", "init"], cwd=root, check=True, capture_output=True)
 

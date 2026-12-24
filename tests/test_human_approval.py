@@ -182,6 +182,14 @@ Shared
 `echo ok`
 """
         (st_dir / "plan.md").write_text(st_plan_content, encoding="utf-8")
+
+        from scripts.review_plan import init_plan_review
+        review_path, review_err = init_plan_review(scheduler.work_dir, repo_root, reviewer="Test Reviewer")
+        self.assertIsNone(review_err)
+        review_path.write_text(
+            review_path.read_text(encoding="utf-8").replace("`PENDING`", "`READY_FOR_APPROVAL`", 1),
+            encoding="utf-8",
+        )
         return scheduler
 
     def _create_v2_manifest(self, scheduler, user_secret, ttl_seconds=86400, approved_utc=None, expires_utc=None, nonce=None, approver="User", gov_hash=None):
@@ -2906,6 +2914,13 @@ class TestApprovePlanSinglePrompt(unittest.TestCase):
         work_dir = repo_root / "ai" / "work" / branch_slug
         work_dir.mkdir(parents=True, exist_ok=True)
         (work_dir / "plan.md").write_text("# Plan\n\n## Goal\n- Verify single prompt\n", encoding="utf-8")
+        from scripts.review_plan import init_plan_review
+        review_path, review_err = init_plan_review(work_dir, repo_root, reviewer="Test Reviewer")
+        self.assertIsNone(review_err)
+        review_path.write_text(
+            review_path.read_text(encoding="utf-8").replace("`PENDING`", "`READY_FOR_APPROVAL`", 1),
+            encoding="utf-8",
+        )
         return repo_root, work_dir
 
     def test_single_prompt_accepts_displayed_context_challenge_and_signs_manifest(self):

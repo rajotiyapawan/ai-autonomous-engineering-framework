@@ -251,6 +251,18 @@ Git worktree
         return scheduler
 
     def _approve_subtask(self, scheduler, run_id=None):
+        from scripts.review_plan import init_plan_review
+        from scripts.schedule_task_dag import generate_iad_document
+        generate_iad_document(scheduler.work_dir)
+        review_path = scheduler.work_dir / "plan_review.md"
+        if review_path.exists():
+            review_path.unlink()
+        review_path, review_err = init_plan_review(scheduler.work_dir, scheduler.repo_root, reviewer="Test Reviewer")
+        self.assertIsNone(review_err)
+        review_path.write_text(
+            review_path.read_text(encoding="utf-8").replace("`PENDING`", "`READY_FOR_APPROVAL`", 1),
+            encoding="utf-8",
+        )
         output_stream = io.StringIO()
         sign_manifest_with_user_confirmation(
             work_dir=scheduler.work_dir,
@@ -900,6 +912,15 @@ Git worktree
                 approval_manifest.unlink()
 
             output_stream = io.StringIO()
+            from scripts.review_plan import init_plan_review
+            from scripts.schedule_task_dag import generate_iad_document
+            generate_iad_document(scheduler.work_dir)
+            rp, rerr = init_plan_review(scheduler.work_dir, scheduler.repo_root, reviewer="Test Reviewer")
+            self.assertIsNone(rerr)
+            rp.write_text(
+                rp.read_text(encoding="utf-8").replace("`PENDING`", "`READY_FOR_APPROVAL`", 1),
+                encoding="utf-8",
+            )
             with self.assertRaises(RuntimeError) as ctx:
                 sign_manifest_with_user_confirmation(
                     work_dir=scheduler.work_dir,
