@@ -157,13 +157,14 @@ _INDEX_HTML = """<!DOCTYPE html>
   <div><strong>Interactive Plan Review</strong> <span id="rev-info"></span></div>
   <div>
     <label for="decision-select" style="font-size:12px;opacity:0.85;margin-right:4px">Decision:</label>
-    <select id="decision-select" title="Overall review readiness (never authorizes execution)">
+    <select id="decision-select" onchange="updateSubmitReadiness()" title="Overall review readiness (never authorizes execution)">
       <option value="PENDING">PENDING</option>
       <option value="CHANGES_REQUESTED">CHANGES_REQUESTED</option>
       <option value="READY_FOR_APPROVAL">READY_FOR_APPROVAL</option>
     </select>
     <button onclick="saveDecision()" title="Saves the selected Review Decision to plan_review.md (never authorizes execution)">Save Review Decision</button>
-    <button onclick="submitFeedback()" title="Packages comments into a prompt, copies to clipboard, and invalidates this session">Submit Feedback &amp; Copy to Agent</button>
+    <button id="btn-submit" onclick="submitFeedback()" title="Packages comments into a prompt, copies to clipboard, and invalidates this session">Submit Feedback &amp; Copy to Agent</button>
+    <button class="secondary" id="btn-refresh" onclick="refreshReview()" title="Fetches the latest comments, statuses, and decision from disk">Refresh</button>
     <button class="secondary" onclick="loadDiff()" title="Shows unified diff between the archived snapshot and current plan.md">View Plan Diff</button>
     <button class="secondary" onclick="shutdownServer()" title="Invalidates this review session and stops the local server">Close Review Session</button>
   </div>
@@ -203,12 +204,13 @@ _INDEX_HTML = """<!DOCTYPE html>
       <h4 style="margin-top:0;margin-bottom:6px">Review Decision &amp; Agent Handoff</h4>
       <p class="cta-help" style="margin-bottom:8px"><strong>Pending:</strong> Review in progress. <strong>Changes Requested:</strong> Agent must revise. <strong>Ready for Approval:</strong> Review complete; Model B TTY approval is still required (none of these authorizes implementation).</p>
       <button onclick="submitFeedback()" aria-describedby="submit-help" title="Packages comments into a prompt, copies to clipboard, and invalidates this session">Submit Feedback &amp; Copy to Agent</button>
-      <p id="submit-help" class="cta-help">Packages your comments into a prompt, copies it to your clipboard for pasting into Antigravity chat, and closes &amp; invalidates this review session.</p>
+      <p id="submit-help" class="cta-help">Packages your comments into a prompt, copies it to your clipboard for pasting into your coding agent chat, and closes &amp; invalidates this review session.</p>
     </div>
     <div id="handoff-box" class="card" style="display:none;border-color:#3b82f6;background:#0f172a;color:#f8fafc">
       <h4 id="handoff-title" style="margin-top:0;color:#93c5fd">Feedback Submitted</h4>
       <p id="handoff-msg" style="font-size:13px;color:#e2e8f0"></p>
       <textarea id="handoff-prompt" rows="8" readonly style="width:100%;box-sizing:border-box;display:none;background:#020617;color:#f8fafc;border-color:#475569"></textarea>
+      <button id="handoff-copy" class="secondary" onclick="copyHandoffPrompt()" style="display:none;margin-top:8px">Copy Message</button>
     </div>
     <div id="diff-box" class="card" style="display:none"><h4>Plan Diff</h4><pre id="diff-pre"></pre></div>
     <div id="comments-pane"></div>
@@ -218,6 +220,19 @@ _INDEX_HTML = """<!DOCTYPE html>
 let CSRF_TOKEN = "";
 let STATE = null;
 let selStart = null;
+const REVIEW_UI_BUILD = "33265-diag-1";
+const DIAG_ENABLED = (window.location.search || "").includes("diag=1") || Boolean(window.__REVIEW_DIAG);
+function diagLog(event, detail) {
+  if (DIAG_ENABLED && typeof console !== "undefined") {
+    console.log("[ReviewDiag:" + REVIEW_UI_BUILD + "]", event, detail || {});
+  }
+}
+function diagBox(tag) {
+  const box = document.getElementById("handoff-box");
+  if (!box || !DIAG_ENABLED) return;
+  const rect = box.getBoundingClientRect ? box.getBoundingClientRect() : {};
+  diagLog(tag, { display: box.style.display, rect, rev: STATE && STATE.plan_revision });
+}
 
 function showAuthPanel(message="") {
   document.getElementById("main-layout").style.display = "none";
@@ -327,6 +342,7 @@ async function loadState() {
   STATE = await api("/api/state");
   document.getElementById("rev-info").textContent = "Rev " + (STATE.plan_revision || 1) + " | " + (STATE.decision || "PENDING");
   document.getElementById("decision-select").value = STATE.decision || "PENDING";
+  updateSubmitReadiness();
   const isStale = (STATE.errors || []).some(e => e.includes("ERR_PLAN_REVIEW_STALE"));
   document.getElementById("stale-banner").style.display = isStale ? "block" : "none";
   renderPlan(STATE.plan_lines || []);
@@ -536,7 +552,12 @@ function renderPlan(lines) {
 function renderComments(comments) {
   const pane = document.getElementById("comments-pane");
   pane.innerHTML = "";
-  comments.forEach(c => {
+  const sevRank = { BLOCKING: 0, MAJOR: 1, MINOR: 2, NIT: 3 };
+  const idNum = id => {
+    const m = String(id || "").match(/(\d+)/);
+    return m ? parseInt(m[1], 10) : Number.MAX_SAFE_INTEGER;
+  };
+  const buildCard = c => {
     const card = document.createElement("div");
     card.className = "card";
     const cls = c.status === "OPEN" ? "badge-open" : (c.status === "ADDRESSED" ? "badge-addressed" : "badge-closed");
@@ -553,8 +574,71 @@ function renderComments(comments) {
     card.querySelector("code").textContent = c.target;
     card.children[2].textContent = c.comment;
     if (c.agent_response) card.querySelector(".resp").textContent = "Agent Response: " + c.agent_response;
-    pane.appendChild(card);
-  });
+    return card;
+  };
+  const active = comments
+    .filter(c => c.status === "OPEN" || c.status === "ADDRESSED")
+    .slice()
+    .sort((a, b) => {
+      const sa = sevRank[a.severity] ?? 99;
+      const sb = sevRank[b.severity] ?? 99;
+      if (sa !== sb) return sa - sb;
+      return idNum(a.id) - idNum(b.id);
+    });
+  const history = comments.filter(c => c.status !== "OPEN" && c.status !== "ADDRESSED");
+  active.forEach(c => pane.appendChild(buildCard(c)));
+  if (history.length > 0) {
+    const details = document.createElement("details");
+    details.id = "resolved-history";
+    details.style.marginTop = "12px";
+    const summary = document.createElement("summary");
+    summary.style.cursor = "pointer";
+    summary.style.fontSize = "13px";
+    summary.style.fontWeight = "600";
+    summary.textContent = `Resolved & Historical Comments (${history.length})`;
+    details.appendChild(summary);
+    history.forEach(c => details.appendChild(buildCard(c)));
+    pane.appendChild(details);
+  }
+}
+
+async function refreshReview() {
+  await loadState();
+}
+
+function getUnresolvedComments() {
+  const comments = (STATE && Array.isArray(STATE.comments)) ? STATE.comments : [];
+  return comments.filter(c => c.status === "OPEN" || c.status === "ADDRESSED");
+}
+
+function updateSubmitReadiness() {
+  const btn = document.getElementById("btn-submit");
+  const sel = document.getElementById("decision-select");
+  if (!btn || !sel) return;
+  const unresolved = getUnresolvedComments();
+  if (sel.value === "READY_FOR_APPROVAL" && unresolved.length > 0) {
+    const summary = unresolved.map(c => `${c.id} (${c.status})`).join(", ");
+    btn.disabled = true;
+    btn.title = `Blocked: resolve unresolved comments first (${summary})`;
+  } else {
+    btn.disabled = false;
+    btn.title = "Packages comments into a prompt, copies to clipboard, and invalidates this session";
+  }
+}
+
+async function copyHandoffPrompt() {
+  const ta = document.getElementById("handoff-prompt");
+  const msg = document.getElementById("handoff-msg");
+  if (!ta || !ta.value) return;
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(ta.value);
+      msg.textContent = "Feedback prompt copied to clipboard. Paste it into your coding agent chat. Review session closed and invalidated — you can safely close this browser tab.";
+      return;
+    }
+  } catch (e) {}
+  ta.select();
+  msg.textContent = "Clipboard copy unavailable. Copy the structured prompt below manually and paste it into your coding agent chat (review session closed — you can safely close this tab after copying):";
 }
 
 async function addComment() {
@@ -569,14 +653,34 @@ async function addComment() {
 }
 
 async function setStatus(id, status) {
-  const resolution = document.getElementById("res-" + id).value;
-  await api("/api/comment/status", "POST", { id, status, resolution });
-  await loadState();
+  diagLog("setStatus:click", { id, status, rev: STATE && STATE.plan_revision });
+  const el = document.getElementById("res-" + id);
+  const resolution = el ? el.value : "";
+  try {
+    await api("/api/comment/status", "POST", { id, status, resolution });
+    diagLog("setStatus:ok", { id, status });
+    await loadState();
+  } catch (err) {
+    const box = document.getElementById("handoff-box");
+    document.getElementById("handoff-title").textContent = "Comment Update Blocked";
+    document.getElementById("handoff-msg").textContent = (err && err.message) ? err.message : "Failed to update comment status.";
+    document.getElementById("handoff-prompt").style.display = "none";
+    box.style.display = "block";
+    diagBox("setStatus:err");
+  }
 }
 
 async function saveDecision() {
-  await api("/api/decision", "POST", { decision: document.getElementById("decision-select").value });
-  await loadState();
+  try {
+    await api("/api/decision", "POST", { decision: document.getElementById("decision-select").value });
+    await loadState();
+  } catch (err) {
+    const box = document.getElementById("handoff-box");
+    document.getElementById("handoff-title").textContent = "Decision Update Blocked";
+    document.getElementById("handoff-msg").textContent = (err && err.message) ? err.message : "Failed to update decision.";
+    document.getElementById("handoff-prompt").style.display = "none";
+    box.style.display = "block";
+  }
 }
 
 async function loadDiff() {
@@ -596,11 +700,77 @@ async function shutdownServer() {
 }
 
 async function submitFeedback() {
-  const res = await api("/api/submit", "POST", {});
+  const decision = document.getElementById("decision-select").value;
+  diagLog("submitFeedback:click", { decision, rev: STATE && STATE.plan_revision });
   const box = document.getElementById("handoff-box");
+  const title = document.getElementById("handoff-title");
   const msg = document.getElementById("handoff-msg");
   const ta = document.getElementById("handoff-prompt");
+  const copyBtn = document.getElementById("handoff-copy");
+  const unresolved = getUnresolvedComments();
+  if (decision === "READY_FOR_APPROVAL" && unresolved.length > 0) {
+    box.style.display = "block";
+    title.textContent = "Submission Blocked";
+    msg.textContent = "Cannot submit READY_FOR_APPROVAL while comments are unresolved: " + unresolved.map(c => `${c.id} (${c.status})`).join(", ");
+    ta.style.display = "none";
+    if (copyBtn) copyBtn.style.display = "none";
+    box.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    return;
+  }
+  let res;
+  try {
+    res = await api("/api/submit", "POST", { decision });
+    diagLog("submitFeedback:resp", { ok: res.ok, decision: res.decision });
+  } catch (err) {
+    box.style.display = "block";
+    title.textContent = "Submission Blocked";
+    msg.textContent = (err && err.message) ? err.message : "Submission failed.";
+    ta.style.display = "none";
+    if (copyBtn) copyBtn.style.display = "none";
+    box.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    diagBox("submitFeedback:err");
+    return;
+  }
   box.style.display = "block";
+  box.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  diagBox("submitFeedback:ok");
+  function lockCompletedReviewUI() {
+    document.querySelectorAll("header select, header button, #comments-pane button, #comments-pane input, #c-target, #c-type, #c-sev, #c-text").forEach(el => {
+      if (el && el.id !== "handoff-copy") el.disabled = true;
+    });
+    document.querySelectorAll("button[onclick*='addComment']").forEach(el => { el.disabled = true; });
+  }
+  if (!res.prompt) {
+    title.textContent = "Review submitted successfully. You can safely close this tab.";
+    const branch = (STATE && STATE.branch_slug) ? STATE.branch_slug : "current branch";
+    const rev = (STATE && STATE.plan_revision) ? STATE.plan_revision : "";
+    const confirmText = `Review submitted successfully (READY_FOR_APPROVAL, Branch: ${branch}${rev ? ", Revision: " + rev : ""}). You can safely close this tab.`;
+    ta.value = confirmText;
+    let copied = false;
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(confirmText);
+        copied = true;
+      }
+    } catch (e) {
+      copied = false;
+    }
+    if (copied) {
+      msg.textContent = confirmText + " (Copied to clipboard.)";
+      ta.style.display = "none";
+    } else {
+      msg.textContent = confirmText + " (Clipboard copy unavailable — use Copy Confirmation below.)";
+      ta.style.display = "block";
+    }
+    if (copyBtn) {
+      copyBtn.textContent = "Copy Confirmation";
+      copyBtn.style.display = "inline-block";
+    }
+    lockCompletedReviewUI();
+    return;
+  }
+  title.textContent = "Feedback Submitted — Safe to close this tab.";
+  ta.value = res.prompt;
   let copied = false;
   try {
     if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -611,15 +781,17 @@ async function submitFeedback() {
     copied = false;
   }
   if (copied) {
-    msg.textContent = "Feedback prompt copied to clipboard. Paste it into Antigravity chat. Review session closed and invalidated — you can safely close this browser tab.";
+    msg.textContent = "Feedback prompt copied to clipboard. Paste it into your coding agent chat. Review session closed and invalidated — you can safely close this browser tab.";
     ta.style.display = "none";
   } else {
-    msg.textContent = "Clipboard copy unavailable. Copy the structured prompt below manually and paste it into Antigravity chat (review session closed — you can safely close this tab after copying):";
-    ta.value = res.prompt;
+    msg.textContent = "Clipboard copy unavailable. Copy the structured prompt below manually and paste it into your coding agent chat (review session closed — you can safely close this tab after copying):";
     ta.style.display = "block";
   }
-  document.getElementById("decision-select").disabled = true;
-  document.getElementById("c-text").disabled = true;
+  if (copyBtn) {
+    copyBtn.textContent = "Copy Message";
+    copyBtn.style.display = "inline-block";
+  }
+  lockCompletedReviewUI();
 }
 
 initAuth();
@@ -656,7 +828,7 @@ class ReviewServer(ThreadingHTTPServer):
         self.ttl_seconds = max(1, int(ttl_seconds))
         self.bootstrap_ttl_seconds = b_ttl
         self.created_at = time.monotonic()
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         self._bootstrap_code: Optional[str] = None
         self._bootstrap_expires_at: float = 0.0
         self._bootstrap_used: bool = False
@@ -1024,6 +1196,86 @@ class ReviewRequestHandler(BaseHTTPRequestHandler):
                 if any(e.startswith("ERR_PLAN_REVIEW_STALE") for e in res.get("errors", [])):
                     self._send_json(409, {"ok": False, "error": "; ".join(res.get("errors", []))})
                     return
+                decision = (body.get("decision") or res.get("decision") or "PENDING").strip()
+                review_path = Path(res["review_path"])
+                review_text, _ = _safe_read_utf8(review_path, "plan review")
+                parsed, _ = parse_plan_review(review_text or "")
+                comments = parsed.get("comments", []) if parsed else []
+                handoff_file = self.server.work_dir / ".submitted_comments.json"
+                submitted_map: Dict[str, str] = {}
+                if handoff_file.exists():
+                    try:
+                        loaded = json.loads(handoff_file.read_text(encoding="utf-8"))
+                        if not isinstance(loaded, dict):
+                            raise ValueError("Expected JSON object")
+                        submitted_map = loaded
+                    except Exception as exc:
+                        self._send_json(
+                            500,
+                            {
+                                "ok": False,
+                                "error": f"ERR_HANDOFF_TRACKING_CORRUPT: Corrupted .submitted_comments.json ({exc}).",
+                            },
+                        )
+                        return
+                plan_sha = res.get("current_plan_sha256", "")
+                pending_comments = [
+                    c for c in comments
+                    if c.get("status", "OPEN") in ("OPEN", "PENDING")
+                    and submitted_map.get(f"{plan_sha}:{c['id']}") != c.get("comment", "")
+                ]
+
+                if decision == "READY_FOR_APPROVAL":
+                    unresolved = [
+                        c for c in comments
+                        if c.get("status", "OPEN") in ("OPEN", "ADDRESSED")
+                    ]
+                    if unresolved:
+                        details = ", ".join(f"{c['id']} ({c.get('status', 'OPEN')})" for c in unresolved)
+                        self._send_json(
+                            400,
+                            {
+                                "ok": False,
+                                "error": f"ERR_PLAN_REVIEW_UNRESOLVED_COMMENTS: Resolve all OPEN/ADDRESSED comments before READY_FOR_APPROVAL: {details}.",
+                            },
+                        )
+                        return
+                    _, dec_err = update_review_decision(
+                        self.server.work_dir,
+                        self.server.repo_root,
+                        decision="READY_FOR_APPROVAL",
+                        expected_review_sha256=expected_sha,
+                    )
+                    if dec_err:
+                        code = 409 if dec_err.startswith(("ERR_CONFLICT", "ERR_PLAN_REVIEW_STALE")) else 400
+                        self._send_json(code, {"ok": False, "error": dec_err})
+                        return
+                    msg = (
+                        "Review decision READY_FOR_APPROVAL recorded. "
+                        "Next mandatory step: run Model B TTY approval (scripts/approve_plan.py) before implementation."
+                    )
+                    self.server.clear_sessions()
+                    self._send_json(200, {"ok": True, "submitted": True, "decision": decision, "prompt": "", "message": msg})
+                    threading.Thread(target=self.server.shutdown, daemon=True).start()
+                    return
+
+                if not pending_comments:
+                    self._send_json(
+                        409,
+                        {
+                            "ok": False,
+                            "error": (
+                                "ERR_DUPLICATE_SUBMISSION: No new pending comments to submit for this revision. "
+                                "Add a new comment or select READY_FOR_APPROVAL."
+                            ),
+                        },
+                    )
+                    return
+
+                for c in pending_comments:
+                    submitted_map[f"{plan_sha}:{c['id']}"] = c.get("comment", "")
+                handoff_file.write_text(json.dumps(submitted_map, indent=2), encoding="utf-8")
+
                 branch_slug = self.server.work_dir.name
                 plan_rel = f"ai/work/{branch_slug}/plan.md"
                 lines = [
@@ -1034,17 +1286,10 @@ class ReviewRequestHandler(BaseHTTPRequestHandler):
                     "",
                     "### Submitted Comments",
                 ]
-                review_path = Path(res["review_path"])
-                review_text, _ = _safe_read_utf8(review_path, "plan review")
-                parsed, _ = parse_plan_review(review_text or "")
-                comments = parsed.get("comments", []) if parsed else []
-                if not comments:
-                    lines.append("- (No comments)")
-                else:
-                    for c in comments:
-                        lines.append(
-                            f"- **{c['id']}** [{c['type']} / {c['severity']}] Target: `{c['target']}` — {c['comment']}"
-                        )
+                for c in pending_comments:
+                    lines.append(
+                        f"- **{c['id']}** [{c['type']} / {c['severity']}] Target: `{c['target']}` — {c['comment']}"
+                    )
                 lines.extend([
                     "",
                     "### Required Agent Actions",
@@ -1054,7 +1299,7 @@ class ReviewRequestHandler(BaseHTTPRequestHandler):
                 ])
                 prompt = "\n".join(lines)
             self.server.clear_sessions()
-            self._send_json(200, {"ok": True, "submitted": True, "prompt": prompt})
+            self._send_json(200, {"ok": True, "submitted": True, "decision": decision, "prompt": prompt})
             threading.Thread(target=self.server.shutdown, daemon=True).start()
             return
 

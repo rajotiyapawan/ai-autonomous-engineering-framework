@@ -727,6 +727,39 @@ Add review items below using this structure (remove `- None` when adding comment
     return review_path, None
 
 
+def rebind_plan_review(work_dir: Path, repo_root: Path) -> Tuple[Optional[Path], Optional[str]]:
+    """Re-bind an existing `plan_review.md` to current plan/IAD SHA-256 hashes and increment Plan Revision."""
+    review_path = work_dir / REVIEW_FILENAME
+    if not review_path.exists():
+        return None, f"ERR_PLAN_REVIEW_MISSING: '{review_path}' does not exist. Run 'init' first."
+    text, read_err = _safe_read_utf8(review_path, REVIEW_FILENAME)
+    if read_err or text is None:
+        return None, read_err or "ERR_PLAN_REVIEW_UNREADABLE: Failed to read plan_review.md."
+    parsed, parse_err = parse_plan_review(text)
+    if parse_err or parsed is None:
+        return None, parse_err or "ERR_PLAN_REVIEW_MALFORMED: Failed to parse plan_review.md."
+
+    plan_sha, plan_err = compute_canonical_plan_sha256(work_dir / PLAN_FILENAME)
+    if plan_err or not plan_sha:
+        return None, plan_err or "ERR_PLAN_REVIEW_HASH: Failed to compute current plan hash."
+    iad_sha, iad_err = compute_current_iad_sha256(work_dir)
+    if iad_err or not iad_sha:
+        return None, iad_err or "ERR_PLAN_REVIEW_HASH: Failed to compute current IAD hash."
+
+    new_rev = int(parsed["header"].get("Plan Revision", "1")) + 1
+    now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    updated = re.sub(r"^(-\s+\*\*Plan Revision\*\*:\s*).*$", rf"\g<1>{new_rev}", text, flags=re.MULTILINE)
+    updated = re.sub(r"^(-\s+\*\*Target Plan SHA-256\*\*:\s*).*$", rf"\g<1>`{plan_sha}`", updated, flags=re.MULTILINE)
+    updated = re.sub(r"^(-\s+\*\*Target IAD SHA-256\*\*:\s*).*$", rf"\g<1>`{iad_sha}`", updated, flags=re.MULTILINE)
+    updated = re.sub(r"^(-\s+\*\*Updated UTC\*\*:\s*).*$", rf"\g<1>`{now_utc}`", updated, flags=re.MULTILINE)
+    if parsed["header"].get("Review Decision") == "READY_FOR_APPROVAL":
+        updated = re.sub(r"^(-\s+\*\*Review Decision\*\*:\s*).*$", r"\g<1>`PENDING`", updated, flags=re.MULTILINE)
+    write_err = _atomic_write_utf8(review_path, updated, REVIEW_FILENAME)
+    if write_err:
+        return None, write_err
+    return review_path, None
+
+
 def _list_snapshots(reviews_dir: Path) -> List[Tuple[int, Path]]:
     if not reviews_dir.exists() or _is_symlink_or_reparse_point(reviews_dir):
         return []
@@ -1062,6 +1095,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         p.add_argument("--branch-slug", type=str, default=None, help="Branch slug for ai/work/<branch-slug>/")
 
     p_init = sub.add_parser("init", help="Create plan_review.md bound to current plan/IAD hashes (never overwrites)")
+    p_rebind = sub.add_parser("rebind", help="Re-bind existing plan_review.md to current plan/IAD hashes and increment revision")
+    _add_common(p_rebind)
     _add_common(p_init)
     p_init.add_argument("--reviewer", type=str, default="", help="Initial Reviewer field value")
 
@@ -1133,6 +1168,14 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(diff_text, end="")
         else:
             print("(No differences between snapshot and current plan.md)")
+        return 0
+
+    if args.command == "rebind":
+        rebound, err = rebind_plan_review(work_dir, repo_root)
+        if err:
+            print(f"Error: {err}", file=sys.stderr)
+            return 1
+        print(f"Re-bound plan review: {rebound}")
         return 0
 
     if args.command == "ui":

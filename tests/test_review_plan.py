@@ -1057,12 +1057,23 @@ console.log(out);
                 )
                 self.assertEqual(code_stale, 409)
 
-                # Submit feedback -> returns structured prompt and invalidates session
+                # Resolve C-002 -> must be excluded from prompt, while OPEN C-001 remains included
+                code_res, raw_res = self._req(
+                    port,
+                    "/api/comment/status",
+                    method="POST",
+                    headers={**hdrs, "Content-Type": "application/json", "If-Match": sha3},
+                    body=json.dumps({"id": "C-002", "status": "RESOLVED", "resolution": "Done"}).encode(),
+                )
+                self.assertEqual(code_res, 200)
+                sha4 = json.loads(raw_res)["review_sha256"]
+
+                # Submit feedback -> returns structured prompt with only pending C-001 and invalidates session
                 code_sub, raw_sub = self._req(
                     port,
                     "/api/submit",
                     method="POST",
-                    headers={**hdrs, "Content-Type": "application/json", "If-Match": sha3},
+                    headers={**hdrs, "Content-Type": "application/json", "If-Match": sha4},
                     body=b"{}",
                 )
                 self.assertEqual(code_sub, 200)
@@ -1076,13 +1087,114 @@ console.log(out);
                 self.assertIn("Clarify scope", prompt)
                 self.assertIn("CHANGE_REQUEST", prompt)
                 self.assertIn("# Feat UI Plan", prompt)
-                self.assertIn("C-002", prompt)
-                self.assertIn("Check timeline", prompt)
-                self.assertIn("QUESTION", prompt)
+                self.assertNotIn("C-002", prompt)
+                self.assertNotIn("Check timeline", prompt)
                 self.assertFalse((Path(tmp) / "ai" / "work" / "feat-ui" / ".approval_manifest.json").exists())
                 t.join(timeout=3)
             finally:
                 srv.server_close()
+
+    def test_corrupted_handoff_tracking_fails_closed_and_cross_session_dedup(self) -> None:
+        import tempfile
+        from scripts.review_plan import rebind_plan_review
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # Session 1: add C-001 and submit
+            srv1, t1, _, _ = self._start_server(tmp)
+            work_dir = Path(tmp) / "ai" / "work" / "feat-ui"
+            try:
+                p1 = srv1.server_port
+                h1 = {"X-Review-Token": srv1.token}
+                _, r_st = self._req(p1, "/api/state", headers=h1)
+                sha = json.loads(r_st)["review_sha256"]
+                _, r_c = self._req(
+                    p1, "/api/comment", method="POST",
+                    headers={**h1, "Content-Type": "application/json", "If-Match": sha},
+                    body=json.dumps({"target": "# Feat UI Plan", "type": "CHANGE_REQUEST", "severity": "BLOCKING", "comment": "First"}).encode(),
+                )
+                sha = json.loads(r_c)["review_sha256"]
+                code_sub, _ = self._req(p1, "/api/submit", method="POST", headers={**h1, "Content-Type": "application/json", "If-Match": sha}, body=b"{}")
+                self.assertEqual(code_sub, 200)
+                t1.join(timeout=3)
+            finally:
+                srv1.server_close()
+
+            # Session 2: same plan SHA -> duplicate submission rejected (409 ERR_DUPLICATE_SUBMISSION)
+            srv2, t2, _, _ = self._start_server(tmp)
+            try:
+                p2 = srv2.server_port
+                h2 = {"X-Review-Token": srv2.token}
+                _, r_st2 = self._req(p2, "/api/state", headers=h2)
+                sha2 = json.loads(r_st2)["review_sha256"]
+                code_dup, raw_dup = self._req(p2, "/api/submit", method="POST", headers={**h2, "Content-Type": "application/json", "If-Match": sha2}, body=b"{}")
+                self.assertEqual(code_dup, 409)
+                self.assertIn("ERR_DUPLICATE_SUBMISSION", raw_dup)
+                # Corrupted .submitted_comments.json fails closed (500 ERR_HANDOFF_TRACKING_CORRUPT)
+                (work_dir / ".submitted_comments.json").write_text("{corrupt", encoding="utf-8")
+                code_cor, raw_cor = self._req(p2, "/api/submit", method="POST", headers={**h2, "Content-Type": "application/json", "If-Match": sha2}, body=b"{}")
+                self.assertEqual(code_cor, 500)
+                self.assertIn("ERR_HANDOFF_TRACKING_CORRUPT", raw_cor)
+                self.assertEqual((work_dir / ".submitted_comments.json").read_text(encoding="utf-8"), "{corrupt")
+            finally:
+                srv2.shutdown()
+                srv2.server_close()
+                t2.join(timeout=3)
+
+            # Rebind preserves .submitted_comments.json
+            (work_dir / "plan.md").write_text("# Feat UI Plan\n\nUpdated.\n", encoding="utf-8")
+            _, err = rebind_plan_review(work_dir, Path(tmp))
+            self.assertIsNone(err)
+            self.assertTrue((work_dir / ".submitted_comments.json").exists())
+
+    def test_frontend_resolve_and_submit_notifications(self) -> None:
+        import shutil
+        import subprocess
+        from scripts.review_plan_ui import _INDEX_HTML
+
+        if not shutil.which("node"):
+            self.skipTest("node not available")
+        js_start = _INDEX_HTML.index("let CSRF_TOKEN =")
+        js_end = _INDEX_HTML.index("</script>")
+        js_code = _INDEX_HTML[js_start:js_end].replace("initAuth();", "")
+        harness = f"""
+const els = {{}};
+function getEl(id) {{
+  if (!els[id]) {{
+    els[id] = {{ id, value: "", textContent: "", innerHTML: "", disabled: false, style: {{ display: "none" }}, children: [], appendChild(c){{this.children.push(c);}}, scrollIntoView(){{}} }};
+  }}
+  return els[id];
+}}
+global.document = {{ createElement: (t) => ({{ tag: t, className: "", innerHTML: "", children: [], style: {{}}, appendChild(c){{this.children.push(c);}}, querySelector(){{return getEl("q");}} }}), getElementById: getEl, querySelectorAll: () => [] }};
+global.window = {{ location: {{ hash: "" }}, history: {{ replaceState(){{}} }} }};
+global.alert = () => {{}};
+global.navigator = {{ clipboard: {{ writeText: async () => {{}} }} }};
+let nextResp = {{ ok: true, status: 200, data: {{}} }};
+global.fetch = async (url, opts) => ({{ ok: nextResp.ok, status: nextResp.status, json: async () => nextResp.data }});
+{js_code}
+(async () => {{
+  STATE = {{ review_sha256: "abc" }};
+  // 1. setStatus 400 -> visible error
+  getEl("res-C-001").value = "";
+  nextResp = {{ ok: false, status: 400, data: {{ error: "ERR_RATIONALE" }} }};
+  await setStatus("C-001", "RESOLVED");
+  if (getEl("handoff-box").style.display !== "block" || getEl("handoff-msg").textContent !== "ERR_RATIONALE") process.exit(2);
+
+  // 2. submitFeedback READY_FOR_APPROVAL 400 -> visible error
+  getEl("decision-select").value = "READY_FOR_APPROVAL";
+  nextResp = {{ ok: false, status: 400, data: {{ error: "ERR_UNRESOLVED" }} }};
+  await submitFeedback();
+  if (getEl("handoff-box").style.display !== "block" || getEl("handoff-msg").textContent !== "ERR_UNRESOLVED") process.exit(3);
+
+  // 3. submitFeedback READY_FOR_APPROVAL 200 -> visible approval message
+  nextResp = {{ ok: true, status: 200, data: {{ ok: true, prompt: "", message: "Model B required" }} }};
+  await submitFeedback();
+  if (!getEl("handoff-title").textContent.includes("Review submitted successfully. You can safely close this tab.") || !getEl("handoff-msg").textContent.includes("READY_FOR_APPROVAL")) process.exit(4);
+  console.log("FRONTEND_DOM_PASS");
+}})();
+"""
+        proc = subprocess.run(["node"], input=harness, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("FRONTEND_DOM_PASS", proc.stdout)
 
     def test_bootstrap_concurrency_expiry_lockout_and_manual_fallback(self) -> None:
         import concurrent.futures
@@ -1237,6 +1349,343 @@ console.log(out);
             self.assertEqual(rc, 0)
             mock_open.assert_not_called()
             self.assertIn("Open Interactive Review: http://127.0.0.1:", out_no_open.getvalue())
+
+    def test_ux_refresh_approval_blocking_ordering_and_clipboard_fallback(self) -> None:
+        """Frontend DOM harness: refresh preserves draft, ordering, approval blocking, and clipboard fallback."""
+        import shutil
+        import subprocess
+
+        if not shutil.which("node"):
+            self.skipTest("node is not installed")
+
+        html = Path("scripts/review_plan_ui.py").read_text(encoding="utf-8")
+        m = re.search(r"<script>(.*?)</script>", html, re.S)
+        self.assertIsNotNone(m)
+        script = m.group(1)
+
+        js_harness = r"""
+const assert = require("assert");
+const vm = require("vm");
+
+function makeEl(id, tag = "div") {
+  const el = {
+    id,
+    tagName: tag.toUpperCase(),
+    value: "",
+    textContent: "",
+    innerHTML: "",
+    disabled: false,
+    title: "",
+    className: "",
+    style: { display: "" },
+    children: [],
+    set innerHTML(v) { this._html = v; if (String(v).includes("badge")) this.children = [makeEl(), makeEl(), makeEl()]; },
+    get innerHTML() { return this._html || ""; },
+    appendChild(child) { this.children.push(child); return child; },
+    querySelector(sel) {
+      if (sel === "code") return makeEl("", "code");
+      if (sel === ".resp") return makeEl("", "div");
+      return null;
+    },
+    scrollIntoView() {},
+    select() {},
+  };
+  return el;
+}
+
+const elements = {};
+for (const [id, tag] of [
+  ["rev-info", "span"], ["decision-select", "select"], ["btn-submit", "button"],
+  ["btn-refresh", "button"], ["stale-banner", "div"], ["auth-panel", "div"],
+  ["main-layout", "div"], ["plan-md", "div"], ["comments-pane", "div"],
+  ["c-target", "input"], ["c-type", "select"], ["c-sev", "select"], ["c-text", "textarea"],
+  ["handoff-box", "div"], ["handoff-title", "h4"], ["handoff-msg", "p"],
+  ["handoff-prompt", "textarea"], ["handoff-copy", "button"],
+]) {
+  elements[id] = makeEl(id, tag);
+}
+
+let mockState = {
+  plan_revision: 2,
+  decision: "READY_FOR_APPROVAL",
+  review_sha256: "sha-1",
+  plan_markdown: "# Plan\n",
+  stale: false,
+  comments: [
+    { id: "C-001", status: "RESOLVED", severity: "BLOCKING", type: "CHANGE_REQUEST", target: "# Plan", comment: "old resolved" },
+    { id: "C-002", status: "OPEN", severity: "MINOR", type: "QUESTION", target: "# Plan", comment: "minor open" },
+    { id: "C-003", status: "ADDRESSED", severity: "BLOCKING", type: "CHANGE_REQUEST", target: "# Plan", comment: "blocking addressed" },
+    { id: "C-004", status: "DEFERRED", severity: "NIT", type: "CONCERN", target: "# Plan", comment: "deferred item" },
+  ],
+};
+
+let submitResponse = { ok: true, decision: "CHANGES_REQUESTED", prompt: "PROMPT_BODY" };
+
+const sandbox = {
+  console,
+  URLSearchParams,
+  window: { location: { hash: "", pathname: "/" }, history: { replaceState() {} } },
+  document: {
+    getElementById: (id) => elements[id] || (elements[id] = makeEl(id)),
+    createElement: (tag) => makeEl("", tag),
+    querySelectorAll: () => [],
+  },
+  navigator: {
+    clipboard: { writeText: async () => { throw new Error("clipboard denied"); } },
+  },
+  fetch: async (url, opts) => {
+    if (url === "/api/auth/session") return { ok: true, status: 200, json: async () => ({ csrf_token: "csrf-1" }) };
+    if (url === "/api/state") return { ok: true, status: 200, json: async () => mockState };
+    if (url === "/api/submit") return { ok: true, status: 200, json: async () => submitResponse };
+    return { ok: true, status: 200, json: async () => ({}) };
+  },
+  alert: () => {},
+  setTimeout,
+  clearTimeout,
+};
+
+vm.runInNewContext(process.env.REVIEW_SCRIPT, sandbox);
+
+(async () => {
+  await new Promise(r => setTimeout(r, 20));
+  // 1. Ordering: active OPEN/ADDRESSED first sorted by severity (C-003 BLOCKING before C-002 MINOR), then collapsed history
+  const paneChildren = elements["comments-pane"].children;
+  assert.strictEqual(paneChildren.length, 3);
+  assert.ok(paneChildren[0].innerHTML.includes("C-003"));
+  assert.ok(paneChildren[1].innerHTML.includes("C-002"));
+  assert.strictEqual(paneChildren[2].tagName, "DETAILS");
+  assert.strictEqual(paneChildren[2].id, "resolved-history");
+  assert.strictEqual(paneChildren[2].children.length, 3); // summary + C-001 + C-004
+
+  // 2. Approval blocking: READY_FOR_APPROVAL disables #btn-submit with IDs & statuses
+  assert.strictEqual(elements["btn-submit"].disabled, true);
+  assert.ok(elements["btn-submit"].title.includes("C-002 (OPEN)"));
+  assert.ok(elements["btn-submit"].title.includes("C-003 (ADDRESSED)"));
+
+  // 3. Refresh preserves draft comment and picks up external comment
+  elements["c-text"].value = "unsaved draft";
+  mockState.comments.push({ id: "C-005", status: "OPEN", severity: "MAJOR", type: "CONCERN", target: "# Plan", comment: "external" });
+  await sandbox.refreshReview();
+  assert.strictEqual(elements["c-text"].value, "unsaved draft");
+  assert.ok(elements["comments-pane"].children.some(c => c.innerHTML && c.innerHTML.includes("C-005")));
+
+  // 4. Clipboard fallback on CHANGES_REQUESTED keeps visible confirmation, prompt, and Copy button
+  elements["decision-select"].value = "CHANGES_REQUESTED";
+  sandbox.updateSubmitReadiness();
+  assert.strictEqual(elements["btn-submit"].disabled, false);
+  await sandbox.submitFeedback();
+  assert.strictEqual(elements["handoff-box"].style.display, "block");
+  assert.strictEqual(elements["handoff-prompt"].value, "PROMPT_BODY");
+  assert.strictEqual(elements["handoff-prompt"].style.display, "block");
+  assert.strictEqual(elements["handoff-copy"].style.display, "inline-block");
+})().catch(err => { console.error(err); process.exit(1); });
+"""
+        env = dict(os.environ, REVIEW_SCRIPT=script)
+        proc = subprocess.run(["node", "-e", js_harness], env=env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(proc.returncode, 0, msg=f"Node harness failed:\n{proc.stdout}\n{proc.stderr}")
+
+    def test_ready_for_approval_clipboard_and_completed_ui_lock(self) -> None:
+        """Successful READY_FOR_APPROVAL copies confirmation, locks mutation controls, and retains Copy Confirmation."""
+        import shutil
+        import subprocess
+
+        if not shutil.which("node"):
+            self.skipTest("node is not installed")
+
+        html = Path("scripts/review_plan_ui.py").read_text(encoding="utf-8")
+        m = re.search(r"<script>(.*?)</script>", html, re.S)
+        self.assertIsNotNone(m)
+        script = m.group(1)
+
+        js_harness = r"""
+const assert = require("assert");
+const vm = require("vm");
+
+function makeEl(id, tag = "div") {
+  return {
+    id,
+    tagName: tag.toUpperCase(),
+    value: "",
+    textContent: "",
+    disabled: false,
+    title: "",
+    style: { display: "" },
+    children: [],
+    set innerHTML(v) { this._html = v; if (String(v).includes("badge")) this.children = [makeEl(), makeEl(), makeEl()]; },
+    get innerHTML() { return this._html || ""; },
+    appendChild(child) { this.children.push(child); return child; },
+    querySelector() { return makeEl("", "code"); },
+    scrollIntoView() {},
+    select() {},
+  };
+}
+
+const elements = {};
+for (const [id, tag] of [
+  ["rev-info", "span"], ["decision-select", "select"], ["btn-submit", "button"],
+  ["btn-refresh", "button"], ["stale-banner", "div"], ["auth-panel", "div"],
+  ["main-layout", "div"], ["plan-md", "div"], ["comments-pane", "div"],
+  ["c-target", "input"], ["c-type", "select"], ["c-sev", "select"], ["c-text", "textarea"],
+  ["handoff-box", "div"], ["handoff-title", "h4"], ["handoff-msg", "p"],
+  ["handoff-prompt", "textarea"], ["handoff-copy", "button"],
+]) {
+  elements[id] = makeEl(id, tag);
+}
+
+let copiedText = "";
+const sandbox = {
+  console,
+  URLSearchParams,
+  window: { location: { hash: "", pathname: "/" }, history: { replaceState() {} } },
+  document: {
+    getElementById: (id) => elements[id] || (elements[id] = makeEl(id)),
+    createElement: (tag) => makeEl("", tag),
+    querySelectorAll: (sel) => {
+      if (sel.includes("header")) return [elements["decision-select"], elements["btn-submit"], elements["btn-refresh"], elements["c-text"]];
+      return [];
+    },
+  },
+  navigator: {
+    clipboard: { writeText: async (txt) => { copiedText = txt; } },
+  },
+  fetch: async (url) => {
+    if (url === "/api/auth/session") return { ok: true, status: 200, json: async () => ({ csrf_token: "csrf-1" }) };
+    if (url === "/api/state") return {
+      ok: true, status: 200,
+      json: async () => ({
+        branch_slug: "pawan_anagile_33265",
+        plan_revision: 2,
+        decision: "READY_FOR_APPROVAL",
+        review_sha256: "sha-1",
+        plan_markdown: "# Plan\n",
+        stale: false,
+        comments: [{ id: "C-001", status: "RESOLVED", severity: "BLOCKING", type: "CHANGE_REQUEST", target: "# Plan", comment: "done" }],
+      }),
+    };
+    if (url === "/api/submit") return {
+      ok: true, status: 200,
+      json: async () => ({ ok: true, decision: "READY_FOR_APPROVAL", prompt: "", message: "Review decision READY_FOR_APPROVAL recorded." }),
+    };
+    return { ok: true, status: 200, json: async () => ({}) };
+  },
+  alert: () => {},
+  setTimeout,
+  clearTimeout,
+};
+
+vm.runInNewContext(process.env.REVIEW_SCRIPT, sandbox);
+
+(async () => {
+  await new Promise(r => setTimeout(r, 20));
+  await sandbox.submitFeedback();
+  assert.strictEqual(elements["handoff-title"].textContent, "Review submitted successfully. You can safely close this tab.");
+  assert.ok(copiedText.includes("READY_FOR_APPROVAL"));
+  assert.ok(copiedText.includes("Review submitted successfully"));
+  assert.ok(!copiedText.includes("Model B"));
+  assert.ok(!copiedText.includes("approve_plan.py"));
+  assert.strictEqual(elements["handoff-copy"].textContent, "Copy Confirmation");
+  assert.strictEqual(elements["handoff-copy"].style.display, "inline-block");
+  assert.strictEqual(elements["decision-select"].disabled, true);
+  assert.strictEqual(elements["btn-submit"].disabled, true);
+  assert.strictEqual(elements["btn-refresh"].disabled, true);
+  assert.strictEqual(elements["c-text"].disabled, true);
+  assert.strictEqual(elements["handoff-copy"].disabled, false);
+})().catch(err => { console.error(err); process.exit(1); });
+"""
+        env = dict(os.environ, REVIEW_SCRIPT=script)
+        proc = subprocess.run(["node", "-e", js_harness], env=env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(proc.returncode, 0, msg=f"Node harness failed:\n{proc.stdout}\n{proc.stderr}")
+
+    def test_backend_approval_blocking_preserves_session_and_resolving_enables_submit(self) -> None:
+        """Backend rejects READY_FOR_APPROVAL with ADDRESSED comment without invalidating session; resolving enables submit."""
+        import http.cookiejar
+        import shutil
+        import threading
+        import urllib.error
+        import urllib.request
+        from scripts.review_plan_ui import ReviewServer
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work_dir = root / "ai" / "work" / "feat-review"
+            work_dir.mkdir(parents=True)
+            (work_dir / "plan.md").write_text("# Implementation Plan\n\n## 1. Scope\nDetails\n", encoding="utf-8")
+            self.assertEqual(review_plan.main(["init", "--branch-slug", "feat-review", "--repo-root", str(root)]), 0)
+            _, err = review_plan.upsert_comment(
+                work_dir,
+                root,
+                target="# Implementation Plan",
+                comment_type="CHANGE_REQUEST",
+                severity="BLOCKING",
+                comment_text="Need clarification",
+                status="ADDRESSED",
+                agent_response="Clarified.",
+            )
+            self.assertIsNone(err)
+
+            server = ReviewServer(("127.0.0.1", 0), work_dir=work_dir, repo_root=root)
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            try:
+                base = f"http://127.0.0.1:{server.server_address[1]}"
+                cj = http.cookiejar.CookieJar()
+                opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+
+                with opener.open(f"{base}/api/auth/session") as resp:
+                    csrf = json.loads(resp.read().decode())["csrf_token"]
+
+                # Attempt READY_FOR_APPROVAL while C-003 is ADDRESSED -> 400
+                req = urllib.request.Request(
+                    f"{base}/api/submit",
+                    data=json.dumps({"decision": "READY_FOR_APPROVAL"}).encode(),
+                    method="POST",
+                )
+                req.add_header("Content-Type", "application/json")
+                req.add_header("X-CSRF-Token", csrf)
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    opener.open(req)
+                self.assertIn(ctx.exception.code, (400, 409))
+                err_body = json.loads(ctx.exception.read().decode())
+                self.assertIn("C-001", err_body["error"])
+
+                # Session must still be valid: resolve C-001 -> 200
+                req_res = urllib.request.Request(
+                    f"{base}/api/comment/status",
+                    data=json.dumps({"id": "C-001", "status": "RESOLVED", "resolution": "Verified"}).encode(),
+                    method="POST",
+                )
+                req_res.add_header("Content-Type", "application/json")
+                req_res.add_header("X-CSRF-Token", csrf)
+                with opener.open(req_res) as resp:
+                    self.assertEqual(resp.status, 200)
+
+                # Now READY_FOR_APPROVAL succeeds -> 200 with Model B instruction and no prompt
+                req_ok = urllib.request.Request(
+                    f"{base}/api/submit",
+                    data=json.dumps({"decision": "READY_FOR_APPROVAL"}).encode(),
+                    method="POST",
+                )
+                req_ok.add_header("Content-Type", "application/json")
+                req_ok.add_header("X-CSRF-Token", csrf)
+                try:
+                    with opener.open(req_ok) as resp:
+                        self.assertEqual(resp.status, 200)
+                        body = json.loads(resp.read().decode())
+                        self.assertTrue(body["ok"])
+                        self.assertEqual(body["prompt"], "")
+                        self.assertIn("approve_plan.py", body["message"])
+                except urllib.error.HTTPError as e:
+                    self.fail(f"Expected 200, got {e.code}: {e.read().decode()}")
+            finally:
+                server.shutdown()
+
+    def test_no_hardcoded_antigravity_in_review_ui(self) -> None:
+        """Review UI and CLI must use neutral 'your coding agent' wording with no hardcoded Antigravity."""
+        ui_text = Path("scripts/review_plan_ui.py").read_text(encoding="utf-8")
+        cli_text = Path("scripts/review_plan.py").read_text(encoding="utf-8")
+        self.assertNotIn("Antigravity", ui_text)
+        self.assertNotIn("Antigravity", cli_text)
+        self.assertIn("your coding agent", ui_text)
 
 
 if __name__ == "__main__":
