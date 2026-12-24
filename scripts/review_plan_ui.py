@@ -1250,12 +1250,32 @@ class ReviewRequestHandler(BaseHTTPRequestHandler):
                         code = 409 if dec_err.startswith(("ERR_CONFLICT", "ERR_PLAN_REVIEW_STALE")) else 400
                         self._send_json(code, {"ok": False, "error": dec_err})
                         return
-                    msg = (
-                        "Review decision READY_FOR_APPROVAL recorded. "
-                        "Next mandatory step: run Model B TTY approval (scripts/approve_plan.py) before implementation."
-                    )
+                    try:
+                        from scripts.schedule_task_dag import sign_manifest_with_user_confirmation
+                        sign_manifest_with_user_confirmation(
+                            work_dir=self.server.work_dir,
+                            interactive=False,
+                            repo_root=self.server.repo_root,
+                            overwrite=False,
+                            branch_slug=self.server.work_dir.name,
+                        )
+                    except Exception as sign_exc:
+                        self._send_json(400, {"ok": False, "error": f"ERR_APPROVAL_SIGNING_FAILED: {sign_exc}"})
+                        return
+                    msg = "Review decision READY_FOR_APPROVAL recorded and approval manifest signed."
                     self.server.clear_sessions()
-                    self._send_json(200, {"ok": True, "submitted": True, "decision": decision, "prompt": "", "message": msg})
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "submitted": True,
+                            "decision": decision,
+                            "approved": True,
+                            "manifest_signed": True,
+                            "prompt": "",
+                            "message": msg,
+                        },
+                    )
                     threading.Thread(target=self.server.shutdown, daemon=True).start()
                     return
 

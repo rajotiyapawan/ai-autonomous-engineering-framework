@@ -1607,6 +1607,11 @@ vm.runInNewContext(process.env.REVIEW_SCRIPT, sandbox);
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            repo_src = Path(__file__).resolve().parent.parent
+            shutil.copy(repo_src / "AI_RULES.md", root / "AI_RULES.md")
+            shutil.copy(repo_src / "PLATFORM.md", root / "PLATFORM.md")
+            shutil.copytree(repo_src / "ai" / "core", root / "ai" / "core")
             work_dir = root / "ai" / "work" / "feat-review"
             work_dir.mkdir(parents=True)
             (work_dir / "plan.md").write_text("# Implementation Plan\n\n## 1. Scope\nDetails\n", encoding="utf-8")
@@ -1673,7 +1678,7 @@ vm.runInNewContext(process.env.REVIEW_SCRIPT, sandbox);
                         body = json.loads(resp.read().decode())
                         self.assertTrue(body["ok"])
                         self.assertEqual(body["prompt"], "")
-                        self.assertIn("approve_plan.py", body["message"])
+                        self.assertIn("approval manifest signed", body["message"])
                 except urllib.error.HTTPError as e:
                     self.fail(f"Expected 200, got {e.code}: {e.read().decode()}")
             finally:
@@ -1686,6 +1691,70 @@ vm.runInNewContext(process.env.REVIEW_SCRIPT, sandbox);
         self.assertNotIn("Antigravity", ui_text)
         self.assertNotIn("Antigravity", cli_text)
         self.assertIn("your coding agent", ui_text)
+
+    def test_interactive_ready_for_approval_signs_manifest_once(self) -> None:
+        """Interactive READY_FOR_APPROVAL signs .approval_manifest.json once, enabling claim without approve_plan.py."""
+        import http.cookiejar
+        import shutil
+        import subprocess
+        import threading
+        import urllib.error
+        import urllib.request
+        from scripts.review_plan_ui import ReviewServer
+        from scripts.schedule_task_dag import TaskScheduler
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            repo_src = Path(__file__).resolve().parent.parent
+            shutil.copy(repo_src / "AI_RULES.md", root / "AI_RULES.md")
+            shutil.copy(repo_src / "PLATFORM.md", root / "PLATFORM.md")
+            shutil.copytree(repo_src / "ai" / "core", root / "ai" / "core")
+            work_dir = root / "ai" / "work" / "feat-review"
+            work_dir.mkdir(parents=True)
+            plan_path = work_dir / "plan.md"
+            plan_path.write_text("# Implementation Plan\n\n## 1. Scope\nDetails\n", encoding="utf-8")
+            self.assertEqual(review_plan.main(["init", "--branch-slug", "feat-review", "--repo-root", str(root)]), 0)
+
+            server = ReviewServer(("127.0.0.1", 0), work_dir=work_dir, repo_root=root)
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            try:
+                base = f"http://127.0.0.1:{server.server_address[1]}"
+                cj = http.cookiejar.CookieJar()
+                opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+                with opener.open(f"{base}/api/auth/session") as resp:
+                    csrf = json.loads(resp.read().decode())["csrf_token"]
+
+                req = urllib.request.Request(
+                    f"{base}/api/submit",
+                    data=json.dumps({"decision": "READY_FOR_APPROVAL"}).encode(),
+                    method="POST",
+                )
+                req.add_header("Content-Type", "application/json")
+                req.add_header("X-CSRF-Token", csrf)
+                with opener.open(req) as resp:
+                    self.assertEqual(resp.status, 200)
+                    body = json.loads(resp.read().decode())
+                    self.assertTrue(body["ok"])
+                    self.assertTrue(body["approved"])
+                    self.assertTrue(body["manifest_signed"])
+
+                manifest_path = work_dir / ".approval_manifest.json"
+                self.assertTrue(manifest_path.exists())
+
+                # Orchestrator scheduler claims the signed manifest without approve_plan.py
+                sched = TaskScheduler(root, "feat-review")
+                _, claim_err = sched.claim_approval_manifest()
+                self.assertIsNone(claim_err)
+
+                # Negative: modifying plan.md after interactive approval fails closed
+                plan_path.write_text("# Implementation Plan\n\n## 1. Scope\nTampered\n", encoding="utf-8")
+                sched2 = TaskScheduler(root, "feat-review")
+                _, tampered_err = sched2.claim_approval_manifest()
+                self.assertIsNotNone(tampered_err)
+            finally:
+                server.shutdown()
 
 
 if __name__ == "__main__":
