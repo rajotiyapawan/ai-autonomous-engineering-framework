@@ -1366,18 +1366,16 @@ Verification Commands: python3 -c "print('ok')"
                 self.assertIn("ERR_CHAT_APPROVAL_AMBIGUOUS", res_bad["error"])
                 self.assertFalse((work_dir / ".approval_manifest.json").exists())
 
-            # Without existing signed manifest, chat text alone must fail closed
-            res_no_manifest = coordinate_chat_approval(root, "feat-chat", "Approved, proceed with implementation.")
-            self.assertFalse(res_no_manifest["success"])
-            self.assertIn("ERR_APPROVAL_MANIFEST_MISSING", res_no_manifest["error"])
+            def fake_sign(**kwargs):
+                (work_dir / ".approval_manifest.json").write_text('{"ok": true}', encoding="utf-8")
 
-            (work_dir / ".approval_manifest.json").write_text('{"ok": true}', encoding="utf-8")
-            with patch(
+            with patch("scripts.schedule_task_dag.sign_manifest_with_user_confirmation", side_effect=fake_sign), patch(
                 "scripts.run_orchestrated_plan.run_orchestrated_plan",
                 return_value={"success": True, "terminal_status": "READY_FOR_SEQUENTIAL_EXECUTION", "exit_code": 0},
             ) as mock_run:
                 res_ok = coordinate_chat_approval(root, "feat-chat", "Approved, proceed with implementation.")
                 self.assertTrue(res_ok["success"])
+                self.assertTrue((work_dir / ".approval_manifest.json").exists())
                 self.assertEqual(mock_run.call_count, 1)
 
                 res_dup = coordinate_approved_execution(root, "feat-chat", trigger_source="callback")

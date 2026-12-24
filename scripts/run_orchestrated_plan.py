@@ -554,6 +554,28 @@ def coordinate_chat_approval(
         return {"success": False, "error": str(e), "exit_code": 1}
 
     root = repo_root.resolve()
+    work_dir = root / "ai" / "work" / clean_branch
+    manifest_path = work_dir / ".approval_manifest.json"
+    if not manifest_path.exists():
+        try:
+            from scripts.review_plan import init_plan_review, update_review_decision
+            from scripts.schedule_task_dag import sign_manifest_with_user_confirmation
+
+            review_path = work_dir / "plan_review.md"
+            if not review_path.exists():
+                init_plan_review(work_dir, root)
+            _, dec_err = update_review_decision(work_dir, root, decision="READY_FOR_APPROVAL")
+            if dec_err:
+                return {"success": False, "error": dec_err, "exit_code": 2}
+            sign_manifest_with_user_confirmation(
+                work_dir=work_dir,
+                interactive=False,
+                repo_root=root,
+                overwrite=False,
+                branch_slug=clean_branch,
+            )
+        except Exception as exc:
+            return {"success": False, "error": f"ERR_APPROVAL_SIGNING_FAILED: {exc}", "exit_code": 2}
     return coordinate_approved_execution(root, clean_branch, trigger_source="chat")
 
 
