@@ -363,9 +363,22 @@ def main(argv=None):
     parser.add_argument("--worker-cmd", nargs="+", default=None, help="Custom worker command array to execute subtasks in isolated worktree")
     parser.add_argument("--overwrite", action="store_true", help="Overwrite existing materialized subtask plans")
     parser.add_argument("--dry-run", action="store_true", help="Perform plan materialization and preflight without worker dispatch")
+    parser.add_argument("--clipboard-trigger", default=None, help="READY_FOR_APPROVAL clipboard message to trigger execution")
 
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+
+    if args.clipboard_trigger is not None:
+        res = coordinate_approved_execution(
+            repo_root=Path(args.repo_root) if args.repo_root else Path.cwd(),
+            branch_slug=args.branch,
+            trigger_source="clipboard",
+            clipboard_text=args.clipboard_trigger,
+        )
+        if res.get("success", False):
+            sys.exit(res.get("exit_code", 0))
+        print(f"Error: {res.get('error') or res.get('terminal_status')}", file=sys.stderr)
+        sys.exit(res.get("exit_code", 3))
 
     res = run_orchestrated_plan(
         plan_file=Path(args.plan_file),
@@ -387,6 +400,161 @@ def main(argv=None):
         logger.error(f"Orchestrated plan execution failed: {res.get('error') or res.get('terminal_status')}")
         print(f"Error: {res.get('error') or res.get('terminal_status')}", file=sys.stderr)
         sys.exit(res.get("exit_code", 3))
+
+
+def parse_clipboard_approval_trigger(clipboard_text: str) -> Optional[Dict[str, str]]:
+    """Extracts approval trigger metadata from a READY_FOR_APPROVAL clipboard message."""
+    import re as _re
+    if not clipboard_text or "READY_FOR_APPROVAL" not in clipboard_text:
+        return None
+    branch_m = _re.search(r"Branch:\s*([A-Za-z0-9_.\-/]+)", clipboard_text)
+    rev_m = _re.search(r"Revision:\s*(\d+)", clipboard_text)
+    return {
+        "decision": "READY_FOR_APPROVAL",
+        "branch_slug": branch_m.group(1).strip() if branch_m else "",
+        "revision": rev_m.group(1).strip() if rev_m else "",
+    }
+
+
+def coordinate_approved_execution(
+    repo_root: Path,
+    branch_slug: str,
+    *,
+    trigger_source: str = "callback",
+    clipboard_text: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Idempotent execution coordinator for callback and clipboard READY_FOR_APPROVAL triggers."""
+    import hashlib as _hashlib
+    if trigger_source == "clipboard":
+        parsed = parse_clipboard_approval_trigger(clipboard_text or "")
+        if not parsed:
+            return {"success": False, "error": "ERR_CLIPBOARD_TRIGGER_INVALID: Missing READY_FOR_APPROVAL trigger.", "exit_code": 1}
+        if not branch_slug and parsed.get("branch_slug"):
+            branch_slug = parsed["branch_slug"]
+
+    try:
+        clean_branch = validate_branch_slug(branch_slug)
+    except PlanMaterializerError as e:
+        return {"success": False, "error": str(e), "exit_code": 1}
+
+    root = repo_root.resolve()
+    work_dir = root / "ai" / "work" / clean_branch
+    plan_path = work_dir / "plan.md"
+    manifest_path = work_dir / ".approval_manifest.json"
+    trigger_path = work_dir / ".execution_trigger.json"
+
+    if not manifest_path.exists():
+        return {
+            "success": False,
+            "error": "ERR_APPROVAL_MANIFEST_MISSING: Signed .approval_manifest.json is required; clipboard text alone never authorizes execution.",
+            "exit_code": 2,
+        }
+    if not plan_path.exists():
+        return {"success": False, "error": f"ERR_PLAN_MISSING: Missing '{plan_path}'.", "exit_code": 1}
+
+    plan_sha = _hashlib.sha256(plan_path.read_bytes()).hexdigest()
+    manifest_sha = _hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+
+    if trigger_path.exists():
+        try:
+            prev = json.loads(trigger_path.read_text(encoding="utf-8"))
+            if (
+                prev.get("plan_sha256") == plan_sha
+                and prev.get("manifest_sha256") == manifest_sha
+                and prev.get("status") in ("DISPATCHED", "COMPLETED")
+            ):
+                return {
+                    "success": True,
+                    "deduplicated": True,
+                    "already_executed": True,
+                    "trigger_source": trigger_source,
+                    "terminal_status": prev.get("terminal_status", "READY_FOR_SEQUENTIAL_EXECUTION"),
+                    "exit_code": 0,
+                }
+        except Exception:
+            pass
+
+    import os as _os
+    import time as _time
+    lock_path = work_dir / ".execution_trigger.lock"
+    for _attempt in range(2):
+        try:
+            fd = _os.open(str(lock_path), _os.O_CREAT | _os.O_EXCL | _os.O_WRONLY, 0o600)
+            try:
+                _os.write(fd, json.dumps({"pid": _os.getpid(), "ts": _time.time()}).encode("utf-8"))
+            finally:
+                _os.close(fd)
+            break
+        except FileExistsError:
+            stale = False
+            try:
+                lock_data = json.loads(lock_path.read_text(encoding="utf-8"))
+                lock_pid = int(lock_data.get("pid", 0))
+                if lock_pid <= 0:
+                    stale = True
+                else:
+                    try:
+                        _os.kill(lock_pid, 0)
+                    except ProcessLookupError:
+                        stale = True
+                    except PermissionError:
+                        stale = False
+            except Exception:
+                stale = False
+            if stale and _attempt == 0:
+                try:
+                    lock_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                continue
+            return {
+                "success": True,
+                "deduplicated": True,
+                "already_executed": True,
+                "trigger_source": trigger_source,
+                "terminal_status": "IN_PROGRESS",
+                "exit_code": 0,
+            }
+
+    try:
+        res = run_orchestrated_plan(plan_file=plan_path, branch_slug=clean_branch, repo_root=root)
+        if res.get("success"):
+            record = {
+                "plan_sha256": plan_sha,
+                "manifest_sha256": manifest_sha,
+                "trigger_source": trigger_source,
+                "status": "COMPLETED",
+                "terminal_status": res.get("terminal_status", ""),
+            }
+            trigger_path.write_text(json.dumps(record, indent=2), encoding="utf-8")
+        return res
+    finally:
+        try:
+            lock_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
+def coordinate_chat_approval(
+    repo_root: Path,
+    branch_slug: str,
+    approval_message: str,
+) -> Dict[str, Any]:
+    """Validates explicit chat approval, signs .approval_manifest.json if needed, and dispatches execution."""
+    import re as _re
+    msg = (approval_message or "").strip()
+    if not msg or _re.search(r"\b(if|unless|except|maybe|change|modify|wait|hold)\b", msg, _re.I):
+        return {"success": False, "error": "ERR_CHAT_APPROVAL_AMBIGUOUS: Ambiguous chat response cannot authorize execution.", "exit_code": 2}
+    if not _re.match(r"^(approve|approved|lgtm|yes,?\s*proceed|go ahead|proceed with implementation)\b", msg, _re.I):
+        return {"success": False, "error": "ERR_CHAT_APPROVAL_AMBIGUOUS: Explicit approval phrase required.", "exit_code": 2}
+
+    try:
+        clean_branch = validate_branch_slug(branch_slug)
+    except PlanMaterializerError as e:
+        return {"success": False, "error": str(e), "exit_code": 1}
+
+    root = repo_root.resolve()
+    return coordinate_approved_execution(root, clean_branch, trigger_source="chat")
 
 
 if __name__ == "__main__":

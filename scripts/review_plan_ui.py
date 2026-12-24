@@ -1281,6 +1281,15 @@ class ReviewRequestHandler(BaseHTTPRequestHandler):
                             return
                         manifest_signed = True
                         msg = "Review decision READY_FOR_APPROVAL recorded and approval manifest signed."
+                    try:
+                        from scripts.run_orchestrated_plan import coordinate_approved_execution
+                        execution_result = coordinate_approved_execution(
+                            self.server.repo_root,
+                            self.server.work_dir.name,
+                            trigger_source="callback",
+                        )
+                    except Exception as exec_exc:
+                        execution_result = {"success": False, "error": str(exec_exc)}
                     self.server.clear_sessions()
                     self._send_json(
                         200,
@@ -1291,6 +1300,7 @@ class ReviewRequestHandler(BaseHTTPRequestHandler):
                             "approved": True,
                             "manifest_signed": manifest_signed,
                             "already_approved": already_approved,
+                            "execution_result": execution_result,
                             "prompt": "",
                             "message": msg,
                         },
