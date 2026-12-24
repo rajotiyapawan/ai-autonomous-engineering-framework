@@ -98,7 +98,64 @@ def run_orchestrated_plan(
 
     resolved_max_workers = max_workers if max_workers is not None else project_config.worktree.max_workers
 
-    # Step 1: Materialize Plan
+    # Step 0.5: Deterministic Execution-Mode Dispatch
+    import re as _re
+    plan_text = plan_path.read_text(encoding="utf-8")
+    raw_strategy = _re.search(
+        r"(?:selected_strategy|Execution Strategy)\s*:\s*`?([A-Za-z0-9_]+)`?",
+        plan_text,
+    )
+    if raw_strategy:
+        execution_mode = raw_strategy.group(1)
+        if execution_mode not in ("DIRECT_SEQUENTIAL", "GOVERNED_MULTI_SUBTASK_EXECUTION"):
+            return {
+                "success": False,
+                "error": f"ERR_EXECUTION_MODE_UNKNOWN: Unsupported execution mode '{execution_mode}'.",
+                "exit_code": 1,
+            }
+    else:
+        execution_mode = "GOVERNED_MULTI_SUBTASK_EXECUTION"
+
+    if execution_mode == "DIRECT_SEQUENTIAL":
+        approval_manifest_path = root / "ai" / "work" / clean_branch / ".approval_manifest.json"
+        if not approval_manifest_path.exists():
+            return {
+                "success": False,
+                "error": "ERR_APPROVAL_MANIFEST_MISSING: DIRECT_SEQUENTIAL execution requires an existing human-approved manifest (.approval_manifest.json).",
+                "exit_code": 1,
+            }
+        effective_run_id = run_id
+        if effective_run_id is None:
+            try:
+                existing_manifest = json.loads(approval_manifest_path.read_text(encoding="utf-8"))
+                manifest_run_id = existing_manifest.get("run_id")
+                if isinstance(manifest_run_id, str) and manifest_run_id:
+                    effective_run_id = manifest_run_id
+            except Exception:
+                effective_run_id = None
+        scheduler = TaskScheduler(
+            repo_root=root,
+            branch_slug=clean_branch,
+            max_workers=resolved_max_workers,
+            run_id=effective_run_id,
+            project_config=project_config,
+        )
+        _, approval_error = scheduler.claim_approval_manifest()
+        if approval_error:
+            return {
+                "success": False,
+                "error": approval_error,
+                "exit_code": 1,
+            }
+        return {
+            "success": True,
+            "execution_mode": "DIRECT_SEQUENTIAL",
+            "approved": True,
+            "terminal_status": "READY_FOR_SEQUENTIAL_EXECUTION",
+            "exit_code": 0,
+        }
+
+    # Step 1: Materialize Plan (GOVERNED_MULTI_SUBTASK_EXECUTION)
     try:
         mat_res = materialize_plan(
             plan_file=plan_path,
