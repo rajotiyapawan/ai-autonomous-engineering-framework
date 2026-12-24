@@ -2,7 +2,7 @@
 # Copyright 2026 Pawan Kumar Rajotiya
 # SPDX-License-Identifier: Apache-2.0
 """
-Interactive File-Based Implementation Plan Review Tool (Engineering Platform v2.2.0)
+Interactive File-Based Implementation Plan Review Tool (Engineering Platform v2.3.0)
 
 Provides a stdlib-only Markdown review workflow for `ai/work/<branch-slug>/plan_review.md`
 alongside `plan.md`. Comments and `READY_FOR_APPROVAL` never sign, create, claim, or
@@ -1087,7 +1087,7 @@ def _resolve_repo_and_work_dir(repo_root_arg: Optional[str], branch_slug_arg: Op
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Interactive File-Based Implementation Plan Review Tool (Engineering Platform v2.2.0)"
+        description="Interactive File-Based Implementation Plan Review Tool (Engineering Platform v2.3.0)"
     )
     sub = parser.add_subparsers(dest="command", required=True)
 

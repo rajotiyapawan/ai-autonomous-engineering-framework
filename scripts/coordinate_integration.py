@@ -1,7 +1,7 @@
 # Copyright 2026 Pawan Kumar Rajotiya
 # SPDX-License-Identifier: Apache-2.0
 """
-Engineering Platform v2.2.0 — Coordinator-Owned Integration & Post-Integration Verification Layer
+Engineering Platform v2.3.0 — Coordinator-Owned Integration & Post-Integration Verification Layer
 
 Discovers committed worker subtasks (task_commit_status == 'COMMITTED'), validates delivery evidence
 and Git commit ancestry, enforces DAG dependency readiness, and executes coordinator-owned merges (--no-ff)
