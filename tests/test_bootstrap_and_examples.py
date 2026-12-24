@@ -38,6 +38,7 @@ from scripts.project_contract import (  # noqa: E402
 )
 from scripts.run_orchestrated_plan import run_orchestrated_plan  # noqa: E402
 from scripts.materialize_plan import materialize_plan  # noqa: E402
+from scripts.review_plan import init_plan_review  # noqa: E402
 from scripts.schedule_task_dag import sign_manifest_with_user_confirmation  # noqa: E402
 from scripts.validate_platform_state import run_validation  # noqa: E402
 
@@ -74,9 +75,16 @@ def _approve_plan(plan_file: Path, repo_dir: Path, branch: str, run_id: str) -> 
         repo_root=repo_dir,
         overwrite=True,
     )
+    work_dir = repo_dir / "ai" / "work" / branch
+    review_path, review_err = init_plan_review(work_dir, repo_dir, reviewer="Test Reviewer")
+    assert review_err is None and review_path is not None, review_err
+    review_path.write_text(
+        review_path.read_text(encoding="utf-8").replace("`PENDING`", "`READY_FOR_APPROVAL`", 1),
+        encoding="utf-8",
+    )
     output_stream = io.StringIO()
     sign_manifest_with_user_confirmation(
-        work_dir=repo_dir / "ai" / "work" / branch,
+        work_dir=work_dir,
         interactive=True,
         input_stream=_ApprovalChallengeInput(output_stream),
         output_stream=output_stream,
@@ -132,7 +140,7 @@ class TestBootstrapUpgradeAndExamples(unittest.TestCase):
                 *(FRAMEWORK_ROOT / "examples" / "python-service").rglob("*.py"),
             ]
         )
-        self.assertEqual(len(python_files), 37)
+        self.assertEqual(len(python_files), 40)
         for py_file in python_files:
             header = "\n".join(py_file.read_text(encoding="utf-8").splitlines()[:5])
             self.assertIn(

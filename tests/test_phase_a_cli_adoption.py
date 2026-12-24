@@ -37,6 +37,7 @@ from scripts.bootstrap_project import bootstrap_repository
 from scripts.coordinate_integration import CoordinatorIntegrationRunner
 from scripts.materialize_plan import materialize_plan
 from scripts.run_orchestrated_plan import main as run_orchestrated_plan_main, run_orchestrated_plan
+from scripts.review_plan import init_plan_review
 from scripts.schedule_task_dag import TaskScheduler, compute_iad_document_hash, generate_iad_document, sign_manifest_with_user_confirmation
 from scripts.subprocess_utils import get_safe_subprocess_env
 from scripts.validate_platform_state import run_validation, validate_proof_of_failure
@@ -200,6 +201,12 @@ None.
             overwrite=True,
         )
         work_dir = self.repo_root / "ai" / "work" / branch_slug
+        review_path, review_err = init_plan_review(work_dir, self.repo_root, reviewer="Test Reviewer")
+        self.assertIsNone(review_err)
+        review_path.write_text(
+            review_path.read_text(encoding="utf-8").replace("`PENDING`", "`READY_FOR_APPROVAL`", 1),
+            encoding="utf-8",
+        )
         output_stream = io.StringIO()
         sign_manifest_with_user_confirmation(
             work_dir=work_dir,

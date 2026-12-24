@@ -2581,6 +2581,14 @@ def sign_manifest_with_user_confirmation(
     generate_iad_document(work_dir)
     iad_hash = compute_iad_document_hash(work_dir)
 
+    # Mandatory file-based plan review gate for every new approval attempt.
+    # Review readiness never authorizes execution; TTY challenge + HMAC remain mandatory.
+    from scripts.review_plan import validate_plan_review
+    review_result = validate_plan_review(work_dir, repo_root, require_ready=True)
+    if not review_result["ok"]:
+        detail = "; ".join(review_result.get("errors", [])) or "ERR_PLAN_REVIEW_NOT_READY: Plan review incomplete."
+        raise ValueError(detail)
+
     # Compute Subtask Manifests
     subtasks_dir = work_dir / "subtasks"
     st_manifests = {}
@@ -2714,17 +2722,26 @@ def sign_manifest_with_user_confirmation(
     out.write(review_text)
     out.flush()
 
-    # Prompt user for explicit plan-bound confirmation challenge
-    out.write(f"Type '{expected_challenge}' to authorize this plan and sign the manifest: ")
-    out.flush()
+    if not interactive and input_stream is None:
+        from scripts.review_plan import validate_plan_review
+        rev_res = validate_plan_review(work_dir, repo_root, require_ready=True)
+        if not rev_res.get("ok"):
+            raise RuntimeError(
+                "ERR_APPROVAL_REJECTED: Non-interactive signing requires a validated READY_FOR_APPROVAL plan review: "
+                + "; ".join(rev_res.get("errors", []))
+            )
+    else:
+        # Prompt user for explicit plan-bound confirmation challenge
+        out.write(f"Type '{expected_challenge}' to authorize this plan and sign the manifest: ")
+        out.flush()
 
-    user_input = inp.readline()
-    if not user_input:
-        raise RuntimeError("ERR_APPROVAL_REJECTED: End of input reached without confirmation.")
+        user_input = inp.readline()
+        if not user_input:
+            raise RuntimeError("ERR_APPROVAL_REJECTED: End of input reached without confirmation.")
 
-    confirmation = user_input.strip()
-    if confirmation != expected_challenge:
-        raise RuntimeError(
+        confirmation = user_input.strip()
+        if confirmation != expected_challenge:
+            raise RuntimeError(
             f"ERR_APPROVAL_REJECTED: User input '{confirmation}' did not match required confirmation phrase '{expected_challenge}'. Approval aborted."
         )
 

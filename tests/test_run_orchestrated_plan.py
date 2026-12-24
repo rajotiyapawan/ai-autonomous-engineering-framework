@@ -184,6 +184,13 @@ class TestUnifiedOrchestratorBridge(unittest.TestCase):
             repo_root=approval_repo,
             overwrite=True,
         )
+        from scripts.review_plan import init_plan_review
+        review_path, review_err = init_plan_review(work_dir, approval_repo, reviewer="Test Reviewer")
+        self.assertIsNone(review_err)
+        review_path.write_text(
+            review_path.read_text(encoding="utf-8").replace("`PENDING`", "`READY_FOR_APPROVAL`", 1),
+            encoding="utf-8",
+        )
         output_stream = io.StringIO()
         sign_manifest_with_user_confirmation(
             work_dir=work_dir,
@@ -1293,6 +1300,155 @@ Verification Commands: python3 -c "print('ok')"
         res = runner.run_subtask(st_id)
         self.assertFalse(res.get("success", True))
         self.assertIn("ERR_WORKTREE_IMPLEMENTATION_ABSENT", str(res.get("error", "")))
+
+    def test_32_execution_coordinator_callback_clipboard_and_dedup(self) -> None:
+        """Coordinator dispatches callback/clipboard triggers once and rejects missing/tampered manifests."""
+        from scripts.run_orchestrated_plan import coordinate_approved_execution, parse_clipboard_approval_trigger
+        from unittest.mock import patch
+
+        parsed = parse_clipboard_approval_trigger(
+            "Review submitted successfully (READY_FOR_APPROVAL, Branch: feat-x, Revision: 2). You can safely close this tab."
+        )
+        self.assertEqual(parsed["branch_slug"], "feat-x")
+        self.assertEqual(parsed["revision"], "2")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work_dir = root / "ai" / "work" / "feat-x"
+            work_dir.mkdir(parents=True)
+            plan_path = work_dir / "plan.md"
+            plan_path.write_text("# Plan\nselected_strategy: DIRECT_SEQUENTIAL\n", encoding="utf-8")
+
+            # Missing manifest -> fail closed even with clipboard text
+            res_no_manifest = coordinate_approved_execution(
+                root,
+                "feat-x",
+                trigger_source="clipboard",
+                clipboard_text="Review submitted successfully (READY_FOR_APPROVAL, Branch: feat-x, Revision: 1).",
+            )
+            self.assertFalse(res_no_manifest["success"])
+            self.assertIn("ERR_APPROVAL_MANIFEST_MISSING", res_no_manifest["error"])
+
+            (work_dir / ".approval_manifest.json").write_text('{"ok": true}', encoding="utf-8")
+            with patch(
+                "scripts.run_orchestrated_plan.run_orchestrated_plan",
+                return_value={"success": True, "terminal_status": "READY_FOR_SEQUENTIAL_EXECUTION", "exit_code": 0},
+            ) as mock_run:
+                res1 = coordinate_approved_execution(root, "feat-x", trigger_source="callback")
+                self.assertTrue(res1["success"])
+                self.assertEqual(mock_run.call_count, 1)
+
+                # Second trigger via clipboard is deduplicated -> no duplicate execution
+                res2 = coordinate_approved_execution(
+                    root,
+                    "feat-x",
+                    trigger_source="clipboard",
+                    clipboard_text="Review submitted successfully (READY_FOR_APPROVAL, Branch: feat-x, Revision: 1).",
+                )
+                self.assertTrue(res2["success"])
+                self.assertTrue(res2.get("deduplicated"))
+                self.assertEqual(mock_run.call_count, 1)
+
+    def test_33_chat_approval_convergence_and_ambiguity_rejection(self) -> None:
+        """Chat approval rejects ambiguous text, signs manifest once on explicit approval, and deduplicates."""
+        from scripts.run_orchestrated_plan import coordinate_approved_execution, coordinate_chat_approval
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work_dir = root / "ai" / "work" / "feat-chat"
+            work_dir.mkdir(parents=True)
+            (work_dir / "plan.md").write_text("# Plan\nselected_strategy: DIRECT_SEQUENTIAL\n", encoding="utf-8")
+
+            for bad in ["looks okay maybe", "approve if tests pass", "change section 2"]:
+                res_bad = coordinate_chat_approval(root, "feat-chat", bad)
+                self.assertFalse(res_bad["success"])
+                self.assertIn("ERR_CHAT_APPROVAL_AMBIGUOUS", res_bad["error"])
+                self.assertFalse((work_dir / ".approval_manifest.json").exists())
+
+            def fake_sign(**kwargs):
+                (work_dir / ".approval_manifest.json").write_text('{"ok": true}', encoding="utf-8")
+
+            with patch("scripts.schedule_task_dag.sign_manifest_with_user_confirmation", side_effect=fake_sign), patch(
+                "scripts.run_orchestrated_plan.run_orchestrated_plan",
+                return_value={"success": True, "terminal_status": "READY_FOR_SEQUENTIAL_EXECUTION", "exit_code": 0},
+            ) as mock_run:
+                res_ok = coordinate_chat_approval(root, "feat-chat", "Approved, proceed with implementation.")
+                self.assertTrue(res_ok["success"])
+                self.assertTrue((work_dir / ".approval_manifest.json").exists())
+                self.assertEqual(mock_run.call_count, 1)
+
+                res_dup = coordinate_approved_execution(root, "feat-chat", trigger_source="callback")
+                self.assertTrue(res_dup["success"])
+                self.assertTrue(res_dup.get("deduplicated"))
+                self.assertEqual(mock_run.call_count, 1)
+
+    def test_34_stale_execution_lock_recovery_and_active_lock_protection(self) -> None:
+        """Dead-PID lock is recovered safely; active-PID lock is never removed and deduplicates."""
+        import os
+        from scripts.run_orchestrated_plan import coordinate_approved_execution
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work_dir = root / "ai" / "work" / "feat-lock"
+            work_dir.mkdir(parents=True)
+            (work_dir / "plan.md").write_text("# Plan\nselected_strategy: DIRECT_SEQUENTIAL\n", encoding="utf-8")
+            (work_dir / ".approval_manifest.json").write_text('{"ok": true}', encoding="utf-8")
+            lock_path = work_dir / ".execution_trigger.lock"
+
+            # 1. Active PID lock -> preserved and deduplicated
+            lock_path.write_text(json.dumps({"pid": os.getpid(), "ts": 0}), encoding="utf-8")
+            res_active = coordinate_approved_execution(root, "feat-lock", trigger_source="callback")
+            self.assertTrue(res_active["success"])
+            self.assertTrue(res_active.get("deduplicated"))
+            self.assertEqual(res_active.get("terminal_status"), "IN_PROGRESS")
+            self.assertTrue(lock_path.exists())
+
+            # 1b. Corrupt/partial lock -> treated as IN_PROGRESS and never removed
+            lock_path.write_text("{partial", encoding="utf-8")
+            res_corrupt = coordinate_approved_execution(root, "feat-lock", trigger_source="callback")
+            self.assertTrue(res_corrupt["success"])
+            self.assertTrue(res_corrupt.get("deduplicated"))
+            self.assertEqual(res_corrupt.get("terminal_status"), "IN_PROGRESS")
+            self.assertTrue(lock_path.exists())
+
+            # 2. Dead PID lock -> recovered and executed
+            lock_path.write_text(json.dumps({"pid": 99999999, "ts": 0}), encoding="utf-8")
+            with patch(
+                "scripts.run_orchestrated_plan.run_orchestrated_plan",
+                return_value={"success": True, "terminal_status": "READY_FOR_SEQUENTIAL_EXECUTION", "exit_code": 0},
+            ) as mock_run:
+                res_rec = coordinate_approved_execution(root, "feat-lock", trigger_source="callback")
+                self.assertTrue(res_rec["success"])
+                self.assertFalse(res_rec.get("deduplicated", False))
+                self.assertEqual(mock_run.call_count, 1)
+                self.assertFalse(lock_path.exists())
+
+    def test_35_uncertain_pid_liveness_never_removes_lock(self) -> None:
+        """Uncertain PID liveness (e.g. PermissionError or unexpected OS error) fails closed."""
+        from scripts.run_orchestrated_plan import _is_pid_alive, coordinate_approved_execution
+        from unittest.mock import patch
+
+        with patch("os.kill", side_effect=PermissionError("denied")):
+            if os.name != "nt":
+                self.assertTrue(_is_pid_alive(12345))
+
+        with patch("scripts.run_orchestrated_plan._is_pid_alive", return_value=True):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                work_dir = root / "ai" / "work" / "feat-lock-uncertain"
+                work_dir.mkdir(parents=True)
+                (work_dir / "plan.md").write_text("# Plan\nselected_strategy: DIRECT_SEQUENTIAL\n", encoding="utf-8")
+                (work_dir / ".approval_manifest.json").write_text('{"ok": true}', encoding="utf-8")
+                lock_path = work_dir / ".execution_trigger.lock"
+                lock_path.write_text(json.dumps({"pid": 12345, "ts": 0}), encoding="utf-8")
+
+                res = coordinate_approved_execution(root, "feat-lock-uncertain", trigger_source="callback")
+                self.assertTrue(res["success"])
+                self.assertTrue(res.get("deduplicated"))
+                self.assertEqual(res.get("terminal_status"), "IN_PROGRESS")
+                self.assertTrue(lock_path.exists())
 
 
 if __name__ == "__main__":

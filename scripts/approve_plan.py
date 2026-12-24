@@ -28,6 +28,7 @@ REPO_PKG_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_PKG_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_PKG_ROOT))
 
+from scripts.review_plan import format_review_summary, validate_plan_review
 from scripts.schedule_task_dag import (
     TaskScheduler,
     compute_iad_document_hash,
@@ -79,10 +80,27 @@ def main():
         print(f"❌ Error: Plan file not found: {plan_path}", file=sys.stderr)
         return 1
 
-    # Generate authoritative IAD document if missing
+    # Generate authoritative IAD document so the review check compares against current inputs.
     iad_path = generate_iad_document(scheduler.work_dir)
     iad_content = iad_path.read_text(encoding="utf-8")
     iad_hash = compute_iad_document_hash(scheduler.work_dir)
+
+    # Mandatory interactive file-based plan review gate (never skipped, never authorizes execution).
+    review_result = validate_plan_review(
+        scheduler.work_dir,
+        scheduler.repo_root,
+        require_ready=True,
+    )
+    print("=" * 78)
+    print("PLAN REVIEW SUMMARY")
+    print("=" * 78)
+    print(format_review_summary(review_result))
+    if not review_result["ok"]:
+        print(
+            "\n❌ Error: Mandatory plan review must be complete (READY_FOR_APPROVAL, current hashes, zero OPEN/ADDRESSED comments) before approval.",
+            file=sys.stderr,
+        )
+        return int(review_result["exit_code"] or 2)
 
     print("=" * 78)
     print("IMPLEMENTATION APPROVAL DOCUMENT (IAD) — Schema v2.1.0")

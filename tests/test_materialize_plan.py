@@ -471,8 +471,15 @@ Just random text.
 
         # Sign approval manifest for materialized subtasks
         import io
+        from scripts.review_plan import init_plan_review
         from scripts.schedule_task_dag import init_baseline_manifest, sign_manifest_with_user_confirmation, compute_iad_document_hash
         init_baseline_manifest(scheduler.work_dir, self.repo_root)
+        review_path, review_err = init_plan_review(scheduler.work_dir, self.repo_root, reviewer="Test Reviewer")
+        self.assertIsNone(review_err)
+        review_path.write_text(
+            review_path.read_text(encoding="utf-8").replace("`PENDING`", "`READY_FOR_APPROVAL`", 1),
+            encoding="utf-8",
+        )
         iad_hash = compute_iad_document_hash(scheduler.work_dir)
         challenge = f"APPROVE {iad_hash[:8]}"
         sign_manifest_with_user_confirmation(
